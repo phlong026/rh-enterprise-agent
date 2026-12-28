@@ -43,14 +43,22 @@ async function configureLoopback(){
   await test("nav-home");
 }
 
-async function sample(label:string,count:number,useModel:boolean){
+async function sample(label:string,count:number,useModel:boolean,mark?:(step:number)=>void){
+  mark?.(1);
   await press("试用样例");
+  mark?.(2);
   await click(()=>Array.from(document.querySelectorAll<HTMLButtonElement>(".sample-menu > button"))
     .find(b=>b.querySelector("span")?.textContent===label));
-  await waitFor(()=>document.querySelectorAll(".file-chip").length===count);
+  mark?.(3);
+  await waitFor(()=>{
+    if(byId("task-error")||document.querySelector(".global-error"))throw Error("未能载入试用样例");
+    return document.querySelectorAll(".file-chip").length===count;
+  });
   if(useModel){
+    mark?.(4);
     const toggle=await waitFor(()=>button("本机模型"));
     if(toggle.getAttribute("aria-pressed")!=="false")throw Error("意外启用了模型");
+    mark?.(5);
     await press("本机模型");
     await waitFor(()=>toggle.getAttribute("aria-pressed")==="true");
   }
@@ -87,14 +95,18 @@ async function overlap(mark:(phase:number)=>void){
   if(await finish(1450)!==true)throw Error("隔离观察器未准备好");
   await configureLoopback();
   mark(451);
-  await sample("项目周报",3,true);
+  await sample("项目周报",3,true,n=>mark(460+n));
+  mark(466);
   await test("send-task");
+  mark(467);
   const first=await waitFor(()=>detail("weekly","处理中"),30000);
   mark(452);
   await test("nav-home");
-  await sample("收款对账",2,false);
+  await sample("收款对账",2,false,n=>mark(470+n));
+  mark(474);
   if(button("本机模型")?.getAttribute("aria-pressed")!=="false")throw Error("对账不应请求模型");
   await test("send-task");
+  mark(475);
   const second=await waitFor(()=>detail("recon","待确认"),30000);
   if(first===second)throw Error("两次提交未创建独立任务");
   mark(453);

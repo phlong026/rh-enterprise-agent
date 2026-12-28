@@ -28,6 +28,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  const [draft,setDraft]=useState<Draft>(blankDraft);
  const [rows,setRows]=useState<Header[]>([]);
  const [skills,setSkills]=useState<TrialSkill[]>([]);
+ const [catalogReady,setCatalogReady]=useState(false);
  const [job,setJob]=useState<Job|null>(null);
  const [board,setBoard]=useState(false);
  const [compact,setCompact]=useState(false);
@@ -77,6 +78,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
     const n=++skillSeq.current;
     try{const result=await listTrialSkills();if(live.current&&n===skillSeq.current)setSkills(result);}
     catch(e){if(live.current&&n===skillSeq.current){setSkills([]);setError(String(e));}}
+    finally{if(live.current&&n===skillSeq.current)setCatalogReady(true);}
  },[]);
  const refresh=useCallback(async()=>{
    const n=++historySeq.current;setLoading(true);
@@ -306,7 +308,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
      </header>
      {error&&<div className="global-error" role="alert"><span>{error}</span><button aria-label="关闭提示" onClick={()=>setError("")}><Icon name="close" size={15}/></button></div>}
      <main ref={scroll} data-testid="main-scroll">
-       {view==="home"&&<HomeView api={api} draft={draft} change={change} skills={skills} pick={pick} busy={submitBusy} port={port} submit={submit} recent={recent}
+       {view==="home"&&<HomeView api={api} catalogReady={catalogReady} draft={draft} change={change} skills={skills} pick={pick} busy={submitBusy} port={port} submit={submit} recent={recent}
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}

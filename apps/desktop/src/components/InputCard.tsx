@@ -11,7 +11,7 @@ const examples=[
  ["D","会议纪要","会议记录 · 提取决议和行动项","minutes"]
 ] as const;
 type DraftProps={draft:Draft;change:(d:Draft)=>void;skills:TrialSkill[];port:number|null;pick:()=>void;busy:boolean};
-type Props=DraftProps & {api:TrialApi;submit:()=>void;error:(e:string)=>void;settings:()=>void;manage:()=>void;managed:boolean};
+type Props=DraftProps & {catalogReady?:boolean;api:TrialApi;submit:()=>void;error:(e:string)=>void;settings:()=>void;manage:()=>void;managed:boolean};
 
 export function FileChips({items,remove,move}:{items:Attachment[];remove:(id:string)=>void;move?:(n:number)=>void}){
  if(!items.length)return null;
@@ -52,7 +52,7 @@ export function OfficeFields({kind,options:o,update,page}:{kind?:SkillKind;optio
  </div>;
 }
 
-export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error,settings,manage,managed}:Props){
+export function InputCard({draft:d,change,skills,port,pick,busy,catalogReady=true,api,submit,error,settings,manage,managed}:Props){
  const composing=useRef(false);
  const [menu,setMenu]=useState<"samples"|"skills"|"options"|null>(null);
  const [params,setParams]=useState(false);
@@ -111,7 +111,7 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
  };
  const show=(next:typeof menu)=>setMenu(menu===next?null:next);
  async function chooseExample(id:string,kind:SkillKind){
-   if(loading||busy)return;
+   if(!catalogReady||loading||busy)return;
    setLoading(true);error("");
    try{
      const project=kind==="weekly"?"云栖庭院":"试用样例";
@@ -182,7 +182,7 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
      </div>}
      {menu==="options"&&<div className="menu options-menu">
        <button onClick={()=>{setParams(!params);setMenu(null);}}>{params?"收起项目与参数":"填写项目与参数"}</button>
-       <button onClick={()=>show("samples")}>选择试用样例</button>
+       <button disabled={!catalogReady} onClick={()=>show("samples")}>选择试用样例</button>
        <button onClick={settings}>模型与账号设置</button>
        <button onClick={()=>{change(blankDraft());setMenu(null);setParams(false);}}>清空输入</button>
      </div>}
@@ -193,7 +193,7 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
      </div>}
    </div>
    <div className="compose-after">
-    <button aria-label="试用样例" aria-expanded={menu==="samples"} onClick={()=>show("samples")}><Icon name="example" size={15}/>试用样例<Icon name="down" size={13}/></button>
+    <button aria-label="试用样例" disabled={!catalogReady} aria-expanded={menu==="samples"} onClick={()=>show("samples")}><Icon name="example" size={15}/>{catalogReady?"试用样例":"正在读取技能…"}<Icon name="down" size={13}/></button>
     {d.useModel&&port!==null?<span className="small-hint">仅将文件类型数量发给本机模型</span>:d.files.length>0?<span className="small-hint">原件只读 · 提交后先生成草稿</span>:null}
     {busy&&<span role="status">正在处理…</span>}
    </div>

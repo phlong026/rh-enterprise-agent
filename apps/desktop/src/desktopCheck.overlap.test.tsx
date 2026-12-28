@@ -19,7 +19,7 @@ const skills=["weekly","recon"].map(kind=>({skill_id:"builtin-"+kind,kind,name:k
 const group={store:"样例",date:"2026-12-28",doc_no:"001",flow_cents:1000,ledger_cents:9000,
   diff_cents:-8000,status:"amount_diff",flow_rows:[2],ledger_rows:[2]};
 
-async function exercise(ready:boolean,narrow:boolean,mode:"overlap"|"model"|"smoke"="overlap"){
+async function exercise(ready:boolean,narrow:boolean,mode:"overlap"|"model"|"smoke"="overlap",slowCatalog=false,denySample=false){
   vi.spyOn(HTMLElement.prototype,"getClientRects").mockReturnValue([new DOMRect(1,1,28,30)] as unknown as DOMRectList);
   HTMLElement.prototype.scrollIntoView=vi.fn();
   vi.spyOn(window,"innerWidth","get").mockReturnValue(narrow?980:1360);
@@ -46,11 +46,15 @@ async function exercise(ready:boolean,narrow:boolean,mode:"overlap"|"model"|"smo
         return true;
       case "current_identity":return null;
       case "workspace_info":return {data_root:"临时工作区"};
-      case "list_trial_skills":return skills;
+      case "list_trial_skills":
+        if(slowCatalog)await new Promise(resolve=>setTimeout(resolve,650));
+        return skills;
       case "match_trial_skills":return {candidates:[],notice:null,local_only:true};
       case "trial_history":return [...history];
       case "trial_job":return read(args.id);
-      case "sample_attachments":return (args.example==="C"?["进度.csv","a.jpg","b.jpg"]:["流水.csv","台账.csv"])
+      case "sample_attachments":
+        if(denySample)throw Error("测试拒绝提交材料");
+        return (args.example==="C"?["进度.csv","a.jpg","b.jpg"]:["流水.csv","台账.csv"])
         .map((name,i)=>({name,id:args.example+i,size:14,sha256:"a".repeat(64),expires_at:Date.now()+600000}));
       case "trial_create":{
         const r=args.request,weekly=r.skill_id==="builtin-weekly";
@@ -100,3 +104,15 @@ it.each(["model","smoke"] as const)("既有 %s 验收仍从技能页开始，不
   expect(phases).toEqual([7,5,1100,100]);
   expect(localStorage.getItem("rh-trial-loopback-port")).toBe(mode==="model"?"18638":null);
 });
+
+it("T07 首次打开工作台但技能尚未加载时，不能提前发起样例",async()=>{
+  const {phases,submitted}=await exercise(true,false,"overlap",true);
+  expect(phases).toEqual([7,1450,1451,1452,1]);
+  expect(submitted.map(r=>r.skill_id)).toEqual(["builtin-weekly","builtin-recon"]);
+},8500);
+
+it("T07 安装样例读取失败时报告材料步骤，不会提交任务",async()=>{
+  const {phases,submitted}=await exercise(true,false,"overlap",false,true);
+  expect(phases).toEqual([7,1450,463]);
+  expect(submitted).toHaveLength(0);
+},8500);
