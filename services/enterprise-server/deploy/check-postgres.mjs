@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { createEnterpriseServer } from "../src/app.mjs";
 import { randomToken } from "../src/crypto.mjs";
@@ -11,8 +12,8 @@ const container = "rh-trial-qa-" + randomBytes(8).toString("hex");
 function docker(args, input) {
   const result = spawnSync("docker", args, {input, encoding:"utf8", timeout:30_000, maxBuffer:4*1024*1024});
   if (result.status !== 0) {
-    const detail = args[3] === "psql" ? result.stderr?.split("\n").find(line=>line.startsWith("ERROR:")) : "";
-    throw new Error("专用 PostgreSQL 演练步骤失败 " + args[0] + " " + (args[3] ?? "") + " " + (detail ?? ""));
+    // psql 错误可能包含输入行，演练输出只保留固定步骤。
+    throw new Error("专用 PostgreSQL 演练步骤失败 " + args[0] + " " + (args[3] ?? ""));
   }
   return result.stdout;
 }
@@ -25,10 +26,15 @@ const signingPassphrase = randomToken("qa-signing");
 const staff = {tenant_id:"qa",subject:"staff",device_id:"demo-desk"};
 const other = {tenant_id:"qa",subject:"offboard",device_id:"retired-desk"};
 const payload = {request_id:"qa-order",model:"intranet-qwen",confidential:true,summary_fields:{plan_pct:79,actual_pct:74}};
+const uncertain={...payload,request_id:"qa-pending",summary_fields:{plan_pct:79,actual_pct:62}};
 let current, base, calls=0;
 const options = db=>({
   mode:"trial",adminToken:token,tenantId:"qa",postgres:{testContainer:container,testDatabase:db},signingPassphrase,
-  upstreamFn:async()=>{calls++;return {output:"仅供隔离验收"};},
+  upstreamFn:async({approvedSummary})=>{
+    calls++;
+    if(approvedSummary.actual_pct===uncertain.summary_fields.actual_pct)throw Error("合成上游结果未知");
+    return {output:"仅供隔离验收"};
+  },
 });
 async function start(db) {
   current = createEnterpriseServer(options(db));
@@ -49,17 +55,41 @@ async function call(route, body, bearer=token, expected=200) {
     body:body && JSON.stringify(body),signal:AbortSignal.timeout(10_000),
   });
   assert.equal(response.status,expected,route);
-  return response.json();
+  const data=await response.json();
+  return response.ok ? data : response.status;
 }
 async function login() {
   const grant=await call("/admin/pair",staff);
   return (await call("/auth/issue",{...staff,pairing_code:grant.pairing_code},"")).credential_token;
 }
 
+async function readOrders(bearer) {
+  const pending=await call("/budget/query?request_id="+uncertain.request_id,undefined,bearer);
+  const settled=await call("/requests/"+payload.request_id,undefined,bearer);
+  assert.equal(pending.request_id,uncertain.request_id);
+  assert.equal(settled.request_id,payload.request_id);
+  return {pending,settled};
+}
+
+function totals(data) {
+  return {frozen:!data.budget_db_online,orders:data.ledger_count,settled:data.settlements,
+    held_cents:data.reserved_cents,spent_cents:data.spent_cents,remaining_cents:data.tenants[0].budget_remaining_cents};
+}
+
+const endpoint=process.env.DOCKER_HOST && !process.env.DOCKER_CONTEXT
+  ? process.env.DOCKER_HOST
+  : docker(["context","inspect","--format","{{.Endpoints.docker.Host}}"]).trim();
+assert.ok(endpoint.startsWith("unix://") || endpoint.startsWith("npipe:////./pipe/"),"演练只允许本机 Docker 引擎");
+let evidence;
 const id = docker(["run","--rm","--pull=never","--network=none","--detach","--name",container,
   "--tmpfs","/var/lib/postgresql/data:rw","-e","POSTGRES_USER=rh_test","-e","POSTGRES_DB=rh_test",
   "-e","POSTGRES_HOST_AUTH_METHOD=trust","postgres:16-alpine"]).trim();
 try {
+  const config=JSON.parse(docker(["inspect","--type","container","--format","{{json .HostConfig}}",id]));
+  const mounts=JSON.parse(docker(["inspect","--type","container","--format","{{json .Mounts}}",id]));
+  const isolated=config.NetworkMode==="none" && config.AutoRemove && !config.Binds?.length &&
+    Object.hasOwn(config.Tmpfs,"/var/lib/postgresql/data") && mounts.every(item=>item.Type==="tmpfs");
+  assert.ok(isolated,"临时容器隔离条件不符");
   let ready=false;
   for(let i=0;i<60;i++) {
     const check=spawnSync("docker",["exec",container,"pg_isready","-h","127.0.0.1","-U","rh_test","-d","rh_test"],{timeout:3000,stdio:"ignore"});
@@ -67,11 +97,15 @@ try {
     await delay(250);
   }
   assert.ok(ready,"临时 PostgreSQL 未就绪");
+  const pgVersion=Number(psql("rh_test","SHOW server_version_num;").trim());
+  assert.equal(Math.floor(pgVersion/10000),16);
   await start("rh_test");
   const pinned=current.publicKeyHex;
   const second=createEnterpriseServer(options("rh_test"));
-  try { await assert.rejects(second.ready,/已有企业服务/); }
+  let secondDenied;
+  try { secondDenied=await second.ready.then(()=>false,error=>error.message.includes("已有企业服务")); }
   finally { await second.close(); }
+  assert.ok(secondDenied,"重复实例未被拒绝");
   for(const who of [staff,other]) await call("/admin/members",{...who,role:"工程",department:"验收"});
   await stop();
   const primary = dump("public");
@@ -81,28 +115,73 @@ try {
   const rows=await Promise.all(Array.from({length:8},()=>call("/gateway/infer",payload,bearer)));
   assert.equal(rows.filter(r=>!r.reused).length,1);
   assert.equal(calls,1);
-  await call("/admin/revoke",{tenant_id:"qa",subject:other.subject});
+  const unresolved=await call("/gateway/infer",uncertain,bearer,202);
+  assert.equal(unresolved.status,"needs_review");
+  assert.equal(unresolved.reused,false);
+  assert.equal((await call("/gateway/infer",uncertain,bearer,202)).reused,true);
+  assert.equal(calls,2);
+  await call("/admin/budget-db-status",{online:false});
+  const original=await readOrders(bearer);
+  assert.equal(original.pending.status,"needs_review");
+  assert.equal(original.pending.cost_cents,null);
+  assert.equal(original.pending.reserved_cents,100);
+  assert.equal(original.settled.status,"settled");
+  assert.equal(original.settled.cost_cents,100);
+  const change=await call("/admin/revoke",{tenant_id:"qa",subject:other.subject});
+  const before=totals(await call("/admin/overview"));
+  assert.deepEqual(before,{frozen:true,orders:2,settled:1,held_cents:100,spent_cents:100,remaining_cents:49_800});
   await stop();
   const journal=dump("journal");
   assert.ok(journal.includes("BEGIN ENCRYPTED PRIVATE KEY") && !journal.includes(signingPassphrase));
-  assert.ok(!journal.includes(token)&&!journal.includes(bearer)&&!journal.includes("仅供隔离验收"));
-  psql("rh_test","CREATE DATABASE rh_restored;");
+  assert.ok(!journal.includes(token)&&!journal.includes(bearer)&&!journal.includes("仅供隔离验收")&&!journal.includes("合成上游结果未知"));
+  psql("rh_test","CREATE DATABASE rh_restored TEMPLATE template0;");
   psql("rh_restored",primary);
   psql("rh_restored",journal);
   await start("rh_restored");
   assert.equal(current.publicKeyHex,pinned);
-  await call("/admin/pair",other,token,403);
+  // 恢复后先查两笔原单，全程不解冻、不重提模型请求。
   const renewed=await login();
-  const reused=await call("/gateway/infer",payload,renewed);
-  assert.equal(reused.reused,true);
-  assert.equal(calls,1);
+  const restored=await readOrders(renewed);
+  assert.deepEqual(restored,original);
+  const revokedStatus=await call("/admin/pair",other,token,403);
   const overview=await call("/admin/overview");
   assert.equal(overview.storage,"postgresql");
-  assert.equal(overview.tenants[0].budget_remaining_cents,49_900);
-  assert.equal(overview.settlements,1);
-  assert.ok((await call("/admin/audit")).logs.some(row=>row.event==="restore.replayed"));
-  console.log("PostgreSQL 16 隔离演练通过。企业签名重启及恢复一致，第二实例被拒，8 次并发仅结算 1 次，旧主库和新流水恢复后撤权有效，重发未二次调用。");
+  assert.equal(overview.revocation_seq,change.revocation_seq);
+  assert.deepEqual(totals(overview),before);
+  const diagnostics=await call("/admin/diagnostics",{manual:true});
+  assert.deepEqual(diagnostics.ledger,{frozen:true,reserved:0,needs_review:1,settled:1});
+  assert.equal(diagnostics.revocation_seq,change.revocation_seq);
+  const replayed=(await call("/admin/audit")).logs.some(row=>row.event==="restore.replayed");
+  assert.ok(replayed);
+  // 合成凭证确认只应结算 60 虚拟分。相同凭证重提结果相同，不再扣款。
+  const proof={request_id:uncertain.request_id,payload_digest:restored.pending.payload_digest,
+    settled_cents:60,evidence_id:"qa-reviewed"};
+  await call("/admin/resolve",{...proof,payload_digest:"wrong"},token,409);
+  assert.deepEqual(totals(await call("/admin/overview")),before);
+  const onceSettled=await call("/admin/resolve",proof);
+  const first=totals(await call("/admin/overview"));
+  assert.deepEqual(first,{frozen:true,orders:2,settled:2,held_cents:0,spent_cents:160,remaining_cents:49_840});
+  assert.deepEqual(await call("/admin/resolve",proof),onceSettled);
+  await call("/admin/resolve",{...proof,settled_cents:70},token,409);
+  const final=await readOrders(renewed);
+  assert.deepEqual(final.pending,onceSettled);
+  assert.deepEqual(final.settled,original.settled);
+  assert.deepEqual(totals(await call("/admin/overview")),first);
+  const events=(await call("/admin/audit")).logs;
+  assert.equal(events.filter(row=>row.event==="admin.resolve").length,1);
+  assert.equal(current.getUpstreamCalls(),0);
+  assert.equal(calls,2);
+  evidence={verified_at_utc:new Date().toISOString(),postgres_version_num:pgVersion,
+    engine:"postgres:16-alpine",isolated,synthetic:true,original_parallel_requests:rows.length,
+    original_upstream_calls:calls,restored_upstream_calls:current.getUpstreamCalls(),
+    restored_original_receipts_match:isDeepStrictEqual(restored,original),revoked_pairing_status:revokedStatus,
+    signing_identity_unchanged:current.publicKeyHex===pinned,second_instance_denied:secondDenied,replayed_policy:replayed,
+    before_restore:before,after_restore:totals(overview),after_duplicate_resolution:first,
+    resolution_audit_count:events.filter(row=>row.event==="admin.resolve").length};
 } finally {
   try { await stop(); }
   finally { docker(["stop","--time","5",id]); }
 }
+const removed=docker(["ps","--all","--filter","id="+id,"--quiet"]).trim()==="";
+assert.ok(removed,"临时演练容器未移除");
+console.log(JSON.stringify({...evidence,temporary_container_removed:removed}));
