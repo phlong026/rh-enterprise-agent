@@ -9,6 +9,7 @@ mod index;
 mod migration;
 mod minutes;
 mod netcheck;
+mod org;
 mod paths;
 mod preview;
 mod publish;
