@@ -1,87 +1,28 @@
-// T07 今日任务看板测试（AC07A 分组、AC07B 陈旧事件防护的前端口径）。
-import { expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import TodayBoardView from "./TodayBoard";
-import { advanceTask, todayBoard, type TodayBoard as Board } from "../lib/bridge";
-
-vi.mock("../lib/bridge", () => ({
-  todayBoard: vi.fn(),
-  advanceTask: vi.fn(),
-}));
-
-const boardFixture: Board = {
-  waiting_confirm: [
-    { task_id: "t-weekly", title: "整理项目周报", status: "waiting_confirm", last_seq: 3 },
-  ],
-  running: [
-    { task_id: "t-photo", title: "核对现场照片", status: "running", last_seq: 2 },
-  ],
-  done: [
-    { task_id: "t-audit", title: "核对本月收款", status: "done", last_seq: 3 },
-    { task_id: "t-old", title: "审阅采购合同", status: "cancelled", last_seq: 5 },
-  ],
-};
-
-beforeEach(() => {
-  vi.mocked(todayBoard).mockReset();
-  vi.mocked(advanceTask).mockReset();
-  vi.mocked(todayBoard).mockResolvedValue(boardFixture);
+import {it,vi,expect} from "vitest";
+import {fireEvent,render,screen} from "@testing-library/react";
+import type {Header,Phase} from "../lib/trial";
+import TodayBoard from "./TodayBoard";
+const head=(status:Phase,day=0):Header=>({id:status,title:"任务 "+status,project:"",created_at:Date.now(),updated_at:Date.now()-day*86400000,status,revision:1,generation:2,skill_name:"",files:[]});
+const props={rows:[head("review"),head("publishing"),head("preparing"),head("done"),head("failed"),head("cancelled"),head("awaiting",2)],onClose:vi.fn(),onOpen:vi.fn(),refresh:vi.fn(),error:"",loading:false};
+it("AC07A 待确认、处理中、已完成只来自真实任务，历史不冒充完成",()=>{
+ render(<TodayBoard {...props}/>);
+ expect(screen.getByTestId("board-confirm").textContent).toContain("任务 review");
+ expect(screen.getByTestId("board-confirm").textContent).toContain("待核对");
+ expect(screen.getByTestId("board-working").textContent).toContain("任务 preparing");
+ expect(screen.getByTestId("board-done").textContent).toContain("任务 done");
+ expect(screen.queryByText("任务 failed")).toBeNull();
+ expect(screen.queryByText("任务 awaiting")).toBeNull();
 });
-
-it("AC07A 三组正确渲染：草稿只在待确认，历史带状态标记", async () => {
-  render(<TodayBoardView />);
-  await waitFor(() => {
-    expect(screen.getByTestId("group-waiting").textContent).toContain("整理项目周报");
-  });
-  expect(screen.getByTestId("group-running").textContent).toContain("核对现场照片");
-  expect(screen.getByTestId("group-done").textContent).toContain("核对本月收款");
-  // 失败与取消保留历史并显示标记
-  expect(screen.getByTestId("group-done").textContent).toContain("已取消");
-  // 待确认组卡片有"确认完成"动作
-  expect(screen.getByTestId("card-t-weekly").textContent).toContain("确认完成");
+it("只能打开原任务，不能手动推进虚构状态",()=>{
+ render(<TodayBoard {...props}/>);
+ fireEvent.click(screen.getByText("任务 review"));expect(props.onOpen).toHaveBeenCalledWith("review");
+ expect(screen.queryByText("推进")).toBeNull();
 });
-
-it("推进调用核验事件并用返回的新看板重绘", async () => {
-  const nextBoard: Board = {
-    waiting_confirm: [],
-    running: [],
-    done: [...boardFixture.done, { ...boardFixture.waiting_confirm[0], status: "done" }],
-  };
-  vi.mocked(advanceTask).mockResolvedValue(nextBoard);
-  render(<TodayBoardView />);
-  await waitFor(() => screen.getByTestId("card-t-weekly"));
-
-  fireEvent.click(screen.getByText("确认完成"));
-  await waitFor(() => {
-    expect(vi.mocked(advanceTask)).toHaveBeenCalledWith("t-weekly", "task.done");
-    // 待确认组清空，任务进入已完成
-    expect(screen.getByTestId("group-waiting").textContent).toContain("暂无");
-    expect(screen.getByTestId("group-done").textContent).toContain("整理项目周报");
-  });
+it("刷新期间拒绝重复点击",()=>{
+ render(<TodayBoard {...props} loading/>);fireEvent.click(screen.getByLabelText("刷新今日任务"));expect(props.refresh).not.toHaveBeenCalled();
 });
-
-it("推进期间按钮禁用（单飞防重）", async () => {
-  vi.mocked(advanceTask).mockReturnValue(new Promise(() => {}));
-  render(<TodayBoardView />);
-  await waitFor(() => screen.getByTestId("card-t-weekly"));
-
-  const button = screen.getByText("确认完成");
-  fireEvent.click(button);
-  expect((button as HTMLButtonElement).disabled).toBe(true);
-});
-
-it("后端不可用时错误可见", async () => {
-  vi.mocked(todayBoard).mockRejectedValue("存储不可用");
-  render(<TodayBoardView />);
-  await waitFor(() => {
-    expect(screen.getByTestId("board-error").textContent).toContain("存储不可用");
-  });
-});
-
-it("refreshToken 变化时重新拉取看板（提交新任务后自动刷新）", async () => {
-  const { rerender } = render(<TodayBoardView refreshToken={0} />);
-  await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(1));
-
-  rerender(<TodayBoardView refreshToken={1} />);
-  await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(2));
+it("后端不可用时错误可见",()=>{render(<TodayBoard {...props} error="连接中断"/>);expect(screen.getByText("连接中断")).toBeTruthy();});
+it("更新后的任务立即替换旧状态",()=>{
+ const {rerender}=render(<TodayBoard {...props}/>);rerender(<TodayBoard {...props} rows={[head("done")]}/>);
+ expect(screen.queryByText("任务 review")).toBeNull();expect(screen.getByText("任务 done")).toBeTruthy();
 });

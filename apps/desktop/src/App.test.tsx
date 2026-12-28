@@ -1,205 +1,113 @@
-// T05 工作台交互测试（AC05A、AC05B 与宿主桥约束）。
-import { describe, expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+// 使用与打包桌面相同的 IPC 名称验证工作台，不用样本任务支撑正常界面。
+import {beforeEach, describe, it, expect,vi} from "vitest";
+import {fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {invoke} from "@tauri-apps/api/core";
 import App from "./App";
-import { advanceTask, fetchUsageSettings, fetchWorkspace, finalizePreview, listProjects, listSamples, previewPage, replaceSampleFile, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
 
-vi.mock("./lib/bridge", () => ({
-  fetchWorkspace: vi.fn(),
-  listSamples: vi.fn(),
-  submitTask: vi.fn(),
-  listProjects: vi.fn(),
-  searchLocal: vi.fn(),
-  todayBoard: vi.fn(),
-  advanceTask: vi.fn(),
-  searchSkills: vi.fn(),
-  setSkillEnabled: vi.fn(),
-  requestSkillActivation: vi.fn(),
-  previewPage: vi.fn(),
-  finalizePreview: vi.fn(),
-  replaceSampleFile: vi.fn(),
-  fetchUsageSettings: vi.fn(),
-  switchIdentityMode: vi.fn(),
-  setGatewayUrl: vi.fn(),
-  signOut: vi.fn(),
-  sidecarProbe: vi.fn(),
-  listRealSamples: vi.fn().mockResolvedValue([]),
-  parseRealSample: vi.fn(),
-  reconcileRealSample: vi.fn(),
-  exportOfficeArtifact: vi.fn(),
-}));
-
-const workspaceFixture = {
-  identifier: "com.ronghe.enterprise-agent",
-  data_root: "/mock/AppData/com.ronghe.enterprise-agent",
-  subdirs: ["db", "skills", "artifacts", "tmp"],
-};
-
-const samplesFixture = [
-  { id: "sample-progress", name: "工程进度.xlsx", kind: "xlsx", note: "进度表" },
-  { id: "sample-photos", name: "现场照片.zip", kind: "zip", note: "照片包" },
-];
-
-function setupBridge() {
-  vi.mocked(fetchWorkspace).mockResolvedValue(workspaceFixture);
-  vi.mocked(listSamples).mockResolvedValue(samplesFixture);
-  vi.mocked(submitTask).mockResolvedValue({ task_id: "t-abc", title: "整理项目周报" });
-  vi.mocked(listProjects).mockResolvedValue([]);
-  vi.mocked(searchLocal).mockResolvedValue({ hits: [], notice: "输入关键词后搜索" });
-  vi.mocked(todayBoard).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
-  vi.mocked(advanceTask).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
-  vi.mocked(searchSkills).mockResolvedValue([]);
-  vi.mocked(previewPage).mockResolvedValue({
-    request_id: "pv-x",
-    subject: "local",
-    task_id: "t-x",
-    artifact_id: "sample-weekly",
-    revision: 1,
-    page: 1,
-    total_pages: 6,
-    content: "样例内容 第 1/6 页 · v1",
-  });
-  vi.mocked(finalizePreview).mockResolvedValue("定稿通过（v1）");
-  vi.mocked(replaceSampleFile).mockResolvedValue(2);
-  vi.mocked(fetchUsageSettings).mockResolvedValue({
-    mode: "standalone",
-    model_route: "local-rules",
-    gateway_url: null,
-    data_dir: "files/standalone",
-    scope: "本机技能 + 本机规则（无云端）",
-  });
-}
-
-function typeDraft(text: string) {
-  const input = screen.getByTestId("task-input") as HTMLInputElement;
-  fireEvent.change(input, { target: { value: text } });
-  return input;
-}
-
-beforeEach(() => {
-  vi.mocked(submitTask).mockReset();
-  vi.mocked(listSamples).mockReset();
-  vi.mocked(fetchWorkspace).mockReset();
-  vi.mocked(todayBoard).mockReset();
-  setupBridge();
+vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
+vi.mock("@tauri-apps/api/event",()=>({listen:vi.fn(async()=>()=>{})}));
+const skill={skill_id:"builtin-recon",name:"财务对账",kind:"recon",version:"1",source:"builtin",state:"active"};
+const pick={id:"file-1",name:"十二月流水.csv",size:10,expires_at:Date.now()+500000,sha256:"1".repeat(64)};
+const opts={project:"",title:"",next_week:"",period:"",previous_pct:null,planned_pct:null,page_notes:[],page_titles:[]};
+const head={id:"task-12345678",title:"核对本月收款",files:[],skill_name:"财务对账",project:"",created_at:Date.now(),updated_at:Date.now(),status:"awaiting",revision:0,generation:1};
+const job={head,skill,options:opts,preview:null,warnings:[],steps:[],error:"",sha256:"",extension:"",receipt:null,inference:null};
+const send=vi.fn();
+let rows:typeof head[]=[];
+const calls=(name:string)=>vi.mocked(invoke).mock.calls.filter(c=>c[0]===name);
+beforeEach(()=>{
+  vi.clearAllMocks(); localStorage.clear(); rows=[];
+  send.mockImplementation(async()=>{rows=[head];return job;});
+  vi.mocked(invoke).mockImplementation((async (cmd:string)=>{
+    switch(cmd) {
+      case "current_identity":return null;
+      case "list_trial_skills":return [skill];
+      case "trial_history":return rows;
+      case "match_trial_skills":return {candidates:[],notice:null,local_only:true};
+      case "pick_business_files":return [pick];
+      case "sample_attachments":return [pick,{...pick,id:"file-2",name:"台账.csv"}];
+      case "trial_create":return send();
+      case "trial_job":return job;
+      default:return [];
+    }
+  }) as typeof invoke);
 });
-
-describe("AC05A 视图切换与状态保留", () => {
-  it("切换视图再返回：草稿保留、选中项正确", () => {
-    render(<App />);
-    typeDraft("用进度表整理周报");
-    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("用进度表整理周报");
-
-    // 切到搜索再返回新任务
+async function openHome(){
+  render(<App/>);
+  return await screen.findByTestId("task-input") as HTMLTextAreaElement;
+}
+function change(input:HTMLElement,value:string){fireEvent.change(input,{target:{value}});}
+const submit=()=>fireEvent.click(screen.getByTestId("send-task"));
+describe("AC05A 工作台导航和真实历史",()=>{
+  it("初次没有演示任务，切换搜索和项目保留草稿、滚动与选中项",async()=>{
+    const input=await openHome();
+    expect(screen.queryByText("审阅采购合同")).toBeNull();
+    change(input,"整理周报");
+    const main=screen.getByTestId("main-scroll");main.scrollTop=120;
     fireEvent.click(screen.getByTestId("nav-search"));
-    expect(screen.getByTestId("view-title").textContent).toBe("搜索");
     expect(screen.getByTestId("nav-search").getAttribute("aria-current")).toBe("page");
-
-    fireEvent.click(screen.getByTestId("nav-home"));
-    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("用进度表整理周报");
-    expect(screen.getByTestId("nav-home").getAttribute("aria-current")).toBe("page");
-  });
-
-  it("切换视图再返回：滚动位置保留", () => {
-    render(<App />);
-    const main = screen.getByTestId("main-scroll") as HTMLElement;
-    main.scrollTop = 120;
-
-    fireEvent.click(screen.getByTestId("nav-projects"));
-    // 离开时记录，进入新视图归零
     expect(main.scrollTop).toBe(0);
-
+    fireEvent.click(screen.getByTestId("nav-projects"));
     fireEvent.click(screen.getByTestId("nav-home"));
     expect(main.scrollTop).toBe(120);
+    expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("整理周报");
+  });
+  it("最近任务来自持久历史，点击打开原任务号",async()=>{
+    rows=[head];await openHome();
+    fireEvent.click((await screen.findAllByText(head.title))[0]);
+    await waitFor(()=>expect(calls("trial_job")[0]?.[1]).toMatchObject({id:head.id,scope:"local"}));
+    expect(calls("trial_create")).toHaveLength(0);
   });
 });
-
-describe("AC05B 提交安全", () => {
-  it("中文选词组合中按回车不提交，组合结束后回车提交一次", () => {
-    render(<App />);
-    const input = typeDraft("核对本月收款");
-
-    // 组合开始：选词过程中的回车不得提交
-    fireEvent.compositionStart(input);
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(vi.mocked(submitTask)).not.toHaveBeenCalled();
-
-    // 组合结束后的回车：提交
-    fireEvent.compositionEnd(input);
-    fireEvent.keyDown(input, { key: "Enter" });
-    expect(vi.mocked(submitTask)).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(submitTask)).toHaveBeenCalledWith("核对本月收款");
+describe("AC05B 提交安全",()=>{
+  it("空白禁止，中文选词及换行不提交，组合结束回车提交一次",async()=>{
+    const input=await openHome();
+    expect((screen.getByTestId("send-task") as HTMLButtonElement).disabled).toBe(true);
+    change(input,head.title);
+    fireEvent.compositionStart(input);fireEvent.keyDown(input,{key:"Enter"});
+    fireEvent.compositionEnd(input);fireEvent.keyDown(input,{key:"Enter",shiftKey:true});
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(input,{key:"Enter"});
+    await waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
+    expect(calls("trial_create")[0][1]).toMatchObject({scope:"local",request:{title:head.title,files:[],model_port:null}});
   });
-
-  it("双击发送只创建一次任务（单飞防重）", async () => {
-    // 挂起的 Promise 模拟后端处理中
-    vi.mocked(submitTask).mockReturnValue(new Promise(() => {}));
-    render(<App />);
-    typeDraft("整理项目周报");
-
-    const send = screen.getByTestId("send-task");
-    fireEvent.click(send);
-    fireEvent.click(send);
-    expect(vi.mocked(submitTask)).toHaveBeenCalledTimes(1);
-    expect((send as HTMLButtonElement).disabled).toBe(true);
+  it("双击只创建一次，提交期间新草稿不随旧回执清空",async()=>{
+    let finish!:(value:unknown)=>void;
+    send.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+    const input=await openHome();change(input,"第一条");submit();submit();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect((screen.getByTestId("send-task") as HTMLButtonElement).disabled).toBe(true);
+    change(input,"第二条");finish(job);
+    await waitFor(()=>expect(calls("trial_history").length).toBeGreaterThan(1));
+    expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("第二条");
   });
-
-  it("提交成功展示回执并清空草稿", async () => {
-    render(<App />);
-    typeDraft("审阅采购合同");
-    fireEvent.click(screen.getByTestId("send-task"));
-
-    await waitFor(() => {
-      expect(screen.getByTestId("task-receipt").textContent).toContain("t-abc");
-    });
-    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("");
+  it("成功进入任务，返回新任务清空原草稿",async()=>{
+    change(await openHome(),head.title);submit();
+    expect((await screen.findByTestId("task-receipt")).textContent).toContain(head.id);
+    fireEvent.click(screen.getByTestId("nav-home"));
+    expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("");
   });
-
-  it("提交期间编辑草稿不会被异步清空，且看板会重新刷新", async () => {
-    let resolveSubmit!: (v: { task_id: string; title: string }) => void;
-    vi.mocked(submitTask).mockImplementation(
-      () => new Promise((resolve) => { resolveSubmit = resolve; }),
-    );
-    render(<App />);
-    await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(1));
-
-    typeDraft("第一条任务");
-    fireEvent.click(screen.getByTestId("send-task"));
-    typeDraft("第二条草稿");
-
-    resolveSubmit({ task_id: "t-1", title: "第一条任务" });
-    await waitFor(() => {
-      expect(screen.getByTestId("task-receipt").textContent).toContain("t-1");
-      expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(2);
-    });
-    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("第二条草稿");
-  });
-
-  it("后端拒绝时错误可见且恢复可提交", async () => {
-    vi.mocked(submitTask).mockRejectedValue("任务描述不能为空");
-    render(<App />);
-    typeDraft("x");
-    fireEvent.click(screen.getByTestId("send-task"));
-
-    await waitFor(() => {
-      expect(screen.getByTestId("task-error").textContent).toContain("任务描述不能为空");
-    });
+  it("宿主拒绝时保留输入和重试能力",async()=>{
+    send.mockRejectedValueOnce("任务描述不能为空");
+    change(await openHome(),"x");submit();
+    expect((await screen.findByTestId("task-error")).textContent).toContain("任务描述不能为空");
     expect((screen.getByTestId("send-task") as HTMLButtonElement).disabled).toBe(false);
   });
 });
-
-describe("文件选择仅走宿主桥", () => {
-  it("点击本机文件调用宿主桥并展示受控样本", async () => {
-    render(<App />);
-    fireEvent.click(screen.getByTestId("pick-files"));
-
-    await waitFor(() => {
-      expect(vi.mocked(listSamples)).toHaveBeenCalledTimes(1);
-      expect(screen.getByTestId("file-chip-sample-progress").textContent).toContain("工程进度.xlsx");
-    });
-
-    // 移除样本条
-    fireEvent.click(screen.getByLabelText("移除 工程进度.xlsx"));
-    expect(screen.queryByTestId("file-chip-sample-progress")).toBeNull();
+describe("真实选择器和显式示例",()=>{
+  it("只用宿主选取、移除文件，未调用历史样本接口",async()=>{
+    await openHome();fireEvent.click(screen.getByTestId("pick-files"));
+    expect((await screen.findByTestId("file-chip-file-1")).textContent).toContain(pick.name);
+    expect(calls("pick_business_files")).toHaveLength(1);
+    expect(calls("list_samples")).toHaveLength(0);
+    fireEvent.click(screen.getByLabelText("移除 十二月流水.csv"));
+    expect(screen.queryByTestId("file-chip-file-1")).toBeNull();
+  });
+  it("试用材料要先明确选择，再由用户确认提交",async()=>{
+    await openHome();
+    fireEvent.click(screen.getByRole("button",{name:"试用样例"}));
+    fireEvent.click(screen.getByRole("button",{name:/收款对账/}));
+    await screen.findByTestId("file-chip-file-2");
+    expect(send).not.toHaveBeenCalled();submit();
+    expect(calls("trial_create")[0][1]).toMatchObject({request:{files:["file-1","file-2"],skill_id:"builtin-recon",model_port:null}});
   });
 });

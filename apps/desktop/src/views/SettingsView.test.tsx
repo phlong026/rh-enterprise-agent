@@ -1,98 +1,35 @@
-// T10 账号与使用设置测试（AC10A 身份切换、AC10B 锁定与拒绝保留旧配置）。
-import { expect, it, vi, beforeEach } from "vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {it,expect,vi,beforeEach} from "vitest";
+import {render,screen,fireEvent,waitFor} from "@testing-library/react";
+import {invoke} from "@tauri-apps/api/core";
 import SettingsView from "./SettingsView";
-import { fetchUsageSettings, setGatewayUrl, signOut, switchIdentityMode, type UsageSettings } from "../lib/bridge";
-
-vi.mock("../lib/bridge", () => ({
-  fetchUsageSettings: vi.fn(),
-  switchIdentityMode: vi.fn(),
-  setGatewayUrl: vi.fn(),
-  signOut: vi.fn(),
-}));
-
-const standalone: UsageSettings = {
-  mode: "standalone",
-  model_route: "local-rules",
-  gateway_url: null,
-  data_dir: "files/standalone",
-  scope: "本机技能 + 本机规则（无云端）",
-};
-
-const managed: UsageSettings = {
-  mode: "managed",
-  model_route: "managed-gateway",
-  gateway_url: "https://gateway.ronghe.local",
-  data_dir: "files/managed",
-  scope: "企业技能 + 获准网关（策略锁定）",
-};
-
-beforeEach(() => {
-  vi.mocked(fetchUsageSettings).mockReset();
-  vi.mocked(switchIdentityMode).mockReset();
-  vi.mocked(setGatewayUrl).mockReset();
-  vi.mocked(signOut).mockReset();
-  vi.mocked(fetchUsageSettings).mockResolvedValue(standalone);
+vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
+const identity={tenant_id:"acme",subject:"staff",role:"工程",device_id:"desk",port:8787,expires_at:Date.now()+60000,scope:"paired"};
+const props={identity:null,port:null,onPort:vi.fn(),onIdentity:vi.fn()};
+beforeEach(()=>{vi.clearAllMocks();vi.mocked(invoke).mockImplementation((async(name:string)=>name==="workspace_info"?{data_root:"/tmp/trial"}:name==="pair_workspace"?identity:null) as typeof invoke);});
+it("受管配对检查 JSON，口令不保存进网页存储",async()=>{
+ render(<SettingsView {...props}/>);
+ const input=screen.getByLabelText("配对信息");
+ fireEvent.change(input,{target:{value:JSON.stringify({tenant_id:"acme",subject:"staff",device_id:"desk",public_key_hex:"a".repeat(64),pairing_code:"one-time-code"})}});
+ fireEvent.click(screen.getByRole("button",{name:"连接企业服务"}));
+ await waitFor(()=>expect(props.onIdentity).toHaveBeenCalledWith(identity));
+ expect(JSON.stringify(localStorage)).not.toContain("one-time-code");
 });
-
-it("AC10A 切换受管身份后目录、模型路由与权限随之切换且重启保持由后端持久化", async () => {
-  vi.mocked(switchIdentityMode).mockResolvedValue(managed);
-  render(<SettingsView />);
-  await waitFor(() => screen.getByTestId("mode-badge"));
-  expect(screen.getByTestId("mode-badge").textContent).toBe("单机身份");
-  expect(screen.getByTestId("data-dir").textContent).toBe("files/standalone");
-
-  fireEvent.click(screen.getByTestId("switch-mode"));
-  fireEvent.click(screen.getByTestId("confirm-yes"));
-
-  await waitFor(() => {
-    expect(vi.mocked(switchIdentityMode)).toHaveBeenCalledWith("managed");
-    expect(screen.getByTestId("mode-badge").textContent).toBe("受管身份");
-    expect(screen.getByTestId("data-dir").textContent).toBe("files/managed");
-    expect(screen.getByTestId("model-route").textContent).toContain("managed-gateway");
-    // 受管模式模型路由带锁定标记（AC10B 敏感项按策略锁定）
-    expect(screen.getByTestId("model-route").textContent).toContain("🔒");
-  });
+it("本机模型只能配置回环端口，拒绝无效值",async()=>{
+ render(<SettingsView {...props}/>);
+ fireEvent.change(screen.getByLabelText("模型端口"),{target:{value:"80"}});
+ fireEvent.click(screen.getByRole("button",{name:"保存模型端口"}));
+ expect(await screen.findByText(/1024/)).toBeTruthy();
+ expect(props.onPort).not.toHaveBeenCalled();
 });
-
-it("AC10B 未批准网关被拒绝且当前网关保留旧值", async () => {
-  vi.mocked(switchIdentityMode).mockResolvedValue(managed);
-  vi.mocked(setGatewayUrl).mockRejectedValue("未批准的网关地址，已保留原配置: https://evil.example.com");
-  render(<SettingsView />);
-  await waitFor(() => screen.getByTestId("gateway-save"));
-
-  fireEvent.click(screen.getByTestId("switch-mode"));
-  fireEvent.click(screen.getByTestId("confirm-yes"));
-  await waitFor(() => screen.getByTestId("gateway-input"));
-
-  fireEvent.change(screen.getByTestId("gateway-input"), { target: { value: "https://evil.example.com" } });
-  fireEvent.click(screen.getByTestId("gateway-save"));
-
-  await waitFor(() => {
-    expect(screen.getByTestId("settings-reject").textContent).toContain("未批准");
-    // 当前网关显示保留旧配置
-    expect(screen.getByTestId("gateway-current").textContent).toBe("https://gateway.ronghe.local");
-  });
-  expect(vi.mocked(fetchUsageSettings)).toHaveBeenCalledTimes(1);
+it("企业使用指定的模型路线，不能填公网地址",async()=>{
+ render(<SettingsView {...props} identity={identity}/>);
+ expect(screen.queryByLabelText("模型端口")).toBeNull();
+ expect(screen.getByText(/127.0.0.1:8787/)).toBeTruthy();
 });
-
-it("AC10B 单机模式网关输入与保存均禁用", async () => {
-  render(<SettingsView />);
-  await waitFor(() => screen.getByTestId("gateway-input"));
-  expect((screen.getByTestId("gateway-input") as HTMLInputElement).disabled).toBe(true);
-  expect((screen.getByTestId("gateway-save") as HTMLButtonElement).disabled).toBe(true);
-});
-
-it("注销经确认后还原单机默认", async () => {
-  vi.mocked(fetchUsageSettings).mockResolvedValue(managed);
-  vi.mocked(signOut).mockResolvedValue(standalone);
-  render(<SettingsView />);
-  await waitFor(() => screen.getByTestId("signout"));
-
-  fireEvent.click(screen.getByTestId("signout"));
-  fireEvent.click(screen.getByTestId("confirm-yes"));
-  await waitFor(() => {
-    expect(vi.mocked(signOut)).toHaveBeenCalledTimes(1);
-    expect(screen.getByTestId("mode-badge").textContent).toBe("单机身份");
-  });
+it("注销须再次确认且切回本机工作区",async()=>{
+ render(<SettingsView {...props} identity={identity}/>);
+ fireEvent.click(screen.getByRole("button",{name:"退出企业"}));
+ expect(props.onIdentity).not.toHaveBeenCalled();
+ fireEvent.click(screen.getByRole("button",{name:"确认退出"}));
+ await waitFor(()=>expect(props.onIdentity).toHaveBeenCalledWith(null));
 });

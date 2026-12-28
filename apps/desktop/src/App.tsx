@@ -1,157 +1,201 @@
-// 工作台外壳（R05 / T05）：文字导航切换视图；草稿、滚动位置与文件选择按视图保留。
-// 全局仅保留当前视图与草稿索引；任务详情订阅与最近任务恢复由 T07 接管。
-import { useEffect, useRef, useState } from "react";
-import Sidebar, { type ViewId } from "./components/Sidebar";
-import HomeView from "./views/HomeView";
-import PlaceholderView from "./views/PlaceholderView";
-import PreviewView from "./views/PreviewView";
-import ProjectsView from "./views/ProjectsView";
-import SearchView from "./views/SearchView";
-import SettingsView from "./views/SettingsView";
+import {useState,useEffect,useLayoutEffect,useCallback,useMemo,useRef} from "react";
+import {listen} from "@tauri-apps/api/event";
+import Sidebar,{type ViewId} from "./components/Sidebar";
+import {Icon} from "./components/Icon";
+import {available} from "./components/InputCard";
+import TodayBoard from "./components/TodayBoard";
+import HomeView,{PaperWaves} from "./views/HomeView";
 import SkillsView from "./views/SkillsView";
-import {
-  fetchWorkspace,
-  listSamples,
-  submitTask,
-  type SampleFile,
-  type TaskSubmission,
-  type WorkspaceInfo,
-} from "./lib/bridge";
+import SearchView from "./views/SearchView";
+import ProjectsView from "./views/ProjectsView";
+import ScheduleView from "./views/ScheduleView";
+import PreviewView from "./views/PreviewView";
+import SettingsView from "./views/SettingsView";
+import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type Header,type Identity,type Job} from "./lib/trial";
+import {listTrialSkills,type TrialSkill} from "./lib/skillRuntime";
 
-const VIEW_META: Record<ViewId, { title: string; description: string; ownerTask: string }> = {
-  home: { title: "新任务", description: "", ownerTask: "" },
-  search: { title: "搜索", description: "本地索引标题和获准文件名，按项目过滤。", ownerTask: "T06" },
-  projects: { title: "项目", description: "按项目找回资料、任务与成果。", ownerTask: "T06" },
-  skills: { title: "本地技能", description: "区分来源、版本与生效状态。", ownerTask: "T08" },
-  timers: { title: "定时任务", description: "低风险周期任务（首期隐藏入口）。", ownerTask: "T39" },
-};
-
-const emptyDrafts: Record<ViewId, string> = { home: "", search: "", projects: "", skills: "", timers: "" };
-
-/** 任务上下文视图：文件预览（图 04）与设置（图 01 齿轮），由入口进入，不在主导航 */
-type AppView = ViewId | "preview" | "settings";
-
-function App() {
-  const [view, setView] = useState<AppView>("home");
-  const [previewTaskId, setPreviewTaskId] = useState<string>("");
-  const [drafts, setDrafts] = useState(emptyDrafts);
-  const [files, setFiles] = useState<SampleFile[]>([]);
-  const [submitting, setSubmitting] = useState(false);
-  const [receipt, setReceipt] = useState<TaskSubmission | null>(null);
-  const [boardRefresh, setBoardRefresh] = useState(0);
-  const [error, setError] = useState<string | null>(null);
-  const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
-  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
-
-  // 滚动位置按视图记忆（AC05A）
-  const mainRef = useRef<HTMLElement | null>(null);
-  const scrollMem = useRef<Partial<Record<AppView, number>>>({});
-  const prevView = useRef<AppView>("home");
-
-  useEffect(() => {
-    fetchWorkspace()
-      .then(setWorkspace)
-      .catch((err) => setWorkspaceError(String(err)));
-  }, []);
-
-  useEffect(() => {
-    const el = mainRef.current;
-    if (!el) return;
-    scrollMem.current[prevView.current] = el.scrollTop;
-    prevView.current = view;
-    el.scrollTop = scrollMem.current[view] ?? 0;
-  }, [view]);
-
-  const setDraft = (v: ViewId, s: string) =>
-    setDrafts((d) => ({ ...d, [v]: s }));
-
-  function openPreview(taskId: string) {
-    setPreviewTaskId(taskId);
-    setView("preview");
-  }
-
-  async function handleSubmit() {
-    // 输入卡只在导航视图（预览页无草稿）
-    const v: ViewId = view === "preview" || view === "settings" ? "home" : view;
-    const submittedRaw = drafts[v];
-    const title = submittedRaw.trim();
-    if (submitting || !title) return;
-    setSubmitting(true);
-    setError(null);
-    try {
-      const result = await submitTask(title);
-      setReceipt(result);
-      setBoardRefresh((n) => n + 1);
-      // 仅在草稿未被用户在提交期间修改时清空（修复 PR#6 P2）
-      setDrafts((d) => (d[v] === submittedRaw ? { ...d, [v]: "" } : d));
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handlePickFiles() {
-    try {
-      setFiles(await listSamples());
-    } catch (err) {
-      setError(String(err));
-    }
-  }
-
-  const meta = VIEW_META[view === "preview" || view === "settings" ? "home" : view];
-
-  return (
-    <div className="flex h-screen w-screen overflow-hidden bg-white text-slate-900">
-      <Sidebar
-        active={view === "preview" || view === "settings" ? "home" : view}
-        onSelect={setView}
-        onOpenSettings={() => setView("settings")}
-        workspace={workspace}
-        workspaceError={workspaceError}
-      />
-
-      <main
-        ref={mainRef}
-        data-testid="main-scroll"
-        className="relative flex flex-1 flex-col items-center justify-center overflow-y-auto px-10"
-      >
-        {view === "home" ? (
-          <HomeView
-            draft={drafts.home}
-            onDraftChange={(v) => setDraft("home", v)}
-            onSubmit={handleSubmit}
-            onPickFiles={handlePickFiles}
-            files={files}
-            onRemoveFile={(id) =>
-              setFiles((fs) => fs.filter((f) => f.id !== id))
-            }
-            submitting={submitting}
-            receipt={receipt}
-            boardRefresh={boardRefresh}
-            error={error}
-            onPreview={openPreview}
-          />
-        ) : view === "search" ? (
-          <SearchView />
-        ) : view === "projects" ? (
-          <ProjectsView />
-        ) : view === "skills" ? (
-          <SkillsView />
-        ) : view === "preview" ? (
-          <PreviewView taskId={previewTaskId} onBack={() => setView("home")} />
-        ) : view === "settings" ? (
-          <SettingsView />
-        ) : (
-          <PlaceholderView
-            title={meta.title}
-            description={meta.description}
-            ownerTask={meta.ownerTask}
-          />
-        )}
-      </main>
-    </div>
-  );
+const modelKey="rh-trial-loopback-port";
+function getPort(){
+  try{const p=Number(localStorage.getItem(modelKey));return Number.isInteger(p)&&p>=1024&&p<=65535?p:null;}catch{return null;}
+}
+type Drop={files?:Attachment[];scope?:string;error?:string};
+type WorkProps={identity:Identity|null;switchTo:(v:Identity|null)=>void};
+function Workbench({identity,switchTo}:WorkProps){
+ const scope=identity?.scope??"local";
+ const api=useMemo(()=>trial(scope),[scope]);
+ const [port,setPort]=useState<number|null>(()=>identity?null:getPort());
+ const [view,setView]=useState<ViewId>("home");
+ const [draft,setDraft]=useState<Draft>(blankDraft);
+ const [rows,setRows]=useState<Header[]>([]);
+ const [skills,setSkills]=useState<TrialSkill[]>([]);
+ const [job,setJob]=useState<Job|null>(null);
+ const [board,setBoard]=useState(false);
+ const [compact,setCompact]=useState(false);
+ const [historyError,setHistoryError]=useState("");
+ const [loading,setLoading]=useState(false);
+ const [submitBusy,setSubmitBusy]=useState(false);
+ const [message,setMessage]=useState("");
+ const [error,setError]=useState("");
+ const [dropped,setDropped]=useState<Attachment[]>([]);
+ const [over,setOver]=useState(false);
+ const live=useRef(true),navigation=useRef(0),historySeq=useRef(0),skillSeq=useRef(0),single=useRef(false);
+ const scroll=useRef<HTMLElement>(null);
+ const positions=useRef<Partial<Record<ViewId,number>>>({});
+ const draftRef=useRef(draft),viewRef=useRef(view);
+ const change=(d:Draft)=>{draftRef.current=d;setDraft(d);setMessage("");};
+ const active=useMemo(()=>skills.filter(s=>s.state==="active"),[skills]);
+ const loadSkills=useCallback(async()=>{
+    const n=++skillSeq.current;
+    try{const result=await listTrialSkills();if(live.current&&n===skillSeq.current)setSkills(result);}
+    catch(e){if(live.current&&n===skillSeq.current){setSkills([]);setError(String(e));}}
+ },[]);
+ const refresh=useCallback(async()=>{
+   const n=++historySeq.current;setLoading(true);
+   try{
+     const data=await api.history();
+     if(live.current&&n===historySeq.current){setRows(data);setHistoryError("");}
+   }catch(e){
+     if(live.current&&n===historySeq.current){setHistoryError(String(e));setRows([]);if(identity){setSkills([]);setJob(null);setError("企业授权需要复核。请在账号与设置中重新配对。");}}
+   }finally{if(live.current&&n===historySeq.current)setLoading(false);}
+ },[api,identity]);
+ useEffect(()=>{
+    live.current=true;void refresh();void loadSkills();
+    const focus=()=>{void refresh();void loadSkills();};
+    window.addEventListener("focus",focus);
+    const timer=identity?setInterval(focus,60000):undefined;
+    return()=>{live.current=false;navigation.current++;window.removeEventListener("focus",focus);clearInterval(timer);};
+ },[loadSkills,refresh,identity]);
+ function navigate(v:ViewId){
+   positions.current[viewRef.current]=scroll.current?.scrollTop??0;
+   navigation.current++;viewRef.current=v;setView(v);setError("");setDropped([]);
+   if(v!=="job")setBoard(false);
+ }
+ useLayoutEffect(()=>{if(scroll.current)scroll.current.scrollTop=positions.current[view]??0;},[view]);
+ function openJob(id:string){
+   const n=++navigation.current;
+   setError("");
+   api.job(id).then(result=>{
+     if(!live.current||n!==navigation.current||result.head.id!==id)return;
+     setJob(result);navigate("job");if(scroll.current)scroll.current.scrollTop=0;
+     if(window.innerWidth<1120)setBoard(false);
+   }).catch(e=>{if(live.current&&n===navigation.current)setError(String(e));});
+ }
+ function applyJob(next:Job){
+    setJob(old=>old&&old.head.id===next.head.id&&old.head.generation>next.head.generation?old:next);
+ }
+ useEffect(()=>{
+   if(!job||view!=="job")return;
+   const id=job.head.id;
+   const next=rows.find(r=>r.id===id);
+   let current=true;
+   const sync=()=>{
+     api.job(id).then(value=>{if(current&&value.head.id===id)applyJob(value);}).catch(e=>{if(current)setError(String(e));});
+   };
+   if(next&&next.generation>job.head.generation)sync();
+   const poll=job.head.status==="preparing"||job.inference?.status==="pending";
+   const timer=poll?setInterval(()=>{sync();void refresh();},1800):undefined;
+   return()=>{current=false;clearInterval(timer);};
+ },[view,job?.head.id,job?.head.generation,rows,refresh]);
+ useEffect(()=>{
+   let active=true;
+   const unsubs=[
+     listen<Drop>("trial-drop",({payload})=>{
+       if(!active)return;
+       setOver(false);
+       if(payload.error){setError(payload.error);return;}
+       if(payload.scope!==scope||!payload.files?.length)return;
+       if(viewRef.current==="job"){setDropped(payload.files);return;}
+       try{const d=draftRef.current;change({...d,files:combined(d.files,payload.files)});if(viewRef.current!=="home")navigate("home");}
+       catch(e){setError(String(e));}
+     }),
+     listen("tauri://drag-enter",()=>{if(active)setOver(true);}),
+     listen("tauri://drag-leave",()=>{if(active)setOver(false);}),
+     listen("tauri://drag-drop",()=>{if(active)setOver(false);}),
+   ];
+   return()=>{active=false;for(const unlisten of unsubs)void unlisten.then(fn=>fn()).catch(()=>{});};
+ },[scope]);
+ async function pick(){
+   if(single.current)return;
+   single.current=true;setMessage("");
+   try{const next=await pickFiles();const d=draftRef.current;if(live.current&&next.length)change({...d,files:combined(d.files,next)});}
+   catch(e){if(live.current)setMessage(String(e));}finally{single.current=false;}
+ }
+ async function submit(){
+   if(single.current)return;
+   const d=draftRef.current;
+   const skill=available(active,d);
+   const title=d.title.trim()||titleFor(skill?.kind)||(d.files.length?"整理所选材料":"");
+   if(!title)return;
+   if(d.skill_id&&!skill){setMessage("所选技能未生效，请重新选择。");return;}
+   if(d.files.some(f=>f.expires_at<=Date.now())){setMessage("材料选择已过期，请移除后重新选择。");return;}
+   if(d.useModel&&!port){setMessage("请在设置中指定本机模型端口。");return;}
+   if(d.files.length&&!skill&&!d.useModel&&d.files.some(f=>f.name.toLowerCase().endsWith(".pdf"))){
+     setMessage("PDF 当前只保留文件信息，无法从中提取办公内容。请使用表格、普通文档或现场图片。");return;
+   }
+   const n=navigation.current;
+   const id=newId();
+   const payload={...d,title,skill_id:d.skill_id||(d.useModel?"":skill?.skill_id??"")};
+   setSubmitBusy(true);single.current=true;setMessage("");
+   const timer=setTimeout(()=>{if(live.current)void refresh();},500);
+   try{
+      const result=await api.create(id,payload,port);
+      if(!live.current)return;
+      void refresh();
+      if(draftRef.current===d){
+        change(blankDraft());
+        if(n===navigation.current){setJob(result);navigate("job");}
+      }else{
+        const latest=draftRef.current;
+        change({...latest,files:latest.files.filter(f=>!d.files.some(old=>old.id===f.id))});
+      }
+   }catch(e){if(live.current)setMessage(String(e));}
+   finally{clearTimeout(timer);single.current=false;if(live.current)setSubmitBusy(false);}
+ }
+ function onNew(project:string,skillId?:string){
+    const d=draftRef.current;
+    change({...d,options:{...d.options,project},skill_id:skillId??d.skill_id});navigate("home");
+ }
+ function changePort(p:number|null){
+    setPort(p);
+    try{if(p===null)localStorage.removeItem(modelKey);else localStorage.setItem(modelKey,String(p));}catch{setError("端口仅对本次会话生效。");}
+    if(!p)change({...draftRef.current,useModel:false});
+ }
+ const projects={scope,onOpen:openJob,onNew};
+ const recent=rows.find(r=>["awaiting","preparing","review","publishing"].includes(r.status));
+ return <div className={"shell view-"+view+(compact?" compact":"")+(board?" board-open":"")}>
+   {!compact&&<Sidebar active={view} identity={identity} onSelect={navigate} onOpen={openJob} rows={rows} current={job?.head.id} collapse={()=>setCompact(true)}/>}
+   <div className="stage">
+     <PaperWaves/>
+     <header className="stage-bar">
+       {compact&&<button className="icon-btn" onClick={()=>setCompact(false)} aria-label="展开侧栏"><Icon name="sidebar"/></button>}
+       {view==="job"&&<button className="link-btn" onClick={()=>navigate("home")}><Icon name="back" size={17}/>新任务</button>}
+       <div className="grow"/>
+       {!board&&<button className="board-toggle" onClick={()=>{setBoard(true);void refresh();}}><Icon name="timers" size={16}/>今日任务<Icon name="down" size={13}/></button>}
+     </header>
+     {error&&<div className="global-error" role="alert"><span>{error}</span><button aria-label="关闭提示" onClick={()=>setError("")}><Icon name="close" size={15}/></button></div>}
+     <main ref={scroll} data-testid="main-scroll">
+       {view==="home"&&<HomeView api={api} draft={draft} change={change} skills={active} pick={pick} busy={submitBusy} port={port} submit={submit} recent={recent}
+         settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
+       {view==="search"&&<SearchView {...projects}/>}
+       {view==="projects"&&<ProjectsView {...projects}/>}
+       {view==="skills"&&<SkillsView onUse={id=>onNew(draft.options.project,id)} onChange={setSkills} managed={!!identity}/>}
+       {view==="timers"&&<ScheduleView managed={!!identity}/>}
+       {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
+       {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} skills={active} update={applyJob} refresh={refresh}
+          onSettings={()=>navigate("settings")} dropped={dropped} onDropHandled={()=>setDropped([])}/>}
+       {view==="job"&&!job&&<button className="soft-btn" onClick={()=>navigate("settings")}>核对账号与设备</button>}
+     </main>
+     {over&&<div className="drop-cover"><Icon name="projects" size={32}/>松开以添加本次材料</div>}
+   </div>
+   {board&&<TodayBoard rows={rows} refresh={refresh} loading={loading} onClose={()=>setBoard(false)} onOpen={openJob} error={historyError}/>}
+ </div>;
 }
 
-export default App;
+export default function App(){
+ const [identity,setIdentity]=useState<Identity|null|undefined>(undefined);
+ const [error,setError]=useState("");
+ const [attempt,setAttempt]=useState(0);
+ useEffect(()=>{let live=true;currentIdentity().then(v=>{if(live)setIdentity(v);}).catch(e=>{if(live)setError(String(e));});return()=>{live=false;};},[attempt]);
+ if(identity===undefined)return <main className="start-state">{error?<><p>无法连接桌面工作区。请从完整的荣赫企业 Agent 应用打开。</p><button className="soft-btn" onClick={()=>{setError("");setAttempt(attempt+1);}}>重试</button></>:<p>正在打开工作区…</p>}</main>;
+ return <Workbench key={identity?.scope??"local"} identity={identity} switchTo={setIdentity}/>;
+}
