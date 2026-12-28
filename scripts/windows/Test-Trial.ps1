@@ -90,6 +90,31 @@ foreach ($row in $report.artifacts) {
 }
 if ($expected.Count -ne 0) { throw '业务成果种类不完整。' }
 
+# 在安装目录启动隔离 WebView，驱动随包的中文界面。验证者为 Rust 宿主。
+$info.Arguments = '--trial-ui-smoke'
+$process = [Diagnostics.Process]::Start($info)
+try {
+    if (-not $process.WaitForExit(180000)) { $process.Kill(); throw '界面验收超时。' }
+    $uiRoot = Join-Path $checkRoot ('Ronghe-UI-Check-' + $process.Id)
+    $uiProof = Join-Path $uiRoot 'ui-report.json'
+    if (-not [IO.File]::Exists($uiProof)) { throw ('没有生成界面记录，退出码为 ' + $process.ExitCode) }
+    $ui = [IO.File]::ReadAllText($uiProof, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($process.ExitCode -ne 0 -or $ui.verified -isnot [bool] -or -not $ui.verified) {
+        throw ('界面验收未通过，最后阶段为 ' + $ui.stopped_at)
+    }
+} finally { $process.Dispose() }
+if ($ui.os -ne 'windows' -or $ui.arch -ne 'x86_64' -or $ui.source -ne 'packaged_webview' -or
+    $ui.model_calls -ne 0 -or @($ui.artifacts).Count -ne 3) { throw '界面验收平台、来源或成果数量错误。' }
+$uiSteps = @{recon=7; weekly=8; minutes=5}
+foreach ($item in $ui.artifacts) {
+    if (-not $uiSteps.ContainsKey($item.kind) -or $uiSteps[$item.kind] -ne $item.workflow_steps -or
+        $item.checklist -ne 2 -or $item.receipt -cnotmatch '^receipt-[0-9a-f]{64}$' -or
+        $item.sha256 -cnotmatch '^[0-9a-f]{64}$') { throw '界面验收步骤或回执错误。' }
+    $uiSteps.Remove($item.kind)
+}
+[IO.File]::Copy($uiProof,(Join-Path $output 'ui-report.json'),$false)
+Write-Host '已在安装后的 WebView 实测中文首屏、技能导入、激活、传入材料、预览核对、清单确认及另存回执。'
+
 if ($env:GITHUB_ACTIONS -eq 'true') {
     $qa = Join-Path $PSScriptRoot '..\check-installed\check_installed.py'
     $evidence = Join-Path $output 'offline-audit'

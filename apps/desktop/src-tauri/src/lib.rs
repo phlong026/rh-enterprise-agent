@@ -90,6 +90,17 @@ pub fn run() {
         }
         return;
     }
+    let mut context = tauri::generate_context!();
+    if trial::ui_check::enabled() {
+        for window in &mut context.config_mut().app.windows {
+            window.visible = false;
+            window.focus = false;
+            window.incognito = true;
+            // 隐藏的 WKWebView 默认可完全挂起，只有自检窗口需要持续执行。
+            window.background_throttling =
+                Some(tauri::utils::config::BackgroundThrottlingPolicy::Disabled);
+        }
+    }
     tauri::Builder::default()
         .on_window_event(trial::files::on_drop)
         .setup(|app| {
@@ -102,6 +113,7 @@ pub fn run() {
             workspace_info,
             trial::files::pick_business_files,
             trial::sample_skill_package,
+            trial::ui_check::trial_ui_check,
             trial::search::list_trial_projects,
             trial::search::create_trial_project,
             trial::search::search_trial_jobs,
@@ -137,6 +149,6 @@ pub fn run() {
             planner::schedule_grant,
             planner::schedule_probe
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("荣赫企业 Agent 启动失败");
 }

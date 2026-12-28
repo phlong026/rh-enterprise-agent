@@ -1,0 +1,101 @@
+//! 只有独立命令行模式启用隐身 WebView 验收。使用新建的临时工作区。
+//! 页面只报告固定阶段编号，最终结论由宿主从实际任务、文件和回执重新计算。
+use super::*;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+pub(super) fn requested(arg: Option<&str>) -> bool {
+    arg == Some("--trial-ui-smoke")
+}
+
+pub(crate) fn enabled() -> bool {
+    requested(std::env::args().nth(1).as_deref())
+}
+
+pub(super) fn proof(root: &Path) -> Result<Value, String> {
+    let store = jobs::open(root)?;
+    let rows = jobs::list(&store)?;
+    let bad = "界面验收未产生三种完整成果";
+    if rows.len() != 3 {
+        return Err(bad.into());
+    }
+    let mut kinds = BTreeSet::new();
+    let mut results = Vec::new();
+    for row in rows {
+        if row.status != "done" || row.revision != 1 {
+            return Err(bad.into());
+        }
+        let job = jobs::check_publication(root, &row.id)?;
+        let skill = job.skill.ok_or(bad)?;
+        let batch = job.batch.ok_or(bad)?;
+        let receipt = job.receipt.ok_or(bad)?;
+        let expected = match skill.kind.as_str() {
+            "recon" if job.preview["net_difference_cents"] == -8000 => 7,
+            "weekly"
+                if job.preview["metrics"]["actual_pct"] == 74
+                    && job.preview["pages"][4]["title"] == "现场复核" =>
+            {
+                8
+            }
+            "minutes"
+                if job.preview["actions"]
+                    .as_array()
+                    .is_some_and(|v| v.len() == 2) =>
+            {
+                5
+            }
+            _ => return Err(bad.into()),
+        };
+        if !skill.skill_id.starts_with("personal-")
+            || !batch.confirmed
+            || batch.completed.len() != expected
+            || batch.checklist.len() != 2
+            || !kinds.insert(skill.kind.clone())
+            || job.inference.is_some()
+            || receipt.receipt_id.is_empty()
+            || Path::new(&receipt.target).parent() != Some(root.join("artifacts").as_path())
+        {
+            return Err(bad.into());
+        }
+        results.push(json!({"kind":skill.kind,"format":job.extension,"workflow_steps":expected,
+            "checklist":2,"receipt":receipt.receipt_id,"sha256":job.sha256,"version":skill.version}));
+    }
+    Ok(
+        json!({"verified":true,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
+        "source":"packaged_webview","model_calls":0,"artifacts":results}),
+    )
+}
+
+#[tauri::command]
+pub async fn trial_ui_check(app: tauri::AppHandle, phase: u16) -> Result<bool, String> {
+    if !enabled() {
+        return Ok(false);
+    }
+    if phase == 0 {
+        return Ok(true);
+    }
+    if (1100..=1410).contains(&phase) {
+        eprintln!("UI check step {}", phase - 1000);
+        return Ok(true);
+    }
+    let exit_handle = app.clone();
+    let result = blocking(move || {
+        let root = local_root(&app)?;
+        let report = if phase == 1 {
+            proof(&root)?
+        } else {
+            json!({"verified":false,"stopped_at":phase})
+        };
+        let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "界面验收报告未生成")?;
+        let dest = root.parent().ok_or("验收目录无效")?.join("ui-report.json");
+        crate::publish::write_new_verified(&dest, &bytes)?;
+        println!("{}", dest.display());
+        Ok(phase == 1)
+    })
+    .await;
+    if result.is_err() {
+        eprintln!("UI receipt verification failed at step {phase}");
+    }
+    exit_handle.exit(if result == Ok(true) { 0 } else { 3 });
+    result
+}

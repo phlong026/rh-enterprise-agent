@@ -808,7 +808,7 @@ fn settle(store: &Store, mut r: Record) -> Result<Job, String> {
     }
     Ok(r.job)
 }
-fn check_publication(root: &Path, id: &str) -> Result<Job, String> {
+pub(super) fn check_publication(root: &Path, id: &str) -> Result<Job, String> {
     let store = open(root)?;
     settle(&store, load(&store, id)?)
 }

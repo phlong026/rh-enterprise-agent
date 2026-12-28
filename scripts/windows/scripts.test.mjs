@@ -74,3 +74,12 @@ test("Windows 菜单用未包装的绝对路径写入 COM，回读中文和空�
   const check=load("Test-Trial.ps1");
   assert.ok(check.includes("荣赫 试用")&&check.includes("$menuItem.TargetPath -ne $app"));
 });
+
+test("在 Windows 已安装程序中驱动三类技能与预览界面并核对回执",()=>{
+  const code=load("Test-Trial.ps1");
+  for(const part of ["--trial-ui-smoke","ui-report.json","packaged_webview","workflow_steps","$ui.model_calls","Ronghe-UI-Check-"]){
+    assert.ok(code.includes(part),part);
+  }
+  const ci=load("../../.github/workflows/ci.yml");
+  assert.ok(ci.includes("dist/ui-report.json"));
+});

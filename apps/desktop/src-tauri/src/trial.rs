@@ -9,6 +9,7 @@ mod runtime;
 pub(crate) mod search;
 pub(crate) mod session;
 mod transport;
+pub(crate) mod ui_check;
 
 #[tauri::command]
 pub async fn sample_skill_package(
@@ -88,6 +89,18 @@ mod tests {
         assert!(managed_skill_policy(&local).unwrap().is_none());
         assert!(fetch_skill_packages(&local).is_err());
     }
+
+    #[test]
+    fn ui_probe_is_isolated_and_rejects_empty_or_headless_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = paths::ensure_data_layout(dir.path()).unwrap();
+        assert!(!ui_check::requested(Some("--trial-clean-session")));
+        assert!(!ui_check::requested(None));
+        assert!(ui_check::requested(Some("--trial-ui-smoke")));
+        assert!(ui_check::proof(&local).is_err());
+        jobs::smoke_business(&local, &runtime::Runtime::development().unwrap(), None).unwrap();
+        assert!(ui_check::proof(&local).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -142,9 +155,15 @@ pub(crate) fn installer_check() -> Option<Result<(), String>> {
 
 pub(crate) fn local_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     static TEMP: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
-    let base = if std::env::args().nth(1).as_deref() == Some("--trial-clean-session") {
+    let base = if ui_check::enabled()
+        || std::env::args().nth(1).as_deref() == Some("--trial-clean-session")
+    {
         TEMP.get_or_init(|| {
-            let dest = std::env::temp_dir().join(crate::crypto::random_token("Ronghe-Session")?);
+            let dest = if ui_check::enabled() {
+                std::env::temp_dir().join(format!("Ronghe-UI-Check-{}", std::process::id()))
+            } else {
+                std::env::temp_dir().join(crate::crypto::random_token("Ronghe-Session")?)
+            };
             std::fs::create_dir(&dest).map_err(|_| "无法创建临时体验目录")?;
             Ok(dest)
         })
