@@ -1,15 +1,10 @@
 mod commands;
 mod index;
 mod paths;
-<<<<<<< HEAD
 mod preview;
 mod progress;
 mod sidecar;
 mod skills;
-=======
-mod progress;
-mod sidecar;
->>>>>>> origin/main
 mod store;
 mod task_state;
 
