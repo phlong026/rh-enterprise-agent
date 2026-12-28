@@ -2,7 +2,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
-import { advanceTask, fetchWorkspace, finalizePreview, listProjects, listSamples, previewPage, replaceSampleFile, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
+import { advanceTask, fetchUsageSettings, fetchWorkspace, finalizePreview, listProjects, listSamples, previewPage, replaceSampleFile, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
 
 vi.mock("./lib/bridge", () => ({
   fetchWorkspace: vi.fn(),
@@ -18,6 +18,10 @@ vi.mock("./lib/bridge", () => ({
   previewPage: vi.fn(),
   finalizePreview: vi.fn(),
   replaceSampleFile: vi.fn(),
+  fetchUsageSettings: vi.fn(),
+  switchIdentityMode: vi.fn(),
+  setGatewayUrl: vi.fn(),
+  signOut: vi.fn(),
 }));
 
 const workspaceFixture = {
@@ -52,6 +56,13 @@ function setupBridge() {
   });
   vi.mocked(finalizePreview).mockResolvedValue("定稿通过（v1）");
   vi.mocked(replaceSampleFile).mockResolvedValue(2);
+  vi.mocked(fetchUsageSettings).mockResolvedValue({
+    mode: "standalone",
+    model_route: "local-rules",
+    gateway_url: null,
+    data_dir: "files/standalone",
+    scope: "本机技能 + 本机规则（无云端）",
+  });
 }
 
 function typeDraft(text: string) {

@@ -457,6 +457,35 @@ impl Store {
             .map_err(StoreError::from)?;
         Ok(())
     }
+
+    /// 读取元数据键（设置等小型持久化状态）。
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .map(|v| Some(v));
+        match row {
+            Ok(v) => Ok(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::Sqlite(e)),
+        }
+    }
+
+    /// 写入元数据键。
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key, value],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
 }
 
 /// 本地技能登记行。

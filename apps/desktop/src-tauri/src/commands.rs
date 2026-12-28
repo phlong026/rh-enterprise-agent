@@ -354,6 +354,45 @@ pub fn replace_sample_file(state: tauri::State<AppState>) -> Result<u32, String>
     Ok(registry.replace(crate::preview::SAMPLE_ARTIFACT))
 }
 
+// ---- 账号与使用设置（R10 / T10）----
+
+fn open_settings_store(app: &tauri::AppHandle) -> Result<crate::store::Store, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    crate::store::Store::open(&root.join("db"), LOCAL_TENANT, "default").map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn usage_settings(app: tauri::AppHandle) -> Result<crate::settings::UsageSettings, String> {
+    let store = open_settings_store(&app)?;
+    crate::settings::load(&store)
+}
+
+#[tauri::command]
+pub fn switch_identity_mode(
+    app: tauri::AppHandle,
+    mode: String,
+) -> Result<crate::settings::UsageSettings, String> {
+    let store = open_settings_store(&app)?;
+    crate::settings::switch_mode(&store, &mode)
+}
+
+/// 拒绝时返回 Err：前端保留旧配置展示（AC10B）。
+#[tauri::command]
+pub fn set_gateway_url(
+    app: tauri::AppHandle,
+    url: String,
+) -> Result<crate::settings::UsageSettings, String> {
+    let store = open_settings_store(&app)?;
+    crate::settings::set_gateway_url(&store, &url)
+}
+
+#[tauri::command]
+pub fn sign_out(app: tauri::AppHandle) -> Result<crate::settings::UsageSettings, String> {
+    let store = open_settings_store(&app)?;
+    crate::settings::sign_out(&store)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

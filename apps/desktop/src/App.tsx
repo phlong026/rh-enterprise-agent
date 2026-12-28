@@ -6,6 +6,7 @@ import HomeView from "./views/HomeView";
 import PlaceholderView from "./views/PlaceholderView";
 import PreviewView from "./views/PreviewView";
 import SearchView from "./views/SearchView";
+import SettingsView from "./views/SettingsView";
 import SkillsView from "./views/SkillsView";
 import {
   fetchWorkspace,
@@ -26,8 +27,8 @@ const VIEW_META: Record<ViewId, { title: string; description: string; ownerTask:
 
 const emptyDrafts: Record<ViewId, string> = { home: "", search: "", projects: "", skills: "", timers: "" };
 
-/** 任务上下文视图：文件预览（图 04），由看板卡片进入，不在主导航 */
-type AppView = ViewId | "preview";
+/** 任务上下文视图：文件预览（图 04）与设置（图 01 齿轮），由入口进入，不在主导航 */
+type AppView = ViewId | "preview" | "settings";
 
 function App() {
   const [view, setView] = useState<AppView>("home");
@@ -69,7 +70,7 @@ function App() {
 
   async function handleSubmit() {
     // 输入卡只在导航视图（预览页无草稿）
-    const v: ViewId = view === "preview" ? "home" : view;
+    const v: ViewId = view === "preview" || view === "settings" ? "home" : view;
     const title = drafts[v].trim();
     if (submitting || !title) return;
     setSubmitting(true);
@@ -93,13 +94,14 @@ function App() {
     }
   }
 
-  const meta = VIEW_META[view === "preview" ? "home" : view];
+  const meta = VIEW_META[view === "preview" || view === "settings" ? "home" : view];
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-slate-900">
       <Sidebar
-        active={view === "preview" ? "home" : view}
+        active={view === "preview" || view === "settings" ? "home" : view}
         onSelect={setView}
+        onOpenSettings={() => setView("settings")}
         workspace={workspace}
         workspaceError={workspaceError}
       />
@@ -130,6 +132,8 @@ function App() {
           <SkillsView />
         ) : view === "preview" ? (
           <PreviewView taskId={previewTaskId} onBack={() => setView("home")} />
+        ) : view === "settings" ? (
+          <SettingsView />
         ) : (
           <PlaceholderView
             title={meta.title}
