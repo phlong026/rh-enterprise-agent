@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Mutex;
 mod lease;
+#[cfg(test)]
+#[path = "../planner/managed_test.rs"]
+mod managed_schedule;
 
 #[cfg(test)]
 mod tests {
@@ -144,6 +147,17 @@ struct Session {
 
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 static POLICY_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn planner_target() -> Result<Option<(PathBuf, Identity)>, String> {
+    let state = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
+    match state.as_ref() {
+        None => Ok(None),
+        Some(s) if s.valid() && s.lease.is_none() && !s.identity.offline => {
+            Ok(Some((s.root.clone(), s.identity.clone())))
+        }
+        _ => Err(SESSION_ERR.into()),
+    }
+}
 
 pub(super) fn active_root(local: PathBuf) -> Result<PathBuf, String> {
     let result = ACTIVE

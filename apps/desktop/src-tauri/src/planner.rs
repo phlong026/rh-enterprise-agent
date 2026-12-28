@@ -1,4 +1,4 @@
-//! 本机只读计划（T39）。调度库保存权限、计划和统计回执，业务库只读。
+//! 当前工作区的只读计划（T39）。调度库保存权限、计划和统计回执，业务统计只读。
 //! 只用进程内 MCP JSON-RPC 传输，桌面 IPC 不能传入地址、路径、参数或命令。
 use std::{
     path::{Path, PathBuf},
@@ -8,11 +8,13 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::{Value, json};
+mod access;
+use access::{Access, Target};
 
 const TOOLS: [&str; 2] = ["task_status", "recent_drafts"];
 const PROTOCOL: &str = "2025-06-18";
 const DAY: i64 = 86_400;
-const LOCAL_ONLY: &str = "仅本机身份可管理只读计划";
+const SESSION_CHANGED: &str = "工作区或岗位权限已变更，请刷新或重新配对";
 const DISK: &str = "计划存储不可用，请检查本机工作区后重试";
 const FORBIDDEN: &str = "此工具未授权或授权已过期";
 const DATABASE: &str = "planner-v1.sqlite3";
@@ -29,7 +31,7 @@ CREATE TABLE IF NOT EXISTS history(
 );";
 
 #[derive(Debug)]
-enum Action {
+pub(crate) enum Action {
     Tick,
     Grant { tool: String, enabled: bool },
     Create { tool: String, slot: String },
@@ -46,15 +48,14 @@ fn clean_path(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn database(root: &Path) -> Result<Connection, String> {
-    let dir = root.join("db");
+fn database(target: &Target) -> Result<Connection, String> {
+    let dir = target.data.join("db");
     if !clean_path(&dir)? {
         return Err(DISK.into());
     }
-    let file = dir.join(DATABASE);
-    clean_path(&file)?;
+    clean_path(&target.file)?;
     let db = Connection::open_with_flags(
-        file,
+        &target.file,
         OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -115,13 +116,14 @@ fn statistics(root: &Path, tool: &str, now: i64) -> Result<String, String> {
     }
 }
 
-fn permitted(db: &Connection, tool: &str, now: i64) -> Result<bool, String> {
-    if !TOOLS.contains(&tool) {
+fn permitted(db: &Connection, tool: &str, clock: &Clock) -> Result<bool, String> {
+    clock.access.validate()?;
+    if !clock.access.available.contains(&tool) {
         return Ok(false);
     }
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM grants WHERE tool=?1 AND expires>?2)",
-        params![tool, now],
+        params![clock.access.key(tool), clock.now],
         |r| r.get(0),
     )
     .map_err(|_| DISK.to_string())
@@ -146,7 +148,7 @@ impl LocalMcp {
         &mut self,
         root: &Path,
         db: &Connection,
-        now: i64,
+        clock: &Clock,
         input: Value,
     ) -> Result<Value, String> {
         if input["jsonrpc"] != "2.0" {
@@ -174,7 +176,7 @@ impl LocalMcp {
             (Some("tools/list"), Stage::Ready) => {
                 let mut tools = Vec::new();
                 for name in TOOLS {
-                    if permitted(db, name, now)? {
+                    if permitted(db, name, clock)? {
                         tools.push(json!({"name":name,"description":if name=="task_status"{"本机任务状态计数"}else{"近期任务关联草稿版本数"},
                             "inputSchema":{"type":"object","properties":{},"additionalProperties":false},
                             "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}));
@@ -184,13 +186,13 @@ impl LocalMcp {
             }
             (Some("tools/call"), Stage::Ready) => {
                 let name = params["name"].as_str().unwrap_or_default();
-                if !permitted(db, name, now)?
+                if !permitted(db, name, clock)?
                     || params["arguments"] != json!({})
                     || !params.as_object().is_some_and(|obj| obj.len() == 2)
                 {
                     return Ok(error(-32602, "只允许已授权的无参数统计"));
                 }
-                match statistics(root, name, now) {
+                match statistics(root, name, clock.now) {
                     Ok(text) => json!({"content":[{"type":"text","text":text}],"isError":false}),
                     Err(_) => {
                         json!({"content":[{"type":"text","text":"无法读取本机统计"}],"isError":true})
@@ -203,9 +205,9 @@ impl LocalMcp {
     }
 }
 
-fn mcp_read(root: &Path, db: &Connection, tool: &str, now: i64) -> Result<String, String> {
+fn mcp_read(root: &Path, db: &Connection, tool: &str, clock: &Clock) -> Result<String, String> {
     let mut mcp = LocalMcp::default();
-    let mut send = |request: Value| mcp.dispatch(root, db, now, request);
+    let mut send = |request: Value| mcp.dispatch(root, db, clock, request);
     let init = send(
         json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{
         "protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"rh-planner","version":"1.0.0"}}}),
@@ -234,19 +236,21 @@ fn mcp_read(root: &Path, db: &Connection, tool: &str, now: i64) -> Result<String
 }
 
 struct Clock {
+    access: Access,
     now: i64,
     minute: String,
     tomorrow: String,
 }
 
 impl Clock {
-    fn new(db: &Connection, now: i64) -> Result<Self, String> {
+    fn new(db: &Connection, now: i64, access: Access) -> Result<Self, String> {
         db.query_row(
             "SELECT strftime('%Y-%m-%d %H:%M',?1,'unixepoch','localtime'),
             date(?1,'unixepoch','localtime','+1 day')",
             [now],
             |r| {
                 Ok(Self {
+                    access,
                     now,
                     minute: r.get(0)?,
                     tomorrow: r.get(1)?,
@@ -307,7 +311,7 @@ fn run_tool(
     tool: &str,
     due: Option<&str>,
 ) -> Result<(), String> {
-    if !permitted(db, tool, clock.now)? {
+    if !permitted(db, tool, clock)? {
         let state = if due.is_some() { "expired" } else { "denied" };
         return record(
             db,
@@ -318,7 +322,7 @@ fn run_tool(
             "未授权或授权过期，未执行。请检查工具授权。",
         );
     }
-    match mcp_read(root, db, tool, clock.now) {
+    match mcp_read(root, db, tool, clock) {
         Ok(detail) => record(db, clock, tool, due, "done", &detail),
         Err(_) => record(
             db,
@@ -350,6 +354,9 @@ fn tick(db: &Connection, root: &Path, clock: &Clock) -> Result<(), String> {
     for (id, tool, slot, mut next) in due {
         if !valid_slot(&slot) || !TOOLS.contains(&tool.as_str()) {
             return Err(DISK.into());
+        }
+        if !clock.access.available.contains(&tool.as_str()) {
+            continue;
         }
         if next < clock.minute {
             record(
@@ -386,14 +393,15 @@ fn apply(db: &Connection, root: &Path, clock: &Clock, action: Action) -> Result<
     match action {
         Action::Tick => {}
         Action::Grant { tool, enabled } => {
-            if !TOOLS.contains(&tool.as_str()) {
+            if !clock.access.available.contains(&tool.as_str()) {
                 return Err(FORBIDDEN.into());
             }
+            let key = clock.access.key(&tool);
             if enabled {
                 db.execute("INSERT INTO grants VALUES (?1,?2) ON CONFLICT(tool) DO UPDATE SET expires=excluded.expires",
-                    params![tool,clock.now+30*DAY]).map_err(|_|DISK)?;
+                    params![key,clock.access.until(clock.now)]).map_err(|_|DISK)?;
             } else {
-                db.execute("DELETE FROM grants WHERE tool=?1", [tool])
+                db.execute("DELETE FROM grants WHERE tool=?1", [key])
                     .map_err(|_| DISK)?;
             }
         }
@@ -401,7 +409,7 @@ fn apply(db: &Connection, root: &Path, clock: &Clock, action: Action) -> Result<
             if !valid_slot(&slot) {
                 return Err("请设置有效的每日时间".into());
             }
-            if !permitted(db, &tool, clock.now)? {
+            if !permitted(db, &tool, clock)? {
                 return Err(FORBIDDEN.into());
             }
             let count: i64 = db
@@ -428,7 +436,7 @@ fn apply(db: &Connection, root: &Path, clock: &Clock, action: Action) -> Result<
                             |r| Ok((r.get(0)?, r.get(1)?)),
                         )
                         .map_err(|_| "请刷新计划")?;
-                    if !permitted(db, &tool, clock.now)? {
+                    if !permitted(db, &tool, clock)? {
                         return Err(FORBIDDEN.into());
                     }
                     db.execute(
@@ -451,17 +459,18 @@ fn apply(db: &Connection, root: &Path, clock: &Clock, action: Action) -> Result<
 fn snapshot(db: &Connection, clock: &Clock) -> Result<Value, String> {
     let mut grants = Vec::new();
     for tool in TOOLS {
-        if permitted(db, tool, clock.now)? {
+        if permitted(db, tool, clock)? {
             let until:String=db.query_row("SELECT strftime('%Y-%m-%d %H:%M',expires,'unixepoch','localtime') FROM grants WHERE tool=?1",
-                [tool],|r|r.get(0)).map_err(|_|DISK)?;
+                [clock.access.key(tool)],|r|r.get(0)).map_err(|_|DISK)?;
             grants.push(json!({"tool":tool,"until":until}));
         }
     }
+    let allowed = &clock.access.available;
     let mut jobs = db
-        .prepare("SELECT id,tool,slot,next,enabled FROM jobs ORDER BY enabled DESC,next,id")
+        .prepare("SELECT id,tool,slot,next,enabled FROM jobs WHERE tool IN (?1,?2) ORDER BY enabled DESC,next,id")
         .map_err(|_| DISK)?;
     let jobs = jobs
-        .query_map([], |r| {
+        .query_map(params![allowed.first(), allowed.get(1)], |r| {
             Ok(json!({"id":r.get::<_,i64>(0)?,"tool":r.get::<_,String>(1)?,
         "slot":r.get::<_,String>(2)?,"next":r.get::<_,String>(3)?,"enabled":r.get::<_,bool>(4)?}))
         })
@@ -469,121 +478,178 @@ fn snapshot(db: &Connection, clock: &Clock) -> Result<Value, String> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| DISK)?;
     let mut history = db
-        .prepare("SELECT id,tool,source,at,state,detail,due FROM history ORDER BY id DESC LIMIT 50")
+        .prepare("SELECT id,tool,source,at,state,detail,due FROM history WHERE tool IN (?1,?2) OR (?3 AND tool='blocked') ORDER BY id DESC LIMIT 50")
         .map_err(|_| DISK)?;
-    let history=history.query_map([],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"tool":r.get::<_,String>(1)?,
+    let history=history.query_map(params![allowed.first(),allowed.get(1),!clock.access.managed()],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"tool":r.get::<_,String>(1)?,
         "source":r.get::<_,String>(2)?,"at":r.get::<_,String>(3)?,"state":r.get::<_,String>(4)?,"detail":r.get::<_,String>(5)?,
         "due":r.get::<_,Option<String>>(6)?}))).map_err(|_|DISK)?.collect::<Result<Vec<_>,_>>().map_err(|_|DISK)?;
-    Ok(json!({"jobs":jobs,"grants":grants,"history":history}))
+    Ok(json!({"available":allowed,"jobs":jobs,"grants":grants,"history":history}))
 }
 
-fn execute(root: &Path, action: Action, time: i64) -> Result<Value, String> {
-    crate::paths::assert_isolated(root).map_err(|_| LOCAL_ONLY)?;
-    // macOS 会把临时目录放在 /var 的系统别名下。只规范化应用目录的父级，
-    // 产品目录、db、业务子目录和库文件仍须独立拒绝符号链接。
-    if !clean_path(root)? {
-        return Err(DISK.into());
+fn wall_ms() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .map_err(|_| "请核对系统时间".to_owned())
+}
+
+fn perform(target: &Target, action: Action, time: Option<i64>) -> Result<Value, String> {
+    transaction(target, action, time, || target.policy())
+}
+
+fn transaction(
+    target: &Target,
+    action: Action,
+    time: Option<i64>,
+    recheck: impl FnOnce() -> Result<Access, String>,
+) -> Result<Value, String> {
+    let access = target.policy()?;
+    if access.available.is_empty() {
+        if !matches!(action, Action::Tick) {
+            return Err(FORBIDDEN.into());
+        }
+        // 尚未开放工具时不新建调度库，也不读取其他岗位以前的回执。
+        return target.checked(|| {
+            access.validate()?;
+            Ok(json!({"available":[],"jobs":[],"grants":[],"history":[]}))
+        });
     }
-    #[cfg(unix)]
-    let absolute = root
-        .parent()
-        .ok_or(DISK)?
-        .canonicalize()
-        .map_err(|_| DISK)?
-        .join(crate::paths::IDENTIFIER);
-    #[cfg(unix)]
-    let root = absolute.as_path();
-    let mut db = database(root)?;
+    let mut db = target.checked(|| database(target))?;
+    // 先取得调度库的写事务，再短暂核对会话。等待数据库期间不占用会话锁。
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| DISK)?;
-    tx.execute_batch(SCHEMA).map_err(|_| DISK)?;
-    let clock = Clock::new(&tx, time)?;
-    // 先按届时已有的授权判定，避免刚续期的授权补跑到期任务。
-    tick(&tx, root, &clock)?;
-    apply(&tx, root, &clock, action)?;
-    let result = snapshot(&tx, &clock)?;
-    tx.commit().map_err(|_| DISK)?;
-    Ok(result)
-}
-
-fn local_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    crate::trial::local_root(app)
-}
-
-fn in_session(root: &Path, action: Action) -> Result<Value, String> {
-    let time = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "请核对系统时间")?
-        .as_secs() as i64;
-    let mut local = false;
-    let result = crate::trial::session::with_current(root, "local", || {
-        local = true;
-        execute(root, action, time)
-    });
-    if !local {
-        return Err(LOCAL_ONLY.into());
+    let clock = Clock::new(&tx, time.unwrap_or((wall_ms()? / 1000) as i64), access)?;
+    let result = target.checked(|| {
+        tx.execute_batch(SCHEMA).map_err(|_| DISK)?;
+        clock.access.authorize(&tx, &action)?;
+        if clock.access.managed() {
+            // 只保留当前配对的授权摘要，下一次配对必须再次明确选择。
+            tx.execute(
+                "DELETE FROM grants WHERE tool NOT IN (?1,?2)",
+                params![clock.access.key(TOOLS[0]), clock.access.key(TOOLS[1])],
+            )
+            .map_err(|_| DISK)?;
+        }
+        let root = &target.data;
+        // 用户撤权、暂停和删除先于同分钟的时钟。新授权/恢复不补跑上次错过的任务。
+        if matches!(&action, Action::Grant { enabled: false, .. })
+            || matches!(&action, Action::Update{action,..} if action != "resume")
+        {
+            apply(&tx, root, &clock, action)?;
+            tick(&tx, root, &clock)?;
+        } else {
+            tick(&tx, root, &clock)?;
+            apply(&tx, root, &clock, action)?;
+        }
+        snapshot(&tx, &clock)
+    })?;
+    // 此时已释放会话锁。在线重新验签失败、岗位或设备撤权均回滚调度事务，不返回旧统计。
+    if clock.access.managed() && recheck()? != clock.access {
+        return Err(SESSION_CHANGED.into());
     }
-    result
+    target.checked(|| {
+        clock.access.validate()?;
+        tx.commit().map_err(|_| DISK)?;
+        Ok(result)
+    })
 }
 
-async fn command(app: tauri::AppHandle, action: Action) -> Result<Value, String> {
-    let root = local_root(&app)?;
-    tauri::async_runtime::spawn_blocking(move || in_session(&root, action))
-        .await
-        .map_err(|_| "请刷新后核对定时计划".to_owned())?
+#[cfg(test)]
+pub(crate) fn interrupt_before_commit(
+    local: &Path,
+    action: Action,
+    interrupt: impl FnOnce(),
+) -> Result<Value, String> {
+    let target = Target::current(local)?;
+    transaction(&target, action, None, || {
+        interrupt();
+        target.policy()
+    })
+}
+
+#[cfg(test)]
+fn execute(root: &Path, action: Action, time: i64) -> Result<Value, String> {
+    perform(&Target::local(root)?, action, Some(time))
+}
+
+pub(crate) fn in_session(local: &Path, expected: &str, action: Action) -> Result<Value, String> {
+    let target = Target::current(local)?;
+    if target.scope() != expected {
+        return Err(SESSION_CHANGED.into());
+    }
+    perform(&target, action, None)
+}
+
+async fn command(app: tauri::AppHandle, scope: String, action: Action) -> Result<Value, String> {
+    let local = crate::trial::local_root(&app)?;
+    crate::trial::blocking(move || in_session(&local, &scope, action)).await
 }
 
 #[tauri::command]
-pub async fn schedule_state(app: tauri::AppHandle) -> Result<Value, String> {
-    command(app, Action::Tick).await
+pub async fn schedule_state(app: tauri::AppHandle, scope: String) -> Result<Value, String> {
+    command(app, scope, Action::Tick).await
 }
 #[tauri::command]
 pub async fn schedule_grant(
     app: tauri::AppHandle,
+    scope: String,
     tool: String,
     enabled: bool,
 ) -> Result<Value, String> {
-    command(app, Action::Grant { tool, enabled }).await
+    command(app, scope, Action::Grant { tool, enabled }).await
 }
 #[tauri::command]
-pub async fn schedule_probe(app: tauri::AppHandle, tool: String) -> Result<Value, String> {
-    command(app, Action::Probe { tool }).await
+pub async fn schedule_probe(
+    app: tauri::AppHandle,
+    scope: String,
+    tool: String,
+) -> Result<Value, String> {
+    command(app, scope, Action::Probe { tool }).await
 }
 #[tauri::command]
 pub async fn schedule_create(
     app: tauri::AppHandle,
+    scope: String,
     tool: String,
     slot: String,
 ) -> Result<Value, String> {
-    command(app, Action::Create { tool, slot }).await
+    command(app, scope, Action::Create { tool, slot }).await
 }
 #[tauri::command]
 pub async fn schedule_update(
     app: tauri::AppHandle,
+    scope: String,
     id: i64,
     action: String,
 ) -> Result<Value, String> {
-    command(app, Action::Update { id, action }).await
+    command(app, scope, Action::Update { id, action }).await
+}
+
+pub(crate) fn wake(local: &Path, time: Option<i64>) -> Result<bool, String> {
+    let target = Target::current(local)?;
+    if !target.checked(|| target.due(time.unwrap_or((wall_ms()? / 1000) as i64)))? {
+        return Ok(false);
+    }
+    perform(&target, Action::Tick, time)?;
+    Ok(true)
 }
 
 /// 常驻轻量线程只在应用运行期间存活，无系统自启动或外部守护进程。
 pub fn start(app: tauri::AppHandle) -> Result<(), String> {
-    let root = local_root(&app)?;
+    let local = crate::trial::local_root(&app)?;
     thread::Builder::new()
         .name("rh-local-schedules".into())
         .spawn(move || {
             let mut alerted = false;
             loop {
-                if root.join("db").join(DATABASE).is_file() {
-                    match in_session(&root, Action::Tick) {
-                        Ok(_) => alerted = false,
-                        Err(error) if error != LOCAL_ONLY && !alerted => {
-                            eprintln!("[planner] 计划存储暂不可用，请在定时计划中核对运行记录。");
-                            alerted = true;
-                        }
-                        Err(_) => {}
+                match wake(&local, None) {
+                    Ok(_) => alerted = false,
+                    Err(error) if error == DISK && !alerted => {
+                        eprintln!("[planner] 计划存储暂不可用，请在定时计划中核对运行记录。");
+                        alerted = true;
                     }
+                    Err(_) => {}
                 }
                 thread::sleep(Duration::from_secs(15));
             }
@@ -642,6 +708,7 @@ mod tests {
         let store = Store::open(&root.join("db"), "local", "default").unwrap();
         store.create_task("one", "不应进入历史的工作内容").unwrap();
         let first = execute(&root, Action::Tick, at).unwrap();
+        assert_eq!(first["available"], json!(TOOLS));
         assert_eq!(first["grants"].as_array().unwrap().len(), 0);
         assert!(execute(&root, create(TASKS, "09:01"), at).is_err());
         assert!(execute(&root, grant("write", true), at).is_err());
@@ -661,6 +728,27 @@ mod tests {
         );
         assert!(!ok.to_string().contains("不应进入历史"));
         assert_eq!(store.list_tasks().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn unpaired_planner_never_accepts_a_stale_scope() {
+        let (_dir, root, _at) = base();
+        assert!(in_session(&root, "prior-session", grant(TASKS, true)).is_err());
+        assert!(!root.join("db").join(DATABASE).exists());
+        let local = in_session(&root, "local", Action::Tick).unwrap();
+        assert_eq!(local["available"], json!(TOOLS));
+    }
+
+    #[test]
+    fn revoking_at_the_scheduled_minute_does_not_execute_before_revocation() {
+        let (_dir, root, at) = base();
+        execute(&root, grant(TASKS, true), at).unwrap();
+        execute(&root, create(TASKS, "09:01"), at).unwrap();
+        let revoked = execute(&root, grant(TASKS, false), at + 60).unwrap();
+        assert_eq!(revoked["history"][0]["state"], "expired");
+        let renewed = execute(&root, grant(TASKS, true), at + 61).unwrap();
+        assert_eq!(renewed["history"], revoked["history"]);
+        assert_eq!(renewed["jobs"][0]["next"], "2026-02-11 09:01");
     }
 
     #[test]
@@ -752,7 +840,8 @@ mod tests {
         let mut mcp = LocalMcp::default();
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
-        let mut send = |msg| mcp.dispatch(&root, &db, at, msg).unwrap();
+        let clock = Clock::new(&db, at, Access::local()).unwrap();
+        let mut send = |msg| mcp.dispatch(&root, &db, &clock, msg).unwrap();
         let listing = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}});
         assert_eq!(send(listing.clone())["error"]["code"], -32601);
         let init = send(
