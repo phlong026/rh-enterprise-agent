@@ -98,6 +98,14 @@ pub struct Inspection {
     item: TrialSkill,
     current_version: Option<String>,
     duplicate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    existing: Option<ExistingCopy>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct ExistingCopy {
+    state: String,
+    verification: &'static str,
 }
 
 mod catalog;
@@ -258,19 +266,74 @@ fn list(root: &Path) -> Result<Vec<TrialSkill>, String> {
     Ok(Catalog::open(root)?.visible())
 }
 
+// 预检只描述目录原状态和本次核验结果，不用选中的原包代替已存副本。
+fn verify_copy(
+    root: &Path,
+    row: &TrialSkill,
+    policy: Option<&ManagedSkillPolicy>,
+) -> Result<(), (&'static str, String)> {
+    let loaded =
+        row.state == "active" || row.receipt.is_some() || !row.skill.activation_id.is_empty();
+    let stage = if loaded {
+        inspection::RUNTIME
+    } else {
+        inspection::BEFORE
+    };
+    catalog::verify(root, row, policy, stage).map_err(|reason| {
+        let code = if reason == inspection::UNAVAILABLE {
+            "scan_unavailable"
+        } else {
+            "copy_invalid"
+        };
+        (code, reason)
+    })?;
+    if row.pending.is_some() || row.state == "pending_activation" {
+        return Err(("unconfirmed", "上次生效未确认，请刷新目录后重新核对".into()));
+    }
+    if loaded {
+        if !matches!(row.state.as_str(), "active" | "standby") {
+            return Err(("receipt_invalid", "技能状态与原回执不符，请重新核对".into()));
+        }
+        check_receipt(row).map_err(|reason| ("receipt_invalid", reason))?;
+    }
+    Ok(())
+}
+
 fn inspect(root: &Path, filename: &str, bytes: &[u8]) -> Result<Inspection, String> {
-    let db = Catalog::open(root)?;
+    let db = catalog::Preview::open(root)?;
     let item = inspection::candidate("personal", filename, bytes, db.policy.as_ref())?;
-    let duplicate = db.check_version(&item)?;
+    let existing = if let Some(stored) = db.existing(&item)? {
+        let verification = match verify_copy(root, stored, db.policy.as_ref()) {
+            Err((code, _)) => code,
+            Ok(()) if !db.locked() => "unconfirmed",
+            Ok(()) if item.state == "quarantined" => "scan_unavailable",
+            Ok(()) => "verified",
+        };
+        Some(ExistingCopy {
+            state: stored.state.clone(),
+            verification,
+        })
+    } else {
+        None
+    };
     let current_version = db
         .items
         .iter()
-        .find(|row| row.skill.skill_id == item.skill.skill_id && row.state == "active")
+        .find(|row| {
+            row.skill.skill_id == item.skill.skill_id
+                && row.state == "active"
+                && managed::allowed(row, db.policy.as_ref())
+                && (row.skill.digest != item.skill.digest
+                    || existing
+                        .as_ref()
+                        .is_some_and(|e| e.verification == "verified"))
+        })
         .map(|row| row.skill.version.clone());
     Ok(Inspection {
         item,
         current_version,
-        duplicate,
+        duplicate: existing.is_some(),
+        existing,
     })
 }
 
@@ -298,9 +361,11 @@ fn install_checked(
     if db.check_version(&row)? {
         // 同摘要重装也要核查已落盘的副本，不能用新传入的原包替它背书。
         let i = db.locate(&row.skill.skill_id, digest)?;
-        if let Err(reason) =
-            catalog::verify(root, &db.items[i], db.policy.as_ref(), inspection::BEFORE)
-        {
+        let checked = verify_copy(root, &db.items[i], db.policy.as_ref());
+        if db.items[i].state == "quarantined" {
+            return Err("该版本已隔离，请到我的技能核对原因并手动重新核验".into());
+        }
+        if let Err((_, reason)) = checked {
             quarantine(&mut db, i, &reason)?;
             return Err(reason);
         }
@@ -915,6 +980,8 @@ mod tests {
             .unwrap()
             .item
             .skill;
+        // 首次预检不再建立安装目录，测试自行准备父目录。
+        fs::create_dir(root.join("skills")).unwrap();
         std::os::unix::fs::symlink(outside.path(), root.join("skills/personal")).unwrap();
         assert!(install(root, "SKILL.md", text.as_bytes(), &one.digest).is_err());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

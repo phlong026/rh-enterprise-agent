@@ -65,6 +65,10 @@ export interface SkillInspection {
   item: TrialSkill;
   current_version: string | null;
   duplicate: boolean;
+  existing?: {
+    state: TrialSkillState;
+    verification: "verified" | "copy_invalid" | "receipt_invalid" | "scan_unavailable" | "unconfirmed";
+  };
 }
 
 export type FolderInspection = SkillInspection & { ticket: string | null };

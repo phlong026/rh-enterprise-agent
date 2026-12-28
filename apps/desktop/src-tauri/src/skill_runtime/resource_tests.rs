@@ -372,7 +372,18 @@ fn v2_02_duplicate_install_rechecks_stored_candidate_and_keeps_current_version()
     let bytes = bundle("2.0.0", &template(512, "候选"));
     let candidate = add(root, &bytes);
     let replacement = bundle("2.0.0", &template(512, "替换"));
-    fs::write(path(root, &candidate), replacement).unwrap();
+    fs::write(path(root, &candidate), &replacement).unwrap();
+    let inspection = serde_json::to_value(inspect(root, "周报.zip", &bytes).unwrap()).unwrap();
+    assert_eq!(inspection["existing"]["verification"], "copy_invalid");
+    assert_eq!(inspection["existing"]["state"], "installed");
+    assert_eq!(inspection["current_version"], "1.0.0");
+    assert_eq!(fs::read(path(root, &candidate)).unwrap(), replacement);
+    assert!(
+        list(root)
+            .unwrap()
+            .iter()
+            .any(|row| row.skill.digest == candidate.digest && row.state == "installed")
+    );
     assert!(install(root, "周报.zip", &bytes, &candidate.digest).is_err());
     assert!(activate(root, id, &candidate.digest, false).is_err());
     assert_eq!(resolve(root, id).unwrap(), active);
@@ -384,4 +395,93 @@ fn v2_02_duplicate_install_rechecks_stored_candidate_and_keeps_current_version()
                 && row.state == "quarantined"
                 && row.receipt.is_none())
     );
+}
+
+fn duplicate_check(root: &Path, bytes: &[u8]) -> Value {
+    let db = crate::store::Store::open(&root.join("db"), "local", "default").unwrap();
+    let before = db.get_meta("trial.skills.v1").unwrap();
+    let audit = db.get_meta("trial.skills.inspection.v1").unwrap();
+    let result = serde_json::to_value(inspect(root, "原包.zip", bytes).unwrap()).unwrap();
+    assert_eq!(db.get_meta("trial.skills.v1").unwrap(), before);
+    assert_eq!(db.get_meta("trial.skills.inspection.v1").unwrap(), audit);
+    assert_eq!(result["duplicate"], true);
+    assert!(result["existing"].get("receipt").is_none());
+    result
+}
+
+#[test]
+fn t12_preflight_does_not_initialize_storage_or_recreate_a_missing_skill_root() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bytes = bundle("1.0.0", &template(512, "原包"));
+    assert!(!inspect(root, "原包.zip", &bytes).unwrap().duplicate);
+    assert!(!root.join("skills").exists());
+    assert!(!root.join("db").exists());
+    let skill = add(root, &bytes);
+    fs::rename(root.join("skills"), root.join("暂移技能目录")).unwrap();
+    let row = duplicate_check(root, &bytes);
+    assert_eq!(row["existing"]["verification"], "copy_invalid");
+    assert!(!root.join("skills").exists());
+    fs::rename(root.join("暂移技能目录"), root.join("skills")).unwrap();
+    assert_eq!(fs::read(path(root, &skill)).unwrap(), bytes);
+}
+
+#[test]
+fn t12_duplicate_preview_reports_activation_disable_standby_and_missing_files_without_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bytes = bundle("1.0.0", &template(512, "甲"));
+    let one = add(root, &bytes);
+    let id = &one.skill_id;
+    let status = |state: &str| {
+        let row = duplicate_check(root, &bytes);
+        assert_eq!(row["existing"]["state"], state);
+        assert_eq!(row["existing"]["verification"], "verified");
+    };
+    status("installed");
+    activate(root, id, &one.digest, false).unwrap();
+    status("active");
+    disable(root, id, &one.digest).unwrap();
+    status("disabled");
+    assert!(resolve(root, id).is_err());
+    activate(root, id, &one.digest, false).unwrap();
+    let two = add(root, &bundle("2.0.0", &template(512, "乙")));
+    activate(root, id, &two.digest, false).unwrap();
+    status("standby");
+    assert_eq!(resolve(root, id).unwrap().digest, two.digest);
+    let saved = path(root, &one);
+    let folder = saved.parent().unwrap();
+    fs::rename(folder, root.join("临时移走")).unwrap();
+    let row = duplicate_check(root, &bytes);
+    assert_eq!(row["existing"]["verification"], "copy_invalid");
+    assert!(!folder.exists(), "预检不得重新创建已缺失的目录");
+}
+
+#[test]
+fn t16_duplicate_preview_distinguishes_invalid_receipts_interrupted_activation_and_quarantine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bytes = bundle("1.0.0", &template(512, "甲"));
+    let one = add(root, &bytes);
+    activate(root, &one.skill_id, &one.digest, false).unwrap();
+    let change = |update: fn(&mut TrialSkill)| {
+        let mut db = Catalog::open(root).unwrap();
+        let n = db.locate(&one.skill_id, &one.digest).unwrap();
+        update(&mut db.items[n]);
+        db.save().unwrap();
+    };
+    change(|row| row.receipt.as_mut().unwrap().digest = "旧回执".into());
+    let bad = duplicate_check(root, &bytes);
+    assert_eq!(bad["existing"]["verification"], "receipt_invalid");
+    assert!(bad["current_version"].is_null());
+    assert!(install(root, "原包.zip", &bytes, &one.digest).is_err());
+    let isolated = duplicate_check(root, &bytes);
+    assert_eq!(isolated["existing"]["state"], "quarantined");
+    assert_eq!(isolated["existing"]["verification"], "verified");
+    assert!(install(root, "原包.zip", &bytes, &one.digest).is_err());
+    assert!(resolve(root, &one.skill_id).is_err());
+    change(|row| row.pending = Some("等待执行器确认".into()));
+    let interrupted = duplicate_check(root, &bytes);
+    assert_eq!(interrupted["existing"]["state"], "quarantined");
+    assert_eq!(interrupted["existing"]["verification"], "unconfirmed");
 }

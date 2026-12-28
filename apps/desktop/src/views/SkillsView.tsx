@@ -3,7 +3,7 @@ import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
   inspectTrialSkillFolder, installTrialSkillFolder, openTrialSkillRoot, type FolderInspection,
   listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, scanHealth, syncEnterpriseSkills,
-  type ScanHealth,
+  type ScanHealth, type SkillInspection,
   type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
 import "./SkillsView.css";
@@ -18,11 +18,12 @@ type Props = {
   isolated?: Record<string, string>;
 };
 type InventoryLine = { filename: string; verdict: string; detail: string };
+type ExistingNotice = Pick<InventoryLine, "verdict" | "detail">;
 type Review = {
   item: TrialSkill;
   current: TrialSkill | undefined;
   upload?: SkillUpload | { ticket: string | null };
-  duplicate?: boolean;
+  duplicate?: ExistingNotice;
   rollback?: boolean;
 };
 const sourceNames = { builtin: "内置", enterprise: "企业", personal: "个人" };
@@ -31,6 +32,27 @@ const stateNames: Record<TrialSkillState, string> = {
   pending_activation: "待生效", quarantined: "已隔离",
 };
 const actions = { weekly: "生成项目周报", recon: "核对流水与台账", minutes: "整理会议纪要" };
+
+function existingNotice(check: SkillInspection["existing"]): ExistingNotice {
+  const prefix = check?.state === "quarantined" ? "已隔离 · " : check?.state === "disabled" ? "已停用 · " : "";
+  switch (check?.verification) {
+    case "copy_invalid": return {verdict: prefix + "副本异常", detail: "本机副本缺失、不可读或内容不符。请联系管理员恢复备份，或检查原包后导入新版本。"};
+    case "receipt_invalid": return {verdict: prefix + "回执异常", detail: "请在“我的技能”中核对版本。已生效的版本需先停用，再重新申请生效。"};
+    case "scan_unavailable": return {verdict: prefix + "扫描不可用", detail: "请重启客户端，待扫描器恢复后重新核验。"};
+    case "unconfirmed": return {verdict: prefix + "生效未确认", detail: "请先刷新目录，核对版本后再手动申请生效。"};
+    case "verified": {
+      switch (check.state) {
+        case "active": return {verdict: "已生效", detail: "本机副本和生效回执已核对。"};
+        case "installed": return {verdict: "已安装 · 待启用", detail: "本机副本已核对。请在“我的技能”中确认版本并申请生效。"};
+        case "disabled": return {verdict: "已停用", detail: "如需使用，请在“我的技能”中手动启用。"};
+        case "standby": return {verdict: "历史版本", detail: "请在“我的技能”中核对当前版本，按需确认切换或回退。"};
+        case "quarantined": return {verdict: "已隔离", detail: "本次检查不解除隔离。请在“我的技能”中找到对应版本，核对原因后选择“重新核验”。"};
+        case "pending_activation": return {verdict: "生效未确认", detail: "请刷新目录，核对实际生效版本。"};
+      }
+    }
+  }
+  return {verdict: "待核对", detail: "目录中有同版本记录，缺少本机副本的核验结果。请刷新目录并重新预检。"};
+}
 
 const examples: { kind: SampleSkillKind; label: string; detail: string }[] = [
   { kind: "weekly", label: "项目周报", detail: "核对进度和现场照片，生成六页周报" },
@@ -133,6 +155,7 @@ function newer(a: string, b: string) {
 
 type CardProps = {
   versions: TrialSkill[];
+  warnings: ReadonlyMap<string, ExistingNotice>;
   scope?: string;
   busy: boolean;
   onUse?: Props["onUse"];
@@ -140,9 +163,10 @@ type CardProps = {
   mutate: (operation: () => Promise<TrialSkill[]>, success: string) => void;
 };
 
-function SkillCard({ versions, scope, busy, onUse, onReview, mutate }: CardProps) {
+function SkillCard({ versions, scope, busy, onUse, onReview, mutate, warnings }: CardProps) {
   const current = versions.find((v) => v.state === "active") ?? versions.find((v) => v.state === "disabled");
   const row = current ?? versions[0];
+  const warning = row.source === "personal" ? warnings.get(row.digest) : undefined;
   const id = row.skill_id;
   const pinText = row.pinned ? "取消固定" : "固定";
   const reader = (item: TrialSkill) => scope && !busy &&
@@ -164,8 +188,8 @@ function SkillCard({ versions, scope, busy, onUse, onReview, mutate }: CardProps
     </div>
     <div className="skill-line">
       <span>{sourceNames[row.source]} · v{row.version}</span>
-      <span data-testid={"state-" + id} className={"skill-state is-" + row.state}>{stateNames[row.state]}</span>
-      {row.state === "active" && onUse && <button disabled={busy} className="skill-link" data-testid={"use-" + id}
+      <span data-testid={"state-" + id} className={"skill-state is-" + (warning ? "quarantined" : row.state)}>{warning?.verdict ?? stateNames[row.state]}</span>
+      {row.state === "active" && !warning && onUse && <button disabled={busy} className="skill-link" data-testid={"use-" + id}
         onClick={() => onUse(row)}>选用</button>}
       {row.state === "active" && <button data-testid={"toggle-" + id} disabled={busy || row.mandatory}
         title={row.mandatory ? "企业强制技能不可停用，请联系管理员" : undefined}
@@ -176,19 +200,22 @@ function SkillCard({ versions, scope, busy, onUse, onReview, mutate }: CardProps
       {row.state === "quarantined" && <button disabled={busy} onClick={() => onReview({ item: row, current })}>重新核验</button>}
     </div>
     {row.reason && <p className="skill-warning">{row.reason}</p>}
+    {warning && <p className="skill-warning">{warning.detail}</p>}
     {reader(row)}
     <details className="skill-details"><summary>权限与版本详情</summary><Meta row={row} /></details>
     {versions.filter((v) => v !== row).map((v) => {
       const rollback = !!current && newer(current.version, v.version);
+      const issue = v.source === "personal" ? warnings.get(v.digest) : undefined;
       return <div className="skill-history" key={v.digest}>
         <div className="skill-line">
-          <span>v{v.version} · {stateNames[v.state]}</span>
+          <span>v{v.version} · {issue?.verdict ?? stateNames[v.state]}</span>
           <button disabled={busy || v.state === "pending_activation"} className="skill-link"
             onClick={() => onReview({ item: v, current, rollback })}>
-            {rollback ? "回退到" : current ? "升级到" : "启用"} {v.version}
+            {v.state === "quarantined" ? "重新核验" : rollback ? "回退到" : current ? "升级到" : "启用"} {v.version}
           </button>
         </div>
         {v.reason && <p className="skill-warning">{v.reason}</p>}
+        {issue && <p className="skill-warning">{issue.detail}</p>}
         {reader(v)}
       </div>;
     })}
@@ -215,6 +242,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [inventory, setInventory] = useState<InventoryLine[]>([]);
+  const [warnings, setWarnings] = useState(new Map<string, ExistingNotice>());
   const inventoryInput = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState("");
@@ -268,10 +296,27 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       const all = authorized(await operation());
       if (request !== generation.current) return;
       setRows(all);
+      setWarnings(previous => new Map([...previous].filter(([digest]) => {
+        const before = rows.find(row => row.digest === digest);
+        return before && all.some(row => row.digest === digest && row.activation_id === before.activation_id && row.state === before.state);
+      })));
       setReview(null);
       setNotice(success);
       onChange?.(all);
     });
+  }
+
+  function checkDuplicate({item, duplicate, existing}: SkillInspection) {
+    if (!duplicate) return undefined;
+    const notice = existingNotice(existing);
+    const listed = rows.find(row => row.source === "personal" && row.digest === item.digest);
+    setWarnings(previous => {
+      const next = new Map(previous);
+      if (existing?.verification === "verified" && existing.state === listed?.state) next.delete(item.digest);
+      else next.set(item.digest, notice);
+      return next;
+    });
+    return notice;
   }
 
   function select(read: () => Promise<SkillUpload | FolderInspection | null>) {
@@ -281,30 +326,41 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       setShowImport(false);
       const picked = await read();
       if (!picked || request !== generation.current) return;
-      const { item, current_version, duplicate } = "ticket" in picked ? picked : await inspectTrialSkill(picked);
+      const result = "ticket" in picked ? picked : await inspectTrialSkill(picked);
       if (request !== generation.current) return;
+      const { item, current_version } = result;
+      const duplicate = checkDuplicate(result);
       if ("ticket" in picked && !duplicate && !picked.ticket) throw new Error("预检已失效，请重新选择技能文件夹");
       const upload = "ticket" in picked ? { ticket: picked.ticket } : picked;
       setShowExamples(false);
-      const current = rows.find((r) => r.skill_id === item.skill_id && r.version === current_version);
+      const current = duplicate ? undefined : rows.find((r) => r.skill_id === item.skill_id && r.version === current_version);
       setReview({ item, upload, current, duplicate });
     });
   }
 
   function inspectBatch(files: File[]) {
     void perform(async () => {
+      const request = generation.current;
       setInventory([]);
       setReview(null);
       if (files.length > 30) throw new Error("每次最多盘点 30 个技能包");
       const results: InventoryLine[] = [];
       for (const file of files) {
         try {
-          const { item, duplicate } = await inspectTrialSkill(await readSkillFile(file));
+          const upload = await readSkillFile(file);
+          if (request !== generation.current) return;
+          const result = await inspectTrialSkill(upload);
+          if (request !== generation.current) return;
+          const { item } = result;
+          const duplicate = checkDuplicate(result);
           const detail = [item.name, "v" + item.version, actions[item.kind], item.license, item.files.length + " 个文件", (item.workflow?.length ?? 0) + " 个步骤"].join(" · ");
-          results.push(item.state === "quarantined"
+          results.push(duplicate
+            ? { filename: file.name, verdict: duplicate.verdict, detail: item.name + " v" + item.version + " · " + duplicate.detail }
+            : item.state === "quarantined"
             ? { filename: file.name, verdict: "隔离待审", detail: item.reason || "请在扫描器可用后重新核验。" }
-            : { filename: file.name, verdict: duplicate ? "已安装" : "可安装", detail });
+            : { filename: file.name, verdict: "可安装", detail });
         } catch (err) {
+          if (request !== generation.current) return;
           const detail = String(err);
           const adapt = ["适配", "依赖", "缺少", "请选择"].some((v) => detail.includes(v));
           results.push({ filename: file.name, verdict: adapt ? "需适配" : "禁止导入", detail });
@@ -418,9 +474,10 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
     {notice && <p role="status" className="skill-status">{notice}</p>}
     {review && <section data-testid="skill-review" className="skill-review" aria-label="核对技能">
       <h2>{review.item.name} · {review.current ? "v" + review.current.version + " → " : ""}v{review.item.version}</h2>
-      <p>{review.item.state === "quarantined" ? review.upload
+      <p>{review.duplicate ? review.duplicate.verdict + "。未重复写入。" + review.duplicate.detail
+        : review.item.state === "quarantined" ? review.upload
         ? review.item.reason || "暂时只能隔离待审，不能启用。" : "重新核验通过后才能生效，若失败将继续隔离。"
-        : review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
+        : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
       <Meta row={review.item} before={review.current} />
       {review.upload && "ticket" in review.upload && !review.duplicate &&
         <p>将在确认时重新核对原文件夹。请在 10 分钟内确认，期间请勿移动或修改文件。</p>}
@@ -435,7 +492,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       </div>
     </section>}
     <ul data-testid="skill-list" className="skill-grid">
-      {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy || loading} scope={folderScope}
+      {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} warnings={warnings} busy={busy || loading} scope={folderScope}
         onUse={onUse && ((row) => { if (onUse(row) === false) setRefresh(n => n + 1); })} onReview={setReview} mutate={mutate} />)}
       {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
         ? "当前分组没有匹配的技能" : isolated ? "没有与介质授权匹配的企业技能，请联系管理员核对。" : tab === "personal"

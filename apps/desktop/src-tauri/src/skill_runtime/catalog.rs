@@ -7,6 +7,7 @@ use std::{
 
 use super::{ManagedSkillPolicy, ResolvedSkill, TrialSkill, inspection, managed, package, receipt};
 use crate::{skillpack, store::Store};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 const KEY: &str = "trial.skills.v1";
 
@@ -43,7 +44,7 @@ fn ensure_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn path_for(root: &Path, item: &TrialSkill) -> Result<PathBuf, String> {
+fn path_for(root: &Path, item: &TrialSkill, create: bool) -> Result<PathBuf, String> {
     let id = &item.skill.skill_id;
     if !(item.source == "personal" && id.starts_with("personal-")
         || item.source == "enterprise" && id.starts_with("s-"))
@@ -52,9 +53,13 @@ fn path_for(root: &Path, item: &TrialSkill) -> Result<PathBuf, String> {
     }
     let root = root.join("skills");
     let dir = crate::source_isolation::source_install_dir(&root, &item.source, id)?;
-    ensure_dir(&root)?;
-    ensure_dir(&root.join(&item.source))?;
-    ensure_dir(&dir)?;
+    for path in [&root, &root.join(&item.source), &dir] {
+        if create {
+            ensure_dir(path)?;
+        } else if !reject_link(path)?.is_some_and(|m| m.is_dir()) {
+            return Err("已安装的技能目录缺失或不可读".into());
+        }
+    }
     let hex = skillpack::digest_hex(&item.skill.digest)?;
     let file = dir.join(format!("{hex}.{}", if item.is_zip { "zip" } else { "md" }));
     if reject_link(&file)?.is_some_and(|m| !m.is_file()) {
@@ -64,7 +69,7 @@ fn path_for(root: &Path, item: &TrialSkill) -> Result<PathBuf, String> {
 }
 
 pub(super) fn persist(root: &Path, item: &TrialSkill, bytes: &[u8]) -> Result<(), String> {
-    let file = path_for(root, item)?;
+    let file = path_for(root, item, true)?;
     if !file.try_exists().map_err(|_| "无法检查安装目录")? {
         crate::publish::write_new_verified(&file, bytes)?;
     }
@@ -112,7 +117,7 @@ pub(super) fn builtin(kind: &str) -> Result<TrialSkill, String> {
 }
 
 pub(super) fn read(root: &Path, item: &TrialSkill) -> Result<Vec<u8>, String> {
-    let path = path_for(root, item)?;
+    let path = path_for(root, item, false)?;
     let file = fs::File::open(path).map_err(|_| "已安装的技能文件缺失或不可读")?;
     let mut bytes = Vec::new();
     file.take(package::MAX_UPLOAD as u64 + 1)
@@ -151,6 +156,102 @@ pub(super) fn verify(
         return Err("技能或资源内容发生变化，请重新核对原包".into());
     }
     Ok(())
+}
+
+// 预检只读现存目录。不能触发常规打开时的建库、迁移或中断恢复。
+pub(super) struct Preview {
+    lock: Option<fs::File>,
+    pub items: Vec<TrialSkill>,
+    pub policy: Option<ManagedSkillPolicy>,
+}
+
+impl Preview {
+    pub fn open(root: &Path) -> Result<Self, String> {
+        let skills = root.join("skills");
+        if reject_link(&skills)?.is_some_and(|m| !m.is_dir()) {
+            return Err("技能目录不可用".into());
+        }
+        let path = skills.join(".catalog.lock");
+        let lock = match reject_link(&path)? {
+            Some(meta) if meta.is_file() => {
+                let file = fs::File::open(path).map_err(|_| "无法打开技能目录锁")?;
+                file.lock_shared().map_err(|_| "无法锁定技能目录")?;
+                Some(file)
+            }
+            Some(_) => return Err("技能目录锁不可用".into()),
+            None => None,
+        };
+        let policy = crate::trial::managed_skill_policy(root)?;
+        let items = read_items(root)?;
+        Ok(Self {
+            lock,
+            policy,
+            items,
+        })
+    }
+
+    pub fn existing(&self, item: &TrialSkill) -> Result<Option<&TrialSkill>, String> {
+        let found = same_version(&self.items, self.policy.as_ref(), item)?;
+        if found.is_some_and(|row| {
+            row.source != item.source || !managed::allowed(row, self.policy.as_ref())
+        }) {
+            return Err("未找到获准版本，请刷新技能列表".into());
+        }
+        Ok(found)
+    }
+
+    pub fn locked(&self) -> bool {
+        self.lock.is_some()
+    }
+}
+
+fn read_items(root: &Path) -> Result<Vec<TrialSkill>, String> {
+    const READ: &str = "无法只读核对技能目录，请刷新目录后重试";
+    // macOS 临时工作区可位于 /var 的系统别名下。仅规范化应用提供的工作区根目录。
+    if !root.try_exists().map_err(|_| READ)? {
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    let root = root.canonicalize().map_err(|_| READ)?;
+    let folder = root.join("db");
+    let file = crate::store::db_path(&folder, "local", "default").map_err(|_| READ)?;
+    for path in [&folder, &folder.join("local")] {
+        match reject_link(path)? {
+            None => return Ok(Vec::new()),
+            Some(meta) if !meta.is_dir() => return Err(READ.into()),
+            _ => {}
+        }
+    }
+    match reject_link(&file)? {
+        None => return Ok(Vec::new()),
+        Some(meta) if !meta.is_file() => return Err(READ.into()),
+        _ => {}
+    }
+    let db = Connection::open_with_flags(
+        file,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .map_err(|_| READ)?;
+    db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;")
+        .map_err(|_| READ)?;
+    let get = |key: &str| {
+        db.query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|_| READ)
+    };
+    if get("schema_version")?.and_then(|s| s.parse::<u32>().ok())
+        != Some(crate::store::SCHEMA_VERSION)
+    {
+        return Err(READ.into());
+    }
+    match get(KEY)? {
+        None => Ok(Vec::new()),
+        Some(raw) => {
+            serde_json::from_str(&raw).map_err(|_| "技能目录损坏，请联系管理员恢复本机备份".into())
+        }
+    }
 }
 
 pub(super) struct Catalog {
@@ -291,26 +392,33 @@ impl Catalog {
     }
 
     pub fn check_version(&self, item: &TrialSkill) -> Result<bool, String> {
-        if !managed::allowed(item, self.policy.as_ref()) {
-            return Err("当前身份未获准使用这个办公动作".into());
-        }
-        for other in self
-            .items
-            .iter()
-            .filter(|row| row.skill.skill_id == item.skill.skill_id)
-        {
-            if other.skill.kind != item.skill.kind {
-                return Err("同一技能不能更换办公动作，请使用新 id".into());
-            }
-            if other.skill.version == item.skill.version {
-                if other.skill.digest != item.skill.digest {
-                    return Err("同一版本内容已变更，请升级版本号再导入".into());
-                }
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        Ok(same_version(&self.items, self.policy.as_ref(), item)?.is_some())
     }
+}
+
+fn same_version<'a>(
+    items: &'a [TrialSkill],
+    policy: Option<&ManagedSkillPolicy>,
+    item: &TrialSkill,
+) -> Result<Option<&'a TrialSkill>, String> {
+    if !managed::allowed(item, policy) {
+        return Err("当前身份未获准使用这个办公动作".into());
+    }
+    for other in items
+        .iter()
+        .filter(|row| row.skill.skill_id == item.skill.skill_id)
+    {
+        if other.skill.kind != item.skill.kind {
+            return Err("同一技能不能更换办公动作，请使用新 id".into());
+        }
+        if other.skill.version == item.skill.version {
+            if other.skill.digest != item.skill.digest {
+                return Err("同一版本内容已变更，请升级版本号再导入".into());
+            }
+            return Ok(Some(other));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

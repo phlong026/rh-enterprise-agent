@@ -1,6 +1,22 @@
 # 技能风险扫描与恢复验收
 
-对应 T15、AC15A、AC15B、V2-06 和 V2-07。以下操作只使用本机临时目录、合成身份和仓库样例。
+对应 T12、T15、T16、AC15A、AC15B、V2-02、V2-06 和 V2-07。以下操作只使用本机临时目录、合成身份和仓库样例。
+
+## 怎样核对重复版本
+
+在「我的技能」中再次选择同一个文件夹、ZIP 或独立的 `SKILL.md`，或者点「盘点现有技能包」批量选择文件。版本和原包摘要相同时，宿主只读复核当前身份可见的本机副本，另行核对生效回执。核对结果不会覆盖文件、重新启用、解除隔离或清除中断的生效请求。重复的文件夹不会取得安装凭据。
+
+| 核对结果 | 可执行的操作 |
+| --- | --- |
+| 已生效 | 本机副本和生效回执都通过核对，可以按需选用 |
+| 已安装 · 待启用 | 核实版本，再点「申请生效」 |
+| 已停用或历史版本 | 手动启用，或在相应版本上确认切换、回退 |
+| 已隔离 | 在对应版本核对隔离原因，再点「重新核验」并确认。重新导入原包不会解除隔离 |
+| 副本异常 | 核对原包及许可，请管理员从备份恢复缺件或改用经过核对的新版本。预检不会创建缺失的安装目录 |
+| 回执异常或生效未确认 | 刷新目录，核对当前版本。失效的生效回执需要手动停用后重新申请生效 |
+| 扫描不可用或待核对 | 恢复扫描服务或刷新目录，重新预检后再判断 |
+
+预检接口保留 `duplicate`。命中重复版本时，新增的 `existing.state` 表示本机目录记录的状态，`existing.verification` 表示本次复核结果。缺少复核信息时只显示待核对。预检不返回原安装路径或原回执，实际调用仍按当时的文件、授权和回执复核。
 
 ## 试用时怎样处理隔离
 
@@ -23,6 +39,7 @@
 在仓库根目录使用现有 Rust 工具链和 Node 运行。受管脚本只监听本机随机端口。下列命令均不连接外部模型。
 
 ```sh
+cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml --lib skill_runtime::
 cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml --lib inspection_tests::
 cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml --lib skill_guard::
 node scripts/verify-managed.mjs --scan

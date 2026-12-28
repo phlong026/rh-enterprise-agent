@@ -57,7 +57,8 @@ it("文件夹只交给技能选择器，显示版本和资源，确认仅传凭�
 });
 
 it("取消文件夹选择、重复版本、预检失败和取消安装均不自动写入", async () => {
-  const decisions = [null, { item: personal, current_version: null, duplicate: true, ticket: null },
+  const decisions = [null, { item: personal, current_version: null, duplicate: true, ticket: null,
+      existing: {state:"installed", verification:"verified"} },
     { item: personal, current_version: null, duplicate: false, ticket: "cancel" }];
   call.mockImplementation(async cmd => {
     if (cmd !== "inspect_trial_skill_folder") return [personal];
@@ -253,6 +254,87 @@ it("技能盘点逐包检查，依赖缺失与禁止脚本分别显示，不执�
   expect(report.textContent).toContain("禁止脚本");
   expect(call.mock.calls.filter(([cmd]) => cmd === "inspect_trial_skill")).toHaveLength(3);
   expect(call.mock.calls.some(([cmd]) => cmd === "install_trial_skill")).toBe(false);
+});
+
+it.each([
+  ["active","verified","已生效","回执已核对"],
+  ["installed","verified","待启用","申请生效"],
+  ["disabled","verified","已停用","手动启用"],
+  ["standby","verified","历史版本","回退"],
+  ["quarantined","verified","已隔离","重新核验"],
+  ["quarantined","copy_invalid","已隔离","副本异常"],
+  ["active","copy_invalid","副本异常","恢复备份"],
+  ["active","receipt_invalid","回执异常","重新申请生效"],
+  ["installed","unconfirmed","生效未确认","刷新目录"],
+  ["active","scan_unavailable","扫描不可用","重新核验"],
+])("T12 重复导入 %s / %s 展示宿主核对结果和人工处理路径，不重复写入",async(state,verification,label,hint)=>{
+  const entry={...personal,state};
+  const existing={state,verification};
+  call.mockImplementation(async cmd=>cmd==="inspect_trial_skill_folder"
+    ? {item:personal,existing,current_version:"1.0.0",duplicate:true,ticket:null}:[entry]);
+  render(<SkillsView onUse={vi.fn()} />);
+  personalTab();
+  await screen.findByTestId("skill-personal-work");
+  await chooseFolder();
+  const review=await screen.findByTestId("skill-review");
+  expect(review.textContent).toContain(label);
+  expect(review.textContent).toContain(hint);
+  expect(review.textContent).not.toContain("v1.0.0 → v1.0.0");
+  expect(review.querySelectorAll("button")).toHaveLength(1);
+  if(state==="active"&&verification!=="verified")expect(screen.queryByTestId("use-personal-work")).toBeNull();
+  fireEvent.click(within(review).getByRole("button",{name:"关闭"}));
+  expect(call.mock.calls.every(([cmd])=>["list_trial_skills","inspect_trial_skill_folder"].includes(cmd))).toBe(true);
+});
+
+it("T16 盘点按各个已存副本分别展示缺件、停用、隔离、待启用、历史和生效状态，旧宿主只标待核对",async()=>{
+  const checks=[
+    ["active","copy_invalid","副本异常"],["disabled","verified","已停用"],
+    ["quarantined","verified","已隔离"],["installed","verified","待启用"],
+    ["standby","verified","历史版本"],["active","verified","已生效"],
+    ["active","receipt_invalid","回执异常"],["installed","","待核对"],
+  ];
+  call.mockImplementation(async(cmd,args)=>{
+    if(cmd!=="inspect_trial_skill")return catalog;
+    const number=Number((args as {filename:string}).filename.split(".")[0]);
+    const [state,verification]=checks[number];
+    return {item:{...personal,digest:"d"+number},current_version:null,duplicate:true,existing:verification?{state,verification}:undefined};
+  });
+  render(<SkillsView />);
+  personalTab();
+  const files=checks.map((_,index)=>new File(["payload"],index+".zip"));
+  fireEvent.change(await screen.findByTestId("skill-inventory-files"),{target:{files}});
+  const results=within(await screen.findByTestId("skill-inventory-results")).getAllByRole("listitem");
+  expect(results).toHaveLength(checks.length);
+  for(const [index,item] of results.entries())expect(item.textContent).toContain(checks[index][2]);
+  expect(results[0].textContent).toContain("恢复备份");
+  expect(results[2].textContent).toContain("重新核验");
+  expect(results[7].textContent).not.toContain("已安装");
+  expect(call.mock.calls.every(([cmd])=>["list_trial_skills","inspect_trial_skill"].includes(cmd))).toBe(true);
+});
+
+it("T16 盘点途中切换工作区时停止余下包的复核，不能把上一人的状态带到新目录",async()=>{
+  let finish!:(value:unknown)=>void;
+  const paused=new Promise<unknown>(resolve=>{finish=resolve;});
+  const inspections=vi.fn(()=>paused);
+  call.mockImplementation(async cmd=>cmd==="inspect_trial_skill"?inspections():catalog);
+  const page=render(<SkillsView managed scope="first" />);
+  personalTab();
+  const reads=vi.spyOn(FileReader.prototype,"readAsDataURL");
+  const files=["first.zip","second.zip"].map(name=>new File(["payload"],name));
+  fireEvent.change(await screen.findByTestId("skill-inventory-files"),{target:{files}});
+  await waitFor(()=>expect(inspections).toHaveBeenCalledTimes(1));
+  page.rerender(<SkillsView managed scope="next" />);
+  personalTab();
+  await act(async()=>{
+    finish({item:personal,duplicate:true,existing:{state:"active",verification:"receipt_invalid"}});
+    await paused;
+  });
+  const count=reads.mock.calls.length;
+  reads.mockRestore();
+  expect(count).toBe(1);
+  expect(inspections).toHaveBeenCalledTimes(1);
+  expect(screen.queryByTestId("skill-inventory-results")).toBeNull();
+  expect(screen.getByTestId("state-personal-work").textContent).toContain("已安装");
 });
 
 it("预检逐步列出受控动作和具体阈值，不把说明标作任意程序", async () => {

@@ -58,6 +58,9 @@ fn folder_and_zip_share_digest_install_and_receipt_without_leaking_source() {
     assert_eq!(&zip.item.skill.digest, digest);
     let duplicate = preview(&shelf, &root, &src);
     assert!(duplicate.inspection.duplicate && duplicate.ticket.is_none());
+    let row = serde_json::to_value(&duplicate).unwrap();
+    assert_eq!(row["existing"]["state"], "installed");
+    assert_eq!(row["existing"]["verification"], "verified");
     fs::remove_dir_all(&src).unwrap();
     activate(&root, id, digest, false).unwrap();
     assert_eq!(resolve(&root, id).unwrap().note, "复核现场");

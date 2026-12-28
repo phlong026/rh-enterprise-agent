@@ -74,6 +74,12 @@ fn v2_07_stopped_worker_quarantines_upgrade_and_recovery_requires_a_new_activati
     assert!(inspection::health().ready);
     assert_eq!(resolve(root, &prior.skill_id).unwrap(), prior);
     assert!(resolve_pinned(root, &fresh).is_err());
+    let check =
+        serde_json::to_value(inspect(root, "SKILL.md", upgrade.as_bytes()).unwrap()).unwrap();
+    assert_eq!(check["existing"]["state"], "quarantined");
+    assert_eq!(check["existing"]["verification"], "verified");
+    assert!(install(root, "SKILL.md", upgrade.as_bytes(), &fresh.digest).is_err());
+    assert_eq!(resolve(root, &prior.skill_id).unwrap(), prior);
     activate(root, &fresh.skill_id, &fresh.digest, false).unwrap();
     let enabled = resolve(root, &fresh.skill_id).unwrap();
     assert_eq!(enabled.version, "2.0.0");
