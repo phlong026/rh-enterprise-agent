@@ -6,6 +6,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_model_check_requires_one_settled_review_matching_its_ledger() {
+        assert_eq!(
+            stage("--trial-managed-model-check").unwrap(),
+            Step::ManagedModel
+        );
+        assert!(stage("--trial-managed-model-check=18638").is_err());
+        let i = Inference {
+            request_id: format!("review-{}", "a".repeat(64)),
+            route: "enterprise".into(),
+            model: "intranet-qwen".into(),
+            status: "settled".into(),
+            fields: json!({"actual_pct":74,"plan_pct":79}),
+            output: "核对本期进度，落后计划 5 个百分点。".into(),
+            error: String::new(),
+            tokens: Some(127),
+            cost_cents: Some(100),
+            revision: 1,
+        };
+        let record = json!({"model":"intranet-qwen","request_id":i.request_id,"usage":{"total_tokens":127},
+            "status":"settled","cost_cents":100,"price_version":"trial-flat-v1"});
+        let proof = check_review(&i, &record).unwrap();
+        assert_eq!(proof["trial_units"], 100);
+        assert_eq!(proof["actual_pct"], 74);
+        assert!(!proof.to_string().contains(&i.request_id));
+        assert!(!proof.to_string().contains(&i.output));
+        for key in [
+            "status",
+            "request_id",
+            "cost_cents",
+            "price_version",
+            "model",
+            "usage",
+        ] {
+            let mut wrong = record.clone();
+            wrong[key] = Value::Null;
+            assert!(check_review(&i, &wrong).is_err(), "{key}");
+        }
+        for field in ["status", "output", "tokens", "fields", "route"] {
+            let mut bad = serde_json::to_value(&i).unwrap();
+            bad[field] = match field {
+                "tokens" => json!(0),
+                "fields" => json!({"actual_pct":75,"plan_pct":79}),
+                _ => json!(""),
+            };
+            assert!(check_review(&serde_json::from_value(bad).unwrap(), &record).is_err());
+        }
+    }
+
+    #[test]
     fn only_known_steps_and_numeric_registration_pids() {
         assert!(!requested("--trial-smoke"));
         assert!(requested("--trial-managed-check"));
@@ -77,6 +126,7 @@ const DEVICE: &str = "desk-02";
 #[derive(Debug, PartialEq)]
 enum Step {
     Managed,
+    ManagedModel,
     Register,
     Open(u32),
     Revoke(u32),
@@ -90,6 +140,7 @@ fn stage(arg: &str) -> Result<Step, String> {
     let number = |suffix: &str| restart::pid(&format!("--trial-recheck={suffix}"));
     match arg {
         "--trial-managed-check" => Ok(Step::Managed),
+        "--trial-managed-model-check" => Ok(Step::ManagedModel),
         "--trial-isolated-register" => Ok(Step::Register),
         _ if arg.starts_with("--trial-isolated-open=") => Ok(Step::Open(number(
             arg.strip_prefix("--trial-isolated-open=").ok_or(BAD)?,
@@ -194,13 +245,38 @@ fn publish(root: &Path, folder: &Path, job: &Job, name: &str) -> Result<Job, Str
     check_publication(root, &job.head.id)
 }
 
-fn summary(job: &Job, online: bool) -> Result<Value, String> {
+fn check_review(i: &Inference, record: &Value) -> Result<Value, String> {
+    if i.status != "settled"
+        || i.route != "enterprise"
+        || i.model != "intranet-qwen"
+        || !i.error.is_empty()
+        || i.output.trim().is_empty()
+        || i.cost_cents != Some(100)
+        || i.tokens.unwrap_or(0) == 0
+        || i.fields != json!({"actual_pct":74,"plan_pct":79})
+        || record["request_id"] != i.request_id
+        || record["price_version"] != "trial-flat-v1"
+        || record["cost_cents"] != 100
+        || record["usage"]["total_tokens"].as_u64() != i.tokens
+        || record["model"] != i.model
+        || record["status"] != i.status
+    {
+        return Err(BAD.into());
+    }
+    Ok(
+        json!({"status":i.status, "route":i.route,"model":i.model,"tokens":i.tokens,
+        "trial_units":i.cost_cents,"actual_pct":i.fields["actual_pct"],"plan_pct":i.fields["plan_pct"],
+        "request_fingerprint":&sha256_hex(i.request_id.as_bytes())[..16]}),
+    )
+}
+
+fn summary(job: &Job, online: bool, model: Option<Value>) -> Result<Value, String> {
     let skill = job.skill.as_ref().ok_or(BAD)?;
     let p = job.receipt.as_ref().ok_or(BAD)?;
     if p.sha256 != job.sha256
         || p.skill_digest != skill.digest
         || job.head.status != "done"
-        || job.inference.is_some()
+        || job.inference.is_some() != model.is_some()
     {
         return Err(BAD.into());
     }
@@ -212,10 +288,21 @@ fn summary(job: &Job, online: bool) -> Result<Value, String> {
     } else {
         "model_blocked"
     }] = json!(true);
+    if let Some(detail) = model {
+        let stored = job.inference.as_ref().ok_or(BAD)?;
+        if !online
+            || detail["request_fingerprint"] != sha256_hex(stored.request_id.as_bytes())[..16]
+            || detail["tokens"] != json!(stored.tokens)
+        {
+            return Err(BAD.into());
+        }
+        result["model_requests"] = json!(1);
+        result["model_review"] = detail;
+    }
     Ok(result)
 }
 
-fn online(folder: &Path, local: PathBuf, rt: &Runtime) -> Result<(), String> {
+fn online(folder: &Path, local: PathBuf, rt: &Runtime, use_model: bool) -> Result<(), String> {
     let pair = read_pair(&std::env::var("RH_TRIAL_PAIR").map_err(|_| BAD)?)?;
     let identity = session::pair(&local, pair)?;
     let root = session::active_root(local.clone())?;
@@ -227,7 +314,24 @@ fn online(folder: &Path, local: PathBuf, rt: &Runtime) -> Result<(), String> {
     {
         return Err(BAD.into());
     }
-    let first = draft(&root, rt, &skill, "qa-online-approved")?;
+    let mut first = draft(&root, rt, &skill, "qa-online-approved")?;
+    let review = if use_model {
+        let initial = first.sha256.clone();
+        first = review_model(&root, &first.head.id, first.head.generation, &initial, None)?;
+        let reviewed = first.inference.as_ref().ok_or(BAD)?;
+        let ledger = session::query(&root, &reviewed.request_id)?;
+        let mut proof = check_review(reviewed, &ledger)?;
+        if first.sha256 != initial
+            || reviewed.revision != first.head.revision
+            || review_model(&root, &first.head.id, first.head.generation, &initial, None).is_ok()
+        {
+            return Err(BAD.into());
+        }
+        proof["duplicate_blocked"] = json!(true);
+        Some(proof)
+    } else {
+        None
+    };
     let proof = publish(&root, folder, &first, "weekly.pptx")?;
     let pending = draft(&root, rt, &skill, "qa-online-blocked")?;
     let blocked = folder.join("blocked.pptx");
@@ -255,7 +359,7 @@ fn online(folder: &Path, local: PathBuf, rt: &Runtime) -> Result<(), String> {
     {
         return Err(BAD.into());
     }
-    put(folder, "report.json", &summary(&proof, true)?)
+    put(folder, "report.json", &summary(&proof, true, review)?)
 }
 
 fn isolated(
@@ -302,7 +406,7 @@ fn isolated(
             }
         }
         let result = publish(&root, folder, &job, "recon.xlsx")?;
-        return put(folder, "report.json", &summary(&result, false)?);
+        return put(folder, "report.json", &summary(&result, false, None)?);
     }
     let report: Value =
         serde_json::from_str(&read(&folder.join("report.json"), 4096)?).map_err(|_| BAD)?;
@@ -312,7 +416,7 @@ fn isolated(
             .receipt
             .as_ref()
             .is_none_or(|p| Path::new(&p.target) != folder.join("recon.xlsx"))
-        || summary(&check_publication(&root, RECON)?, false)? != report
+        || summary(&check_publication(&root, RECON)?, false, None)? != report
     {
         return Err(BAD.into());
     }
@@ -347,7 +451,7 @@ pub(in crate::trial) fn run_check(arg: &str, rt: &Runtime) -> Result<(), String>
     let step = stage(arg)?;
     let pid = std::process::id();
     let (prefix, number, new) = match step {
-        Step::Managed => ("Managed", pid, true),
+        Step::Managed | Step::ManagedModel => ("Managed", pid, true),
         Step::Register => ("Isolated", pid, true),
         Step::Open(n) | Step::Revoke(n) => ("Isolated", n, false),
     };
@@ -362,8 +466,8 @@ pub(in crate::trial) fn run_check(arg: &str, rt: &Runtime) -> Result<(), String>
         restart::ordinary(&root.join("managed"), true)?;
         root
     };
-    if step == Step::Managed {
-        return online(&folder, local, rt);
+    if step == Step::Managed || step == Step::ManagedModel {
+        return online(&folder, local, rt, step == Step::ManagedModel);
     }
     let key = std::env::var("RH_TRIAL_PUBLIC_KEY").map_err(|_| BAD)?;
     if step == Step::Register {

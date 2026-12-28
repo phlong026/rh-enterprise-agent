@@ -21,15 +21,57 @@ const osEnv=Object.fromEntries(["SystemRoot","WINDIR","SystemDrive"].filter(name
 class CheckFailure extends Error {}
 function check(condition,message) {if(!condition)throw new CheckFailure(message);}
 
-export function checkedResult(value,flow,sha256) {
+export function verificationOptions(flags) {
+  check(new Set(flags).size===flags.length&&flags.every(flag=>flag==="--mlx"||flag==="--deny-isolated"),
+    "验收选项仅支持 --mlx 与 --deny-isolated，且不得重复");
+  const deny=flags.includes("--deny-isolated"),mlx=flags.includes("--mlx");
+  return {deny,mlx,onlineFlag:mlx?"--trial-managed-model-check":"--trial-managed-check",
+    serverEnv:mlx?{RH_MODEL_ENDPOINT:"http://127.0.0.1:18638/v1/chat/completions",RH_MODEL_NAME:"default_model"}:{},
+    readyMs:mlx?120000:35000,onlineMs:mlx?180000:90000};
+}
+
+function checkedReview(value) {
+  const fields=["status","route","model","tokens","trial_units","actual_pct","plan_pct","request_fingerprint","duplicate_blocked"];
+  check(exact(value,fields)&&value.status==="settled"&&value.route==="enterprise"&&value.model==="intranet-qwen"&&
+    Number.isSafeInteger(value.tokens)&&value.tokens>0&&value.trial_units===100&&value.actual_pct===74&&value.plan_pct===79&&
+    typeof value.request_fingerprint==="string"&&/^[0-9a-f]{16}$/.test(value.request_fingerprint)&&value.duplicate_blocked===true,
+    "在线模型复核字段、授权模型、试用额度或防重复检查不符");
+  return value;
+}
+
+// 审计只含请求号摘要，按该摘要与桌面回执核对。不输出请求号、模型回复或整笔流水。
+export function checkedGateway(data,logs,review) {
+  const enabled=review!==undefined;
+  const count=enabled?1:0,units=count*100;
+  const company=data.tenants[0];
+  const events=logs.filter(row=>row.event.startsWith("gateway."));
+  check(data.model_route===(enabled?"loopback":"unconfigured")&&data.ledger_count===count&&
+    data.settlements===count&&data.spent_cents===units&&data.reserved_cents===0&&
+    Array.isArray(data.pending)&&data.pending.length===0&&Number.isSafeInteger(company.quota_cents)&&
+    company.budget_remaining_cents===company.quota_cents-units&&events.length===count*2&&
+    !logs.some(row=>row.event==="admin.resolve"),"企业模型路由、结算次数、预占或待核对流水不符");
+  if(!enabled)return;
+  const {request_fingerprint}=checkedReview(review);
+  const reserved=events.find(row=>row.event==="gateway.reserved");
+  const settled=events.find(row=>row.event==="gateway.settled");
+  check(reserved?.ref===request_fingerprint&&settled?.ref===request_fingerprint&&
+    Number.isSafeInteger(reserved.id)&&Number.isSafeInteger(settled.id)&&reserved.id<settled.id,
+    "服务端预占、结算和桌面回执的顺序或请求指纹不符");
+  return {model_route:"loopback",request_fingerprint,reservations:1,settlements:1,trial_units:units,pending:0};
+}
+
+export function checkedResult(value,flow,sha256,mlx=false) {
   const [skill_id,version]=versions[flow];
   const guard=flow==="online"?"revoked_blocked":"model_blocked";
   const fields=["verified","flow","skill_id","version","sha256","receipt","cross_role_blocked","model_requests",guard];
+  const withReview=mlx&&flow==="online";
+  if(withReview)fields.push("model_review");
   check(exact(value,fields)&&value.verified===true&&value.flow===flow&&value.skill_id===skill_id&&value.version===version&&
     hex(sha256)&&value.sha256===sha256&&typeof value.receipt==="string"&&/^receipt-[0-9a-f]{64}$/.test(value.receipt)&&
-    value.cross_role_blocked===true&&value.model_requests===0&&value[guard]===true,"回执、成果摘要、版本或授权边界不符");
+    value.cross_role_blocked===true&&value.model_requests===(withReview?1:0)&&value[guard]===true,"回执、成果摘要、版本或授权边界不符");
   return {verified:true,flow,skill_id,version,sha256,receipt_sha256:digest(value.receipt),
-    cross_role_blocked:true,model_requests:0,[guard]:true};
+    cross_role_blocked:true,model_requests:value.model_requests,[guard]:true,
+    ...(withReview?{model_review:checkedReview(value.model_review)}:{})};
 }
 
 async function regular(path,limit) {
@@ -64,13 +106,13 @@ function invokePython(args,error) {
     env:{...osEnv,PATH:process.env.PATH},timeout:15000,killSignal:"SIGKILL"});
   check(result.status===0,error);
 }
-async function artifact(folder,flow) {
+async function artifact(folder,flow,mlx=false) {
   await directory(folder);
   const name=flow==="online"?"weekly.pptx":"recon.xlsx";
   const file=join(folder,name);
   const sha256=digest(await input(file,32*1024*1024));
   const value=await readJson(join(folder,"report.json"));
-  const checked=checkedResult(value,flow,sha256);
+  const checked=checkedResult(value,flow,sha256,mlx);
   // 和普通安装验收共用 OOXML、CRC、合成业务数字和图片检查。
   invokePython(["-c","import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from check_installed import verify_office; verify_office(Path(sys.argv[2]),sys.argv[3],False)",
     fileURLToPath(new URL("../check-installed/",import.meta.url)),file,flow==="online"?"weekly":"recon"],"成果结构或合成内容复核失败");
@@ -136,13 +178,13 @@ function launch(command,cwd,env,timeout,redactions) {
   };
 }
 
-async function start(root,work,redactions) {
+async function start(root,work,redactions,options) {
   const [admin,passphrase]=redactions;
   const env={...osEnv,PATH:process.env.PATH,HOME:work,USERPROFILE:work,LOCALAPPDATA:work,TEMP:work,TMP:work,TMPDIR:work,
     RH_KIT_NODE:process.execPath,RH_KIT_DATA_HOME:join(work,"server-state"),RH_TENANT_ID:onlineId.tenant_id,PORT:"0",
-    ADMIN_TOKEN:admin,RH_SIGNING_PASSPHRASE:passphrase};
+    ADMIN_TOKEN:admin,RH_SIGNING_PASSPHRASE:passphrase,...options.serverEnv};
   const command=windows?[join(osEnv.SystemRoot,"System32","cmd.exe"),"/d","/s","/c","Start.cmd"]:["/bin/sh","./Start.command"];
-  const server=launch(command,root,env,240000,redactions);
+  const server=launch(command,root,env,options.mlx?360000:240000,redactions);
   try {
     for(let i=0;i<240&&!server.done()&&!server.port();i++)await delay(50);
     const port=server.port();
@@ -168,9 +210,9 @@ async function desktopEnvironment(work) {
   return {...osEnv,HOME:home,USERPROFILE:home,PATH:join(state,"empty"),LANG:"zh_CN.UTF-8",
     APPDATA:join(state,"appdata"),LOCALAPPDATA:join(state,"local"),TMPDIR:temp,TEMP:temp,TMP:temp};
 }
-async function waitForReady(processInfo,folder) {
+async function waitForReady(processInfo,folder,readyMs) {
   const ready=join(folder,"ready.json");
-  for(let i=0;i<700&&!processInfo.done();i++) {
+  for(let i=0;i<readyMs/50&&!processInfo.done();i++) {
     try {
       await directory(folder);
       const data=await readJson(ready);
@@ -184,12 +226,24 @@ async function waitForReady(processInfo,folder) {
   throw new CheckFailure("在线桌面未在时限内完成首份成果并准备第二次确认");
 }
 
-async function exercise(work,server,command,deny,redactions) {
+async function auditRows(call) {
+  const rows=[];
+  for(let offset=0;offset<1000;offset+=100) {
+    const page=await call("audit?limit=100&offset="+offset);
+    check(page.limit===100&&page.offset===offset&&Array.isArray(page.logs)&&page.logs.length<=100,"验收审计分页异常");
+    rows.push(...page.logs);
+    if(page.logs.length<100)return rows;
+  }
+  throw new CheckFailure("本次空库验收的审计记录异常过多");
+}
+
+async function exercise(work,server,command,options,redactions) {
+  const {deny,mlx,onlineFlag,onlineMs,readyMs}=options;
   const {call,port}=server;
   const env=await desktopEnvironment(work);
   const initial=await call("overview");
   const key=initial.public_key_hex;
-  check(initial.mode==="trial"&&initial.storage==="sqlite"&&initial.model_route==="unconfigured"&&
+  check(initial.mode==="trial"&&initial.storage==="sqlite"&&initial.model_route===(mlx?"loopback":"unconfigured")&&
     initial.users===0&&initial.devices===0&&initial.ledger_count===0&&hex(key)&&
     initial.tenants[0].tenant_id===onlineId.tenant_id,"企业试用初始状态不符合联验要求");
   redactions.push(key);
@@ -201,15 +255,15 @@ async function exercise(work,server,command,deny,redactions) {
     return value.revocation_seq;
   };
   const launchDesktop=async (flag,pair)=>{
-    const online=flag==="--trial-managed-check";
+    const online=flag===onlineFlag;
     const cmd=deny&&!online?["/usr/bin/sandbox-exec","-p","(version 1)(allow default)(deny network*)",...command]:command;
     const variables=online?{RH_TRIAL_PAIR:JSON.stringify(pair)}:{RH_TRIAL_PUBLIC_KEY:key};
-    const proc=launch([...cmd,flag],dirname(env.TMPDIR),{...env,...variables},online?90000:55000,redactions);
+    const proc=launch([...cmd,flag],dirname(env.TMPDIR),{...env,...variables},online?onlineMs:55000,redactions);
     const folder=join(env.TMPDIR,(online?"Ronghe-Managed-Check-":"Ronghe-Isolated-Check-")+proc.pid);
     try {
       if(online) {
-        await waitForReady(proc,folder);
-        const {logs}=await call("audit");
+        await waitForReady(proc,folder,readyMs);
+        const logs=await auditRows(call);
         check(logs.some(item=>item.event==="auth.issued")&&logs.some(item=>item.event==="skills.download"&&
           item.ref===digest("s-weekly").slice(0,16)),"没有服务端配对及周报下载记录");
         await revoke(onlineId);
@@ -229,8 +283,9 @@ async function exercise(work,server,command,deny,redactions) {
     /^pair-[a-f0-9]{64}$/.test(pair.pairing_code)&&pair.expires_at>Date.now(),"配对记录不属于本次验收");
   redactions.push(pair.pairing_code);
   const {expires_at,...oneTime}=pair;
-  const managed=await launchDesktop("--trial-managed-check",{...oneTime,port});
-  const online=await artifact(managed.folder,"online");
+  const managed=await launchDesktop(onlineFlag,{...oneTime,port});
+  const online=await artifact(managed.folder,"online",mlx);
+  if(mlx)checkedGateway(await call("overview"),await auditRows(call),online.model_review);
 
   await member(isolatedId,"财务");
   const registered=await launchDesktop("--trial-isolated-register");
@@ -249,16 +304,16 @@ async function exercise(work,server,command,deny,redactions) {
   const before=await snapshot(registered.folder);
   const revoked=await revoke(isolatedId);
   const after=await call("overview");
-  check(after.revocation_seq===revoked&&revoked>kit.grant.policy.revocation_seq&&after.ledger_count===0&&
-    after.public_key_hex===key&&after.model_route==="unconfigured"&&after.bindings.length===2&&
+  check(after.revocation_seq===revoked&&revoked>kit.grant.policy.revocation_seq&&
+    after.public_key_hex===key&&after.bindings.length===2&&
     after.bindings.every(row=>!row.device_active),"撤权、签名或模型流水状态不符");
   const media=await call("revocation-media",{});
   await signal(registered.folder,"revocation.json",mediaText(media,after));
-  const {logs}=await call("audit");
+  const logs=await auditRows(call);
+  const gateway=checkedGateway(after,logs,online.model_review);
   check(logs.filter(row=>row.event==="admin.revoke").length===2&&
     logs.filter(row=>row.event==="admin.offline_kit").length===1&&
-    logs.filter(row=>row.event==="admin.revocation_media").length===1&&
-    !logs.some(row=>row.event.startsWith("gateway.")),"服务端撤权、签发或模型审计不符");
+    logs.filter(row=>row.event==="admin.revocation_media").length===1,"服务端撤权或签发审计不符");
   await server.stop();
   await absent(join(registered.folder,"recheck.json"));
   await launchDesktop("--trial-isolated-revoke="+registered.pid);
@@ -267,10 +322,13 @@ async function exercise(work,server,command,deny,redactions) {
     Object.values(recheck).every(value=>value===true)&&before===await snapshot(registered.folder),
     "撤权复验未通过，或先前成果和回执发生变化");
   return {online,isolated,recheck,server_stopped_before_recheck:true,isolated_network_denied:deny,
-    model_requests:0,service_revocations:2,enterprise_identity_sha256:digest(key)};
+    model_requests:online.model_requests,...(mlx?{gateway}:{}),service_revocations:2,enterprise_identity_sha256:digest(key)};
 }
 
-export async function runChecks(archive,command,deny) {
+export async function runChecks(archive,command,flags=[]) {
+  // 沿用早期脚本直接传入的 deny 布尔值。只有命令行明确提供 --mlx 才配置模型。
+  const options=verificationOptions(typeof flags==="boolean"?(flags?["--deny-isolated"]:[]):flags);
+  const {deny}=options;
   check(process.versions.node.split(".")[0]==="24","请使用现有 Node.js 24");
   check(!deny||process.platform==="darwin","仅 macOS 支持 --deny-isolated");
   if(deny)check((await lstat("/usr/bin/sandbox-exec")).isFile(),"缺少 macOS 隔离工具");
@@ -283,28 +341,30 @@ export async function runChecks(archive,command,deny) {
     invokePython([fileURLToPath(new URL("build.py",import.meta.url)),"--unpack-test",archive,root],
       "ZIP 文件清单、许可或内容与本次构建不符");
     const redactions=[secret(),secret()];
-    const server=await start(root,work,redactions);
+    const server=await start(root,work,redactions,options);
     try {
-      const result=await exercise(work,server,command,deny,redactions);
+      const result=await exercise(work,server,command,options,redactions);
       return {zip_sha256,...result};
     } finally {await server.stop();}
   } finally {await rm(work,{recursive:true,force:true,maxRetries:4,retryDelay:150});}
 }
 
 async function main(args) {
-  check(args.length===3||(args.length===4&&args[3]==="--deny-isolated"),
-    "用法 node scripts/enterprise-kit/verify-installed.mjs <企业包ZIP> <桌面程序> <新报告.json> [--deny-isolated]");
+  check(args.length>=3&&args.length<=5,
+    "用法 node scripts/enterprise-kit/verify-installed.mjs <企业包ZIP> <桌面程序> <新报告.json> [--mlx] [--deny-isolated]");
   const [archive,exe,report]=args.slice(0,3).map(path=>resolve(path));
   check(basename(exe)===(windows?"enterprise-agent.exe":"enterprise-agent")&&report.endsWith(".json"),
     "请指定安装目录下的桌面程序和新 JSON 报告");
   await absent(report);
   const before=digest(await input(exe,512*1024*1024));
-  const result=await runChecks(archive,[exe],args.length===4);
+  const result=await runChecks(archive,[exe],args.slice(3));
   check(before===digest(await input(exe,512*1024*1024)),"验收期间桌面程序发生变化");
   const evidence={verified:true,synthetic:true,platform:process.platform,arch:process.arch,runtime:process.version,
     verified_at_utc:new Date().toISOString(),desktop_sha256:before,...result};
   await writeFile(report,JSON.stringify(evidence,null,2)+"\n",{flag:"wx",mode:0o600});
-  console.log("企业包与桌面程序联验通过，已核对在线试投、隔离对账、成果回执和撤权。");
+  console.log(result.model_requests===1
+    ?"企业包与桌面程序联验通过，已核对本机模型单次结算、在线试投、隔离对账和撤权。"
+    :"企业包与桌面程序联验通过，已核对在线试投、隔离对账、成果回执和撤权。");
 }
 
 if(import.meta.main) {

@@ -69,6 +69,7 @@ async function simulatedDesktop() {
   ok.equal(env.HOME,env.USERPROFILE);
   ok.equal((await readdir(env.PATH)).length,0);
   ok(!env.ADMIN_TOKEN&&!env.RH_SIGNING_PASSPHRASE&&!env.RH_KIT_DATA_HOME&&!env.NODE_OPTIONS);
+  ok(!env.RH_MODEL_ENDPOINT&&!env.RH_MODEL_NAME);
   const online=arg==="--trial-managed-check";
   const register=arg==="--trial-isolated-register";
   const open=arg.startsWith("--trial-isolated-open=");
@@ -214,4 +215,131 @@ if(process.platform==="darwin")test("macOS 独立 CLI 仅允许在线步访问�
   assert.ok(!raw.includes(root)&&!raw.includes("receipt-"));
   assert.equal(run(process.execPath,[command,zip,exe,report]).status,1);
   assert.equal(await readFile(report,"utf8"),raw);
+});
+
+test("MLX 参数只能显式启用固定回环地址，不会改变默认模式，允许与隔离开关交换顺序",async()=>{
+  const {verificationOptions}=await import("./verify-installed.mjs");
+  const defaults=verificationOptions([]);
+  assert.equal(defaults.onlineFlag,"--trial-managed-check");
+  assert.equal(defaults.mlx,false);
+  assert.deepEqual(defaults.serverEnv,{});
+  const enabled=verificationOptions(["--mlx"]);
+  assert.deepEqual(enabled.serverEnv,{RH_MODEL_ENDPOINT:"http://127.0.0.1:18638/v1/chat/completions",RH_MODEL_NAME:"default_model"});
+  assert.equal(enabled.onlineFlag,"--trial-managed-model-check");
+  assert.equal(enabled.deny,false);
+  assert.equal(enabled.mlx,true);
+  assert.ok(enabled.readyMs>defaults.readyMs&&enabled.onlineMs>defaults.onlineMs&&enabled.onlineMs>enabled.readyMs);
+  const both=verificationOptions(["--mlx","--deny-isolated"]);
+  assert.ok(both.mlx&&both.deny);
+  assert.deepEqual(both,verificationOptions(["--deny-isolated","--mlx"]));
+  for(const options of [["--mlx","--mlx"],["--deny-isolated","--deny-isolated"],["--mlx=true"],["--remote"]]) {
+    assert.throws(()=>verificationOptions(options));
+  }
+});
+
+const exampleReview={status:"settled",route:"enterprise",model:"intranet-qwen",tokens:123,trial_units:100,
+  actual_pct:74,plan_pct:79,request_fingerprint:hash("review-qa").slice(0,16),duplicate_blocked:true};
+
+test("MLX 在线周报只接受单笔已结算回执和固定合成数字，隔离报告始终拒绝模型字段",async()=>{
+  const {checkedResult}=await import("./verify-installed.mjs");
+  const file=hash("weekly.pptx");
+  const plain={verified:true,flow:"online",skill_id:"s-weekly",version:"1.0.0",sha256:file,
+    receipt:"receipt-"+hash("accepted"),cross_role_blocked:true,model_requests:0,revoked_blocked:true};
+  const online={...plain,model_requests:1,model_review:exampleReview};
+  const checked=checkedResult(online,"online",file,true);
+  assert.equal(checked.model_requests,1);
+  assert.deepEqual(checked.model_review,exampleReview);
+  assert.throws(()=>checkedResult(online,"online",file));
+  assert.throws(()=>checkedResult(plain,"online",file,true));
+  assert.throws(()=>checkedResult({...online,model_requests:2},"online",file,true));
+  for(const patch of [{status:"needs_review"},{route:"loopback"},{model:"local-llama"},{tokens:0},{tokens:1.5},
+    {tokens:"123"},{tokens:Number.MAX_SAFE_INTEGER+1},{trial_units:0},{actual_pct:79},{plan_pct:74},
+    {request_fingerprint:"1234"},{request_fingerprint:"F".repeat(16)},{duplicate_blocked:false},
+    {raw_text:"must-not-be-stored"},{request_id:"review-private"}]) {
+    assert.throws(()=>checkedResult({...online,model_review:{...exampleReview,...patch}},"online",file,true));
+  }
+  const isolated={...plain,flow:"isolated",skill_id:"s-recon",version:"2.0.0",model_blocked:true};
+  delete isolated.revoked_blocked;
+  assert.equal(checkedResult(isolated,"isolated",file,true).model_requests,0);
+  assert.throws(()=>checkedResult({...isolated,model_requests:1,model_review:exampleReview},"isolated",file,true));
+});
+
+test("MLX 企业流水要求一次预占后同指纹一次结算、无未知单或重复记录，默认模式禁止网关活动",async()=>{
+  const {checkedGateway}=await import("./verify-installed.mjs");
+  const data={model_route:"loopback",ledger_count:1,settlements:1,spent_cents:100,reserved_cents:0,pending:[],
+    tenants:[{quota_cents:50000,budget_remaining_cents:49900}]};
+  const reserved={event:"gateway.reserved",id:3,ref:exampleReview.request_fingerprint};
+  const settled={event:"gateway.settled",id:4,ref:exampleReview.request_fingerprint};
+  const events=[settled,reserved,{event:"admin.pair",id:1}];
+  const valid=checkedGateway(data,events,exampleReview);
+  assert.equal(valid.request_fingerprint,exampleReview.request_fingerprint);
+  assert.equal(valid.trial_units,100);
+  assert.equal(valid.model_route,"loopback");
+  for(const patch of [{model_route:"simulated"},{ledger_count:2},{settlements:0},{spent_cents:0},
+    {reserved_cents:100},{pending:[{status:"needs_review"}]},{tenants:[{quota_cents:50000,budget_remaining_cents:50000}]}]){
+    assert.throws(()=>checkedGateway({...data,...patch},events,exampleReview));
+  }
+  for(const invalid of [[reserved],[settled],[...events,reserved],[...events,settled],
+    [{...settled,ref:"0".repeat(16)},reserved],[settled,{...reserved,id:5}],
+    [...events,{event:"gateway.needs_review",id:5}],[...events,{event:"admin.resolve",id:6}]]){
+    assert.throws(()=>checkedGateway(data,invalid,exampleReview));
+  }
+  const empty={...data,ledger_count:0,settlements:0,spent_cents:0,model_route:"unconfigured",
+    tenants:[{quota_cents:50000,budget_remaining_cents:50000}]};
+  assert.equal(checkedGateway(empty,[]),undefined);
+  assert.throws(()=>checkedGateway(empty,events));
+  assert.throws(()=>checkedGateway(data,events));
+});
+
+test("MLX 对账使用临时服务真实审计与同号查单，纯进程内合成上游只收到一次请求",async t=>{
+  const {checkedGateway}=await import("./verify-installed.mjs");
+  const {createEnterpriseServer}=await import("../../services/enterprise-server/src/app.mjs");
+  const {generateEd25519Keypair,randomToken}=await import("../../services/enterprise-server/src/crypto.mjs");
+  const {once}=await import("node:events");
+  const root=await temporary(t);
+  const admin=randomToken("qa");
+  const identity={tenant_id:"trial-qa",subject:"member-qa",device_id:"desk-01"};
+  const fields={plan_pct:79,actual_pct:74};
+  const captured=[];
+  const ctx=createEnterpriseServer({mode:"trial",database:join(root,"qa.sqlite"),tenantId:identity.tenant_id,
+    keypair:generateEd25519Keypair(),adminToken:admin,upstreamFn:async({model,approvedSummary})=>{
+      captured.push({model,approvedSummary});
+      return {output:"仅供合成验收",usage:{total_tokens:exampleReview.tokens}};
+    }});
+  try {
+    await ctx.ready;
+    ctx.server.listen(0,"127.0.0.1");
+    await once(ctx.server,"listening");
+    const {port}=ctx.server.address();
+    assert.notEqual(port,18638);
+    const call=async(path,body,bearer=admin)=>{
+      const response=await fetch("http://127.0.0.1:"+port+"/v1/"+path,{
+        method:body?"POST":"GET",body:body?JSON.stringify(body):undefined,
+        headers:{"content-type":"application/json",...(bearer?{authorization:"Bearer "+bearer}:{})},
+        signal:AbortSignal.timeout(5000),redirect:"error",
+      });
+      assert.equal(response.status,200,path);
+      return response.json();
+    };
+    await call("admin/members",{...identity,role:"工程",department:"合成验收"});
+    const {pairing_code}=await call("admin/pair",identity);
+    const {credential_token}=await call("auth/issue",{...identity,pairing_code},"");
+    const request={request_id:"review-qa",model:"intranet-qwen",confidential:true,summary_fields:fields};
+    await call("gateway/infer",request,credential_token);
+    const receipt=await call("requests/review-qa",null,credential_token);
+    assert.equal(receipt.status,"settled");
+    assert.equal(receipt.cost_cents,100);
+    assert.equal(receipt.usage.total_tokens,exampleReview.tokens);
+    assert.equal((await call("gateway/infer",request,credential_token)).reused,true);
+    assert.deepEqual(captured,[{model:"intranet-qwen",approvedSummary:fields}]);
+    const data=await call("admin/overview");
+    const {logs}=await call("admin/audit?limit=100&offset=0");
+    const proof=checkedGateway(data,logs,exampleReview);
+    assert.equal(proof.request_fingerprint,hash(receipt.request_id).slice(0,16));
+    assert.equal(proof.settlements,1);
+    assert.equal(proof.pending,0);
+  } finally {
+    if(ctx.server.listening)await new Promise(resolve=>ctx.server.close(resolve));
+    await ctx.close();
+  }
 });
