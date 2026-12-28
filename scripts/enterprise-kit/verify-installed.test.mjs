@@ -152,6 +152,14 @@ for name in ['weekly.pptx','recon.xlsx']:
   return {zip,root,script};
 }
 
+test("联验在握手前退出时报告阶段和退出码，隐藏无关日志和配对信息",async t=>{
+  const {runChecks}=await import("./verify-installed.mjs");
+  const {zip,script}=await fixture(t);
+  await writeFile(script,'console.error("不可显示的原文");console.error("RH_QA_STAGE=weekly");process.exitCode=2;');
+  await assert.rejects(()=>runChecks(zip,[process.execPath,script],false),e=>
+    e.message.includes("提前退出")&&e.message.includes("退出码 2")&&e.message.includes("weekly")&&!e.message.includes("不可显示"));
+});
+
 test("真实 ZIP 和合成桌面驱动完成四次启动、试投、两次停用及撤权复读，无凭据或临时目录残留",async t=>{
   const {runChecks}=await import("./verify-installed.mjs");
   const {zip,root,script}=await fixture(t);

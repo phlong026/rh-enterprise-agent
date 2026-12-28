@@ -1,5 +1,6 @@
 // 只在新临时目录中验收当前仓库构建的企业 ZIP。业务程序只收到当前步骤所需的最小环境。
 import {spawn,spawnSync} from "node:child_process";
+import {tmpdir} from "node:os";
 import {createHash,randomBytes} from "node:crypto";
 import {lstat,mkdir,mkdtemp,readFile,readdir,realpath,rename,rm,writeFile} from "node:fs/promises";
 import {basename,dirname,join,resolve} from "node:path";
@@ -166,6 +167,11 @@ function launch(command,cwd,env,timeout,redactions) {
   }
   return {
     pid:child.pid,done:()=>done,port:()=>Number(logs.match(/http:\/\/127\.0\.0\.1:(\d{1,5})\/admin\//)?.[1]),
+    diagnostic(){
+      const steps=["pair","sync","weekly","publish","second","ready"];
+      const last=logs.split("\n").map(line=>line.trim()).filter(line=>steps.some(step=>line==="RH_QA_STAGE="+step)).at(-1);
+      return (last?.slice("RH_QA_STAGE=".length)??"startup")+"，退出码 "+(child.exitCode??"未知");
+    },
     async finish(label,stop=false) {
       if(stop&&!done)child.stdin.end("stop\n");
       const limit=stop?setTimeout(terminate,8000):null;
@@ -223,7 +229,8 @@ async function waitForReady(processInfo,folder,readyMs) {
     }
     await delay(50);
   }
-  throw new CheckFailure("在线桌面未在时限内完成首份成果并准备第二次确认");
+  if(processInfo.done())throw new CheckFailure("在线桌面提前退出，最后阶段 "+processInfo.diagnostic());
+  throw new CheckFailure("在线桌面未在时限内完成首份成果并准备第二次确认，最后阶段 "+processInfo.diagnostic());
 }
 
 async function auditRows(call) {
@@ -335,7 +342,8 @@ export async function runChecks(archive,command,flags=[]) {
   const zip_sha256=digest(await input(archive,16*1024*1024));
   const checksum=(await input(archive+".sha256",1024)).toString("ascii").trim();
   check(checksum===zip_sha256+"  "+basename(archive),"配套 ZIP 校验失败");
-  const work=await mkdtemp(join(await realpath(dirname(archive)),"rh-integration-"));
+  // 试用包可能放在很深的目录。Windows 工作目录还需要给租户隔离路径、子进程与 SQLite 留空间。
+  const work=await mkdtemp(join(await realpath(tmpdir()),"rh-"));
   const root=join(work,"企业包");
   try {
     invokePython([fileURLToPath(new URL("build.py",import.meta.url)),"--unpack-test",archive,root],

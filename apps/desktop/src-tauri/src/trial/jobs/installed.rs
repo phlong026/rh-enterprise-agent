@@ -303,9 +303,11 @@ fn summary(job: &Job, online: bool, model: Option<Value>) -> Result<Value, Strin
 }
 
 fn online(folder: &Path, local: PathBuf, rt: &Runtime, use_model: bool) -> Result<(), String> {
+    eprintln!("RH_QA_STAGE=pair");
     let pair = read_pair(&std::env::var("RH_TRIAL_PAIR").map_err(|_| BAD)?)?;
     let identity = session::pair(&local, pair)?;
     let root = session::active_root(local.clone())?;
+    eprintln!("RH_QA_STAGE=sync");
     let skill = skill_runtime::smoke_enterprise(&root, "s-weekly")?;
     if identity.role != "工程"
         || identity.offline
@@ -314,6 +316,7 @@ fn online(folder: &Path, local: PathBuf, rt: &Runtime, use_model: bool) -> Resul
     {
         return Err(BAD.into());
     }
+    eprintln!("RH_QA_STAGE=weekly");
     let mut first = draft(&root, rt, &skill, "qa-online-approved")?;
     let review = if use_model {
         let initial = first.sha256.clone();
@@ -332,7 +335,9 @@ fn online(folder: &Path, local: PathBuf, rt: &Runtime, use_model: bool) -> Resul
     } else {
         None
     };
+    eprintln!("RH_QA_STAGE=publish");
     let proof = publish(&root, folder, &first, "weekly.pptx")?;
+    eprintln!("RH_QA_STAGE=second");
     let pending = draft(&root, rt, &skill, "qa-online-blocked")?;
     let blocked = folder.join("blocked.pptx");
     let ticket = prepare(
@@ -343,6 +348,7 @@ fn online(folder: &Path, local: PathBuf, rt: &Runtime, use_model: bool) -> Resul
         blocked.clone(),
     )?;
     put(folder, "ready.json", &json!({"ready":true}))?;
+    eprintln!("RH_QA_STAGE=ready");
     let start = Instant::now();
     let signal = folder.join("revoked.json");
     while !signal.try_exists().map_err(|_| BAD)? {

@@ -16,6 +16,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn managed_workdir_fits_windows_child_process_even_under_the_ci_archive() {
+        let base = Path::new(
+            r"D:\a\rh-enterprise-agent\rh-enterprise-agent\dist\rh-integration-123456\desktop\tmp\Ronghe-Isolated-Check-123456",
+        );
+        let root = crate::paths::data_root(base)
+            .join("managed")
+            .join("a".repeat(64));
+        let first = worker_directory(&root).unwrap();
+        assert!(first.starts_with(root.join("tmp")));
+        assert_ne!(first, worker_directory(&root).unwrap());
+        let units = first.to_string_lossy().encode_utf16().count();
+        assert!(units <= 258, "Windows 子进程工作目录超长 {units}");
+    }
+
+    #[test]
+    fn launch_under_a_deep_unicode_workspace_and_release_the_empty_workdir() {
+        let base = tempfile::tempdir().unwrap();
+        let mut parent = sidecar::normalize_path(base.path().to_owned());
+        while parent.to_string_lossy().encode_utf16().count() < 168 {
+            parent.push("测试专用文件夹");
+        }
+        let root = crate::paths::ensure_data_layout(&parent).unwrap();
+        let runtime = Runtime::development().unwrap();
+        assert_eq!(
+            runtime.plan(&root, "minutes", &["txt".into()]).unwrap(),
+            "docx"
+        );
+        assert_eq!(std::fs::read_dir(root.join("tmp")).unwrap().count(), 0);
+    }
+
+    #[test]
     fn normalize_packaged_node_paths_before_loading_and_launching() {
         let root = tempfile::tempdir().unwrap();
         let proof = root.path().join("荣赫 试用");
@@ -122,6 +153,21 @@ mod tests {
         assert!(rt.sample_files("../something").is_err());
         assert!(Runtime::bundled(&root).is_err());
     }
+}
+
+fn worker_directory(root: &Path) -> Result<PathBuf, String> {
+    // CreateProcessW 对当前工作目录仍有限长。这里是排他创建的临时目录名，
+    // 保留 32 个随机十六进制字符，企业隔离路径和所有业务令牌均保持原样。
+    let name = random_token("w")?;
+    let dir = root.join("tmp").join(&name[..34]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        if dir.as_os_str().encode_wide().count() > 258 {
+            return Err("工作目录过长，无法启动本机工具，请使用较短的本机数据目录".into());
+        }
+    }
+    Ok(dir)
 }
 
 const MISSING: &str = "随包办公运行时缺失或未通过完整性检查，请使用完整安装包";
@@ -260,7 +306,7 @@ impl Runtime {
         if std::fs::read(&self.script).map_err(|_| MISSING)? != HOST_BYTES {
             return Err(MISSING.into());
         }
-        let workdir = root.join("tmp").join(random_token("worker")?);
+        let workdir = worker_directory(root)?;
         std::fs::create_dir(&workdir).map_err(|_| "无法创建临时工作目录")?;
         let result = (|| {
             let mut session = SidecarSession::start(SidecarConfig {
