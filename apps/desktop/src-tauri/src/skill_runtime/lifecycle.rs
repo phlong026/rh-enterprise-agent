@@ -245,6 +245,22 @@ fn second(
     duplicate(&root, &original, &one)?;
     check(resolve(&root, id)? == old)?;
 
+    // 只改合成副本的根许可，拒绝必须发生在签发安装回执和写入版本之前。
+    let unconfirmed = std::str::from_utf8(&original).map_err(|_| BAD)?.replacen(
+        &format!("license: {}", one.license),
+        "license: 待确认",
+        1,
+    );
+    check(
+        unconfirmed.as_bytes() != original
+            && inspect(&root, "SKILL.md", unconfirmed.as_bytes())
+                .is_err_and(|e| e.contains("license"))
+            && install(&root, "SKILL.md", unconfirmed.as_bytes(), &one.skill.digest)
+                .is_err_and(|e| e.contains("license"))
+            && active(&root, &one, 1)?.0 == old,
+    )?;
+    database(&root, &one, None)?;
+
     let blocked = sample("needs-adaptation")?;
     let reason = inspect(&root, "needs-adaptation.zip", &blocked)
         .err()
@@ -296,7 +312,7 @@ fn second(
         "db_sha256":db,"skill_id":id, "restored":restored,"upgraded":upgraded,"rollback":rollback,
         "personal_versions":2,"pinned":true,"name_conflict":true,"old_version_resolved":true,
         "rollback_guard":true, "matched_version":updated.version, "adaptation_required":true,
-        "restricted_sha256":sha256_hex(&blocked)});
+        "placeholder_license_rejected":true, "restricted_sha256":sha256_hex(&blocked)});
     write_new_verified(&dir.join("recheck.json"), proof.to_string().as_bytes())
 }
 
@@ -436,6 +452,7 @@ mod tests {
         assert_eq!(second["personal_versions"], 2);
         assert_eq!(second["adaptation_required"], true);
         assert_eq!(second["name_conflict"], true);
+        assert_eq!(second["placeholder_license_rejected"], true);
         assert_eq!(fs::read(proof.join("report.json")).unwrap(), raw);
         assert!(
             run_at(

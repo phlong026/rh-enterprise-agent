@@ -197,6 +197,32 @@ struct ResourceManifest {
     resources: Vec<ResourceRight>,
 }
 
+pub(crate) fn hidden_mark(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// 根声明和单项授权共用同一条最低要求。只判断是否给出具体信息，不替代许可审核。
+pub(crate) fn valid_rights_field(value: &str) -> bool {
+    let content = value.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’')
+    });
+    value == value.trim()
+        && value.chars().count() <= 240
+        && !value.chars().any(|c| c.is_control() || hidden_mark(c))
+        && !matches!(
+            content.to_ascii_lowercase().as_str(),
+            "" | "unknown"
+                | "unlicensed"
+                | "none"
+                | "n/a"
+                | "未授权"
+                | "未知"
+                | "无许可"
+                | "待确认"
+        )
+}
+
 fn resource_rights(
     text: &str,
     contents: &BTreeMap<&str, (&[u8], String)>,
@@ -258,14 +284,7 @@ fn resource_rights(
         }
         let invalid = [&item.owner, &item.license, &item.evidence]
             .iter()
-            .any(|s| {
-                s.trim().is_empty()
-                    || matches!(s.to_ascii_lowercase().as_str(),
-                        "unknown" | "unlicensed" | "none" | "n/a" | "未授权" | "未知" | "无许可" | "待确认")
-                    || s.trim() != s.as_str()
-                    || s.chars().count() > 240
-                    || s.chars().any(char::is_control)
-            });
+            .any(|value| !valid_rights_field(value));
         if invalid
             || item.scope != "personal-readonly"
             || !matches!(item.distribution.as_str(), "internal-only" | "granted")

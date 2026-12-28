@@ -107,6 +107,8 @@ fn v2_07_scan_outage_does_not_accept_risky_or_replaced_packages() {
     let doc = source("1.0.0");
     let risky = doc.replace("kind: weekly", "kind: weekly\nscript: unsupported");
     assert!(inspect(root, "SKILL.md", risky.as_bytes()).is_err());
+    let pending = doc.replace("仅供内部测试", "无许可");
+    assert!(inspect(root, "SKILL.md", pending.as_bytes()).is_err_and(|e| e.contains("license")));
     let original = inspect(root, "SKILL.md", doc.as_bytes()).unwrap().item;
     assert!(install(root, "SKILL.md", doc.as_bytes(), &original.skill.digest).is_err());
     let dir = root.join("skills/personal").join(&original.skill.skill_id);
@@ -202,6 +204,7 @@ fn ac15b_valid_issuer_signatures_do_not_authorize_scripts_or_online_images() {
     };
     let valid = source("1.0.0").replace("id: scan-sample", "id: s-weekly\nsource: enterprise");
     for (doc, reason) in [
+        (valid.replace("仅供内部测试", "待确认"), "license"),
         (
             valid.replace("kind: weekly", "kind: weekly\nscript: local-script"),
             "禁止声明 script",
@@ -250,6 +253,46 @@ fn ac15b_valid_issuer_signatures_do_not_authorize_scripts_or_online_images() {
         assert!(err.contains(reason), "{err}");
         assert!(!err.contains("assets.invalid"));
     }
+}
+
+#[test]
+fn legacy_import_with_placeholder_license_is_quarantined_before_activation() {
+    use crate::skillpack::{EntryKind, MAX_TEMPLATE_BYTES, PackEntry, validate};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let active = smoke_import(root, source("1.0.0").as_bytes()).unwrap();
+    // 模拟旧版本已安装但尚未启用的副本，目录与原件摘要均匹配。
+    let doc = source("2.0.0");
+    let mut row = inspect(root, "SKILL.md", doc.as_bytes()).unwrap().item;
+    let original = doc.replace("仅供内部测试", "未知").into_bytes();
+    let plan = validate(
+        &[PackEntry {
+            path: "SKILL.md".into(),
+            kind: EntryKind::File(original.clone()),
+        }],
+        MAX_TEMPLATE_BYTES,
+    )
+    .unwrap();
+    row.license = "未知".into();
+    row.files = plan.files;
+    row.skill.digest = plan.digest;
+    let digest = row.skill.digest.clone();
+    {
+        let mut db = Catalog::open(root).unwrap();
+        catalog::persist(root, &row, &original).unwrap();
+        db.items.push(row);
+        db.save().unwrap();
+    }
+    assert!(activate(root, &active.skill_id, &digest, false).is_err_and(|e| e.contains("license")));
+    assert_eq!(resolve(root, &active.skill_id).unwrap(), active);
+    let rejected = list(root)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.skill.digest == digest)
+        .unwrap();
+    assert_eq!(rejected.state, "quarantined");
+    assert!(rejected.receipt.is_none() && rejected.pending.is_none());
+    assert_eq!(catalog::read(root, &rejected).unwrap(), original);
 }
 
 #[test]

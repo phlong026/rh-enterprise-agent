@@ -98,6 +98,7 @@ class LifecycleTests(unittest.TestCase):
         else:
             report.update(first_pid=17, first_sha256=qa.digest(initial), restored=one,
                           upgraded=two, rollback=back, old_version_resolved=True,
+                          placeholder_license_rejected=True,
                           rollback_guard=True, matched_version="2.0.0", adaptation_required=True,
                           restricted_sha256=info["restricted_sha256"])
         self.change(proof, report)
@@ -141,6 +142,7 @@ class LifecycleTests(unittest.TestCase):
             ("recheck", "rollback_guard", False), ("recheck", "first_sha256", "b" * 64),
             ("recheck", "old_version_resolved", False), ("recheck", "matched_version", "1.0.0"),
             ("recheck", "raw_output", "SECRET"), ("recheck", "adaptation_required", False),
+            ("recheck", "placeholder_license_rejected", False),
         ]:
             with self.subTest(key=key), self.assertRaises(qa.Failure):
                 self.change = lambda _, row: row.update({key: value}) if row["phase"] == phase else None

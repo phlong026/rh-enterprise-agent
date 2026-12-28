@@ -113,9 +113,8 @@ fn valid_project(value: &str) -> bool {
         && !value.contains("  ")
         && !value.chars().any(|c| {
             (c.is_whitespace() && c != ' ')
-                || matches!(c, '*' | '?' | '[' | ']' | '＊' | '？' | '［' | '］'
-                    | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+                || matches!(c, '*' | '?' | '[' | ']' | '＊' | '？' | '［' | '］')
+                || skillpack::hidden_mark(c)
         })
 }
 
@@ -303,8 +302,12 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
         }
         _ => return Err("来源或技能标识不符合授权".into()),
     };
-    if field("license").is_empty() {
-        return Err("需适配，请在 license 中声明自用许可或企业授权".into());
+    if !skillpack::valid_rights_field(field("license"))
+        || !workflow::single_line(field("license"), 240)
+    {
+        return Err(
+            "需适配，请在 license 中填写明确的自用许可或企业授权，不能使用待确认等占位内容".into(),
+        );
     }
     if !matches!(field("requires"), "" | "office") {
         return Err(format!(

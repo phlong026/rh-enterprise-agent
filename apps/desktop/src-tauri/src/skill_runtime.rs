@@ -844,6 +844,59 @@ mod tests {
     }
 
     #[test]
+    fn root_license_requires_a_concrete_grant_before_inspecting_or_installing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let planned = inspect(root, "SKILL.md", md("1.0.0", "").as_bytes())
+            .unwrap()
+            .item
+            .skill;
+        for license in [
+            "未授权",
+            "未知",
+            "无许可",
+            "待确认",
+            "UnKnOwN",
+            "unlicensed",
+            "NONE",
+            "N/A",
+            "\"  未授权  \"",
+            "' unknown '",
+            "''",
+            "“  待确认  ”",
+            "\u{200b}",
+            "未\u{2060}授权",
+            "自用\t待确认",
+        ] {
+            let plain = md("1.0.0", "").replace("内部自用", license);
+            let packaged =
+                md("1.0.0", "template: templates/short.txt").replace("内部自用", license);
+            let zip = pack(&[
+                ("SKILL.md", packaged.as_bytes()),
+                ("templates/short.txt", b"note"),
+                ("references/info.txt", b"reference"),
+            ]);
+            for (name, data) in [
+                ("SKILL.md", plain.as_bytes()),
+                ("weekly.zip", zip.as_slice()),
+            ] {
+                let reason = inspect(root, name, data)
+                    .err()
+                    .expect("预检不得接受占位许可");
+                assert!(reason.contains("license"), "{name} {license} {reason}");
+                let reason = install(root, name, data, &planned.digest).unwrap_err();
+                assert!(reason.contains("license"), "{name} {license} {reason}");
+            }
+        }
+        assert!(!root.join("skills/personal").exists());
+        assert_eq!(list(root).unwrap().len(), 3);
+        assert!(resolve(root, &planned.skill_id).is_err());
+        let good = add(root, "1.0.0");
+        activate(root, &good.skill_id, &good.digest, false).unwrap();
+        assert_eq!(resolve(root, &good.skill_id).unwrap().digest, good.digest);
+    }
+
+    #[test]
     fn resource_changes_invalidate_approval_and_same_version_is_immutable() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();

@@ -212,6 +212,9 @@ fn v2_03_each_resource_needs_its_own_license_and_in_scope_provenance() {
     for (key, value) in [
         ("owner", json!("")),
         ("license", json!("未授权")),
+        ("license", json!("' UNLICENSED '")),
+        ("owner", json!("\u{feff}")),
+        ("evidence", json!("\" 待确认 \"")),
         ("evidence", json!("unknown")),
         ("license", json!(" ")),
         ("evidence", json!("")),

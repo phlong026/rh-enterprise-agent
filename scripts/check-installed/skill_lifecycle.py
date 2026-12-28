@@ -105,6 +105,7 @@ def checked_report(proof, pid, system, arch, info, samples, previous=None):
         expected.update(first_pid=first["pid"], first_sha256=digest, restored=first["active"],
                         upgraded=version("upgraded", "v2"), rollback=version("rollback", "v1"),
                         old_version_resolved=True, rollback_guard=True, adaptation_required=True,
+                        placeholder_license_rejected=True,
                         matched_version="2.0.0", personal_versions=2, restricted_sha256=info["restricted_sha256"])
         require(len({expected[k]["activation_sha256"] for k in ("restored", "upgraded", "rollback")}) == 3,
                 "重开、升级、回退的装载回执不得混用")

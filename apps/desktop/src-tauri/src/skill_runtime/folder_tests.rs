@@ -27,6 +27,18 @@ fn preview(shelf: &Shelf, root: &Path, src: &Path) -> Review {
 }
 
 #[test]
+fn folder_with_unconfirmed_root_license_gets_no_ticket_or_installed_copy() {
+    let (_tmp, root, src) = sample();
+    fs::write(src.join("SKILL.md"), DOC.replace("内部自用", "待确认")).unwrap();
+    let reason = Shelf::default()
+        .inspect(&root, "local", || Ok(Some(src)))
+        .err()
+        .expect("许可未确认时不应签发目录票据");
+    assert!(reason.contains("license"), "{reason}");
+    assert!(!root.join("skills/personal").exists());
+}
+
+#[test]
 fn folder_and_zip_share_digest_install_and_receipt_without_leaking_source() {
     let (_tmp, root, src) = sample();
     let shelf = Shelf::default();
