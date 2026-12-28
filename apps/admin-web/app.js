@@ -80,6 +80,7 @@ function availableSkills(data,binding) {
       const target=id=>targets.find(row=>row.device_id===id&&row.skill_id===item.skill_id);
       const device=target(device_id),member=target("");
       return {...item,version:device?.version??member?.version??item.version,
+        mandatory:config.mandatory_skills?.includes(item.skill_id)??false,
         source:device?"设备试投":member?"成员试投":"企业版本"};
     });
 }
@@ -120,13 +121,16 @@ export function offlineBlob(kit,data,scope,ids) {
   mediaText(revocation,data);
   const {policy,issued_at}=grant;
   const end=issued_at+offline_minutes*60_000;
-  const prefix="trial-1-"+role+"-r"+data.revocation_seq+"-";
+  const locked=ids.filter(id=>skills.some(item=>item.skill_id===id&&item.mandatory));
+  const prefix=(locked.length?"trial-2-":"trial-1-")+role+"-r"+data.revocation_seq+"-";
+  const suffix=locked.length?"-required:"+locked.join(","):"";
   valid(issued_at===revocation.issued_at&&Date.now()<end&&end<=revocation.expires_at&&
     exact(policy,["policy_version","role","allowed_tools","allowed_skills","valid_until","revocation_seq","offline_lease_until","signature"])&&
     policy.role===role&&policy.revocation_seq===data.revocation_seq&&signed(policy.signature)&&
     policy.valid_until===end&&policy.offline_lease_until===end&&sameList(policy.allowed_tools,tools)&&
     sameList(policy.allowed_skills,ids)&&typeof policy.policy_version==="string"&&
-    policy.policy_version.startsWith(prefix)&&/^[0-9a-f]{16}$/.test(policy.policy_version.slice(prefix.length)));
+    policy.policy_version.startsWith(prefix)&&/^[0-9a-f]{16}$/.test(policy.policy_version.slice(prefix.length,prefix.length+16))&&
+    policy.policy_version.slice(prefix.length+16)===suffix);
   valid(Array.isArray(packages)&&packages.length===ids.length);
   for(const [index,pack] of packages.entries()) {
     const skill=skills.find(row=>row.skill_id===ids[index]);
@@ -353,7 +357,23 @@ if (typeof document !== "undefined") {
       for(const id of baseline[key]) {
         const option=elem("label"),input=elem("input");
         input.type="checkbox"; input.name=key; input.value=id; input.checked=config[key].includes(id);
-        option.append(input,names[id] ?? id);group.append(option);
+        option.append(input,names[id] ?? id);
+        if(key==="allowed_skills"&&overview.mode==="trial") {
+          const line=elem("div",null,"permission-row"),lock=elem("input"),required=elem("label");
+          lock.type="checkbox";lock.name="mandatory_skills";lock.value=id;
+          lock.checked=config.mandatory_skills?.includes(id)??false;
+          lock.disabled=!input.checked;
+          lock.setAttribute("aria-label",role+"岗位"+names[id]+"不可停用");
+          input.onchange=()=>{
+            if(!input.checked&&lock.checked) {
+              input.checked=true;
+              message("请先取消该技能的“不可停用”，再撤销使用权限。",true);
+            }
+            lock.disabled=!input.checked;
+          };
+          required.append(lock,"不可停用");
+          line.append(option,required);group.append(line);
+        } else group.append(option);
       }
       form.append(group);
     }
@@ -366,7 +386,13 @@ if (typeof document !== "undefined") {
       const data=new FormData(form);
       const next={offline_minutes:mins.valueAsNumber};
       for(const key of ["allowed_tools","allowed_skills","allowed_models"]) next[key]=data.getAll(key);
-      await change("role",{role,config:next},"确认调整"+role+"岗位？所有在线设备需要重新配对。");
+      const locks=data.getAll("mandatory_skills").sort();
+      let note="";
+      if(overview.mode==="trial"&&!sameList(locks,config.mandatory_skills??[])) {
+        next.mandatory_skills=locks;
+        note=locks.length?"不可停用的技能为"+locks.map(id=>names[id]).join("、")+"。":"将解除本岗位全部技能的停用限制。";
+      }
+      await change("role",{role,config:next},"确认调整"+role+"岗位？"+note+"所有在线设备需要重新配对。");
     });
     $("roles").append(form);
   }
@@ -477,7 +503,7 @@ if (typeof document !== "undefined") {
       input.type="checkbox";
       input.value=item.skill_id;
       input.onchange=()=>{kitVersion++;updateExport();};
-      label.append(input,names[item.skill_id]+" "+item.version+" · "+item.source);
+      label.append(input,names[item.skill_id]+" "+item.version+" · "+item.source+(item.mandatory?" · 不可停用":""));
       $("kit-skills").append(label);
     }
     $("kit-panel").hidden=false;

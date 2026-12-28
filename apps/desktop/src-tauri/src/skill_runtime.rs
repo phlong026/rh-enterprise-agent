@@ -10,6 +10,7 @@ mod inspection;
 pub(crate) mod inspection_tests;
 pub(crate) mod lifecycle;
 mod managed;
+pub(crate) use managed::mandatory_from_policy;
 mod package;
 #[cfg(test)]
 pub(crate) mod resource_tests;
@@ -27,6 +28,7 @@ pub struct ManagedSkillPolicy {
     pub public_key_hex: String,
     pub role: String,
     pub allowed_skills: Vec<String>,
+    pub mandatory_skills: Vec<String>,
     pub allowed_tools: Vec<String>,
     pub revocation_seq: u64,
     pub expires_at_ms: u64,
@@ -355,11 +357,16 @@ fn clear_receipt(row: &mut TrialSkill) {
 }
 
 fn disable(root: &Path, id: &str, digest: &str) -> Result<Vec<TrialSkill>, String> {
-    let mut db = Catalog::open(root)?;
+    disable_in_catalog(Catalog::open(root)?, id, digest)
+}
+
+fn disable_in_catalog(
+    mut db: Catalog,
+    id: &str,
+    digest: &str,
+) -> Result<Vec<TrialSkill>, String> {
     let i = db.locate(id, digest)?;
-    if db.items[i].mandatory {
-        return Err("企业强制技能不可停用".into());
-    }
+    managed::ensure_optional(&db.items[i], db.policy.as_ref())?;
     if db.items[i].state != "active" {
         return Err("生效版本已变化，请刷新技能列表".into());
     }
@@ -574,6 +581,7 @@ fn sync_packages(
             .find(|s| s.source == "enterprise" && s.skill.digest == item.skill.digest)
         {
             row.proof = item.proof;
+            managed::apply_policy(row, Some(policy));
         } else {
             item.pinned = db
                 .items

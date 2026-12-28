@@ -166,8 +166,14 @@ export async function handleAdmin(tx, route, url, body, state) {
       await audit(tx, media.issued_at, "admin.revocation_media", String(seq));
       return media;
     }
-    case "POST /v1/admin/role":
-      return update("role", {role:body.role, config:restrictRole(body.role, body.config, state.mode)}, body.role);
+    case "POST /v1/admin/role": {
+      const {role,config}=body;
+      // 旧版管理台没有强制项控件，不能因其调整其他权限而隐式解除锁定。
+      if(typeof role==="string"&&config&&typeof config==="object"&&!Object.hasOwn(config,"mandatory_skills")) {
+        config.mandatory_skills=(await roleConfig(tx,role,state.mode)).mandatory_skills;
+      }
+      return update("role",{role,config:restrictRole(role,config,state.mode)},role);
+    }
     case "POST /v1/admin/catalog": {
       const {skill_id, version, paused} = body;
       check(typeof paused === "boolean", 400, "请明确是否暂停");

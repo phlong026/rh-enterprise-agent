@@ -318,7 +318,7 @@ pub(in crate::trial) fn enter(local: &Path, key: &str, content: &str) -> Result<
     let p = &session.lease.as_ref().ok_or(BAD)?.policy;
     skill_runtime::import_medium(
         &session.root,
-        skill_policy(&session, p),
+        skill_policy(&session, p)?,
         kit.packages,
         || {
             if !session.valid() {

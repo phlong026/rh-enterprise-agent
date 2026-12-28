@@ -27,6 +27,7 @@ export function defaults(role) {
   return {
     allowed_tools:[...assignment.tools,"validate_office_result"],
     allowed_skills:assignment.skills,
+    mandatory_skills:[],
     allowed_models:["intranet-qwen","local-llama"],
     offline_minutes:30,
   };
@@ -47,6 +48,12 @@ export function restrictRole(role, config, mode) {
     check(Array.isArray(items)&&items.every(item=>result[key].includes(item)),400,"岗位范围超出基准许可");
     result[key]=[...new Set(items)].sort();
   }
+  // 旧岗位记录没有此字段。强制状态只能约束已获准的企业技能，不能授予新权限。
+  const mandatory=Object.hasOwn(config,"mandatory_skills")?config.mandatory_skills:[];
+  check(Array.isArray(mandatory)&&new Set(mandatory).size===mandatory.length&&
+    mandatory.every(id=>result.allowed_skills.includes(id)),400,"请从本岗位已授权的技能中选择不重复的强制项");
+  check(mode==="trial"||mandatory.length===0,403,"仅持久试用服务可签发强制技能");
+  result.mandatory_skills=[...mandatory].sort();
   const n=config.offline_minutes;
   check(Number.isInteger(n)&&n>=0&&n<=30,400,"离线租期应为 0 至 30 分钟");
   result.offline_minutes=n;
@@ -55,9 +62,14 @@ export function restrictRole(role, config, mode) {
 
 export function signedPolicy(session, keypair, now) {
   const {role,seq,config}=session;
-  const bound = sha256Hex(JSON.stringify([session.tenant_id,session.subject,session.device_id,config])).slice(0,16);
+  // 签名字段和旧包格式保持不变。暂停、换岗或隔离设备只签本次有效的强制项。
+  const {mandatory_skills=[],...scope}=config;
+  const mandatory=mandatory_skills.filter(id=>config.allowed_skills.includes(id)).sort();
+  const bound=sha256Hex(JSON.stringify([session.tenant_id,session.subject,session.device_id,scope])).slice(0,16);
+  const version=mandatory.length?"trial-2-":"trial-1-";
+  const suffix=mandatory.length?"-required:"+mandatory.join(","):"";
   const policy={
-    policy_version:"trial-1-"+role+"-r"+seq+"-"+bound,role,
+    policy_version:version+role+"-r"+seq+"-"+bound+suffix,role,
     allowed_tools:config.allowed_tools, allowed_skills:config.allowed_skills,
     valid_until:Math.min(session.expires_at,now+1_800_000),revocation_seq:seq,
     offline_lease_until:Math.min(session.expires_at,now+60_000*config.offline_minutes),
@@ -169,7 +181,7 @@ export function signedIsolatedKit(session,keypair,issuedAt,challenge,skills) {
     (allowed_skills.every(id=>id==="s-minutes")||allowed_tools.includes("inspect_table_header")),
     403,"岗位缺少所选技能需要的表头检查或成果复核工具");
   const grant=signedOffline({...session,expires_at:issuedAt+offline_minutes*60_000,
-    config:{allowed_skills,allowed_tools,offline_minutes}},keypair,issuedAt);
+    config:{allowed_skills,allowed_tools,offline_minutes,mandatory_skills:session.config.mandatory_skills}},keypair,issuedAt);
   const revocation=signedRevocation(session.tenant_id,session.seq,keypair,issuedAt);
   const edition="air_gapped",mode="rules_only";
   const bound=packages.map(pack=>pack.entry.signature+":"+pack.pack_signature).join(",");

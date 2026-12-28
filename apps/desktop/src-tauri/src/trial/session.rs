@@ -318,19 +318,20 @@ pub fn managed_skill_policy(root: &Path) -> Result<Option<ManagedSkillPolicy>, S
     if scope(root)? != s.identity.scope {
         return Err(SESSION_ERR.into());
     }
-    Ok(Some(skill_policy(&s, &p)))
+    Ok(Some(skill_policy(&s, &p)?))
 }
 
-fn skill_policy(s: &Session, p: &RolePolicy) -> ManagedSkillPolicy {
-    ManagedSkillPolicy {
+fn skill_policy(s: &Session, p: &RolePolicy) -> Result<ManagedSkillPolicy, String> {
+    Ok(ManagedSkillPolicy {
         isolated: s.identity.isolated.clone(),
         public_key_hex: s.key.clone(),
         role: p.role.clone(),
         allowed_skills: p.allowed_skills.clone(),
+        mandatory_skills: crate::skill_runtime::mandatory_from_policy(p)?,
         allowed_tools: p.allowed_tools.clone(),
         revocation_seq: p.revocation_seq,
         expires_at_ms: p.valid_until.min(s.identity.expires_at),
-    }
+    })
 }
 
 pub(super) fn require_task(root: &Path, skill: &str, port: Option<u16>) -> Result<(), String> {

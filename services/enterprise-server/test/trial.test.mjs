@@ -893,3 +893,80 @@ test("T42 冷启包拒绝无挑战、空选、越权、错误归属、缺工具�
   assert.equal((await issue({skills:["s-minutes"]})).status,403);
   assert.equal(s.ctx.getUpstreamCalls(),0);
 });
+
+test("T08 AC08B 强制技能由岗位签名策略绑定，重启和离线复用同一版本，撤销后旧会话失效",async t=>{
+  const s=await instance(t);
+  await s.enroll();
+  const getConfig=async()=> (await s.admin("/overview")).data.roles.find(item=>item.role==="工程").config;
+  const initial=await getConfig();
+  const first=await s.login();
+  const old=(await s.call("/policy",null,first)).data.policy;
+  assert.match(old.policy_version,/^trial-1-工程-r\d+-[0-9a-f]{16}$/);
+  const before=(await s.call("/skills/catalog",null,first)).data.entries;
+  const enabled=await s.admin("/role",{role:"工程",config:{...initial,mandatory_skills:["s-weekly","s-minutes"]}});
+  assert.equal(enabled.status,200);
+  assert.deepEqual((await getConfig()).mandatory_skills,["s-minutes","s-weekly"]);
+  assert.equal((await s.call("/policy",null,first)).status,403);
+  await s.close();
+  await s.launch();
+  const current=await s.login();
+  const policy=(await s.call("/policy",null,current)).data.policy;
+  assert.equal(policy.revocation_seq,enabled.data.revocation_seq);
+  assert.match(policy.policy_version,/^trial-2-工程-r\d+-[0-9a-f]{16}-required:s-minutes,s-weekly$/);
+  const verify=p=>verifyEd25519Hex(s.ctx.publicKeyHex,"rh-policy-v1|"+policyCanonical(p),p.signature);
+  assert.ok(verify(policy));
+  assert.ok(!verify({...policy,policy_version:policy.policy_version.replace("-required:s-minutes,s-weekly","")}));
+  assert.deepEqual((await s.call("/skills/catalog",null,current)).data.entries,before);
+  const lease=await s.call("/auth/offline",{},current);
+  assert.equal(lease.status,200);
+  assert.equal(lease.data.policy.policy_version,policy.policy_version);
+  assert.ok(verify(lease.data.policy));
+  const request={subject:identity.subject,device_id:identity.device_id,challenge:"cd".repeat(32),skills:["s-weekly"]};
+  const subset=await s.admin("/offline-kit",request);
+  assert.equal(subset.status,200);
+  assert.match(subset.data.grant.policy.policy_version,/-required:s-weekly$/);
+  assert.deepEqual(subset.data.grant.policy.allowed_skills,["s-weekly"]);
+  assert.ok(verify(subset.data.grant.policy));
+  const oldClient={...initial};delete oldClient.mandatory_skills;
+  assert.equal((await s.admin("/role",{role:"工程",config:{...oldClient,offline_minutes:10}})).status,200);
+  assert.deepEqual((await getConfig()).mandatory_skills,["s-minutes","s-weekly"]);
+  const paused=await s.admin("/catalog",{skill_id:"s-weekly",version:"2.0.0",paused:true});
+  assert.equal(paused.status,200);
+  const afterPause=(await s.call("/policy",null,await s.login())).data.policy;
+  assert.match(afterPause.policy_version,/-required:s-minutes$/);
+  assert.deepEqual(afterPause.allowed_skills,["s-minutes"]);
+  assert.equal((await s.admin("/offline-kit",request)).status,403);
+  const restored=await s.admin("/catalog",{skill_id:"s-weekly",version:"2.0.0",paused:false});
+  assert.equal(restored.status,200);
+  const prior=await s.login();
+  assert.match((await s.call("/policy",null,prior)).data.policy.policy_version,/-required:s-minutes,s-weekly$/);
+  const changed=await s.admin("/role",{role:"工程",config:{...initial,mandatory_skills:[]}});
+  assert.ok(changed.data.revocation_seq>restored.data.revocation_seq);
+  assert.equal((await s.call("/policy",null,prior)).status,403);
+  assert.match((await s.call("/policy",null,await s.login())).data.policy.policy_version,/^trial-1-/);
+  assert.deepEqual((await getConfig()).mandatory_skills,[]);
+});
+
+test("T08 AC08B 强制项只能从同岗位已授权技能明确选择，不接受个人、跨岗、重复或隐式解除",async t=>{
+  const s=await instance(t);
+  await s.enroll();
+  const initial=(await s.admin("/overview")).data;
+  const config=initial.roles.find(item=>item.role==="工程").config;
+  const body={role:"工程",config:{...config,mandatory_skills:["s-weekly"]}};
+  const employee=await s.login();
+  assert.equal((await s.call("/admin/role",body,employee)).status,403);
+  for(const mandatory_skills of [null,"s-weekly",true,["personal-s-weekly"],["s-recon"],["s-weekly","s-weekly"],["s-weekly,s-minutes"],[{}]]){
+    assert.equal((await s.admin("/role",{role:"工程",config:{...config,mandatory_skills}})).status,400);
+  }
+  assert.equal((await s.admin("/role",{role:"工程",config:{...body.config,allowed_skills:["s-minutes"]}})).status,400);
+  assert.equal((await s.admin("/overview")).data.revocation_seq,initial.revocation_seq);
+  const success=await s.admin("/role",body);
+  assert.equal(success.status,200);
+  const older={...config,allowed_skills:["s-minutes"]};delete older.mandatory_skills;
+  assert.equal((await s.admin("/role",{role:"工程",config:older})).status,400);
+  assert.equal((await s.admin("/overview")).data.revocation_seq,success.data.revocation_seq);
+  const kit=await s.admin("/offline-kit",{subject:identity.subject,device_id:identity.device_id,
+    challenge:"ab".repeat(32),skills:["s-minutes"]});
+  assert.equal(kit.status,200);
+  assert.match(kit.data.grant.policy.policy_version,/^trial-1-/);
+});

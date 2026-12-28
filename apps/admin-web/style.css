@@ -85,6 +85,9 @@ code, textarea { display: block; overflow-wrap: anywhere; font-family: ui-monosp
 .role fieldset { flex: 1 1 260px; border: 1px solid var(--line); border-radius: 7px; padding: 10px; }
 .role input[type="checkbox"] { accent-color: var(--ink); width: 16px; min-height: 16px; margin: 0; }
 .role legend { font-size: 13px; color: var(--muted); }
+.permission-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 12px; }
+.permission-row label { min-height: 36px; }
+.permission-row label + label { color: var(--ink); font-size: 13px; }
 .skill h3 { min-width: 150px; }
 .skill select { width: auto; margin: 0; }
 @media(max-width:760px) {

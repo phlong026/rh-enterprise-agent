@@ -203,6 +203,7 @@ impl Catalog {
         };
         let mut interrupted = false;
         for row in &mut result.items {
+            managed::apply_policy(row, result.policy.as_ref());
             if row.pending.take().is_some() {
                 row.reason = "上次生效中断，已保留原版本，请重试".into();
                 interrupted = true;
@@ -259,6 +260,7 @@ impl Catalog {
             .cloned()
             .collect();
         for row in &mut rows {
+            managed::present(row, self.policy.as_ref());
             row.proof = None; // 签名与清单岗位保留在宿主，界面仅展示本岗位可见项。
         }
         let rank = |item: &TrialSkill| {
