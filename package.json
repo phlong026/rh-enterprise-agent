@@ -5,6 +5,6 @@
   "scripts": {
     "test": "pnpm -r run test",
     "desktop:dev": "pnpm --filter @rh/desktop tauri dev",
-    "desktop:build": "pnpm --filter @rh/desktop tauri build"
+    "desktop:build": "node scripts/build-trial.mjs"
   }
 }

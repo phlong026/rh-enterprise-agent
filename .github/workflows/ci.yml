@@ -5,10 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   frontend:
-    name: 前端测试（Vitest）
+    name: 前端、工具与企业服务
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
@@ -16,24 +20,52 @@ jobs:
           version: 11
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r run test
+      - run: pnpm --filter @rh/desktop build
+      - run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs
 
   rust:
-    name: Rust 宿主测试（Windows）
-    # 口径（R1 确认单）：Windows 侧由 GitHub Actions 构建与测试出证据；
-    # macOS 侧由开发机（macOS arm64）本机实测为主证据。
-    # 当前 GitHub 托管 macOS runner 排队时间长且不稳定（15–30+ 分钟），
-    # 为不阻塞逐项交付，CI Rust 矩阵仅保留 Windows；macOS 本机全量测试在每次提交前执行。
+    name: Windows 宿主、安装与交付物核验
     runs-on: windows-latest
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
-      - name: cargo test
-        working-directory: apps/desktop/src-tauri
-        run: cargo test --locked
+      - run: pnpm install --frozen-lockfile
+      - name: 宿主与离线业务全量回归
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: 一次性企业实例与测试上游
+        run: node scripts/verify-managed.mjs
+      - name: 打包同一运行时并校验脚本
+        run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs
+      - name: 构建 Windows x64 试用程序
+        run: pnpm desktop:build
+      - name: 生成用户级安装 ZIP 并在新目录实装、核验、卸载
+        shell: powershell
+        run: |
+          & .\scripts\windows\Build-Trial.ps1 -SourceDir .\apps\desktop\src-tauri\target\release -OutputZip .\dist\Ronghe-Trial-windows-x64.zip
+          & .\scripts\windows\Test-Trial.ps1 -ZipPath .\dist\Ronghe-Trial-windows-x64.zip
+      - name: 上传本次内部试用包与核验记录
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ronghe-Trial-windows-x64
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: |
+            dist/Ronghe-Trial-windows-x64.zip
+            dist/Ronghe-Trial-windows-x64.zip.sha256
+            dist/report.json

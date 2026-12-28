@@ -1,0 +1,119 @@
+﻿#requires -Version 5.1
+[CmdletBinding()]
+param([Parameter(Mandatory = $true)][string]$ZipPath)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = (Get-Item -LiteralPath $ZipPath).FullName
+$output = [IO.Path]::GetDirectoryName($archive)
+$reportDest = Join-Path $output 'report.json'
+if ([IO.File]::Exists($reportDest)) { throw '输出目录已有报告，请使用新目录，避免覆盖证据。' }
+$expectedHash = ([IO.File]::ReadAllText($archive + '.sha256').Trim() -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expectedHash) { throw '安装包摘要不符。' }
+$area = Join-Path ([IO.Path]::GetTempPath()) ('RH-QA-' + [guid]::NewGuid().ToString('N'))
+$unpacked = Join-Path $area '完整 解压'
+$dest = Join-Path $area '荣赫 试用'
+$checkRoot = Join-Path $area '合成 核对'
+$blocked = Join-Path $area '保留原目录'
+foreach ($folder in @($area, $dest, $blocked, $checkRoot)) { [void][IO.Directory]::CreateDirectory($folder) }
+[IO.Compression.ZipFile]::ExtractToDirectory($archive, $unpacked, [Text.Encoding]::UTF8)
+$install = Join-Path $unpacked 'Install.cmd'
+$uninstall = Join-Path $dest 'Uninstall.cmd'
+$app = Join-Path $dest 'enterprise-agent.exe'
+$shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '荣赫企业 Agent 试用版.lnk'
+$useMenu = $env:GITHUB_ACTIONS -eq 'true'
+if ($useMenu -and [IO.File]::Exists($shortcut)) { throw '测试环境已有同名快捷方式。' }
+
+function Invoke-TrialCommand {
+    param([string]$Command, [string[]]$Options, [bool]$ExpectOk)
+    # 固定使用 cmd 的启动入口，覆盖实际解压后双击路径，不直连安装函数。
+    $proc = New-Object System.Diagnostics.ProcessStartInfo
+    $proc.FileName = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
+    $proc.WorkingDirectory = $area
+    $proc.UseShellExecute = $false
+    $quoted = @($Options | ForEach-Object { if ($_ -match '^-') { $_ } else { '"' + $_ + '"' } })
+    $proc.Arguments = '/d /s /c ""' + $Command + '" ' + ($quoted -join ' ') + '"'
+    $child = [Diagnostics.Process]::Start($proc)
+    try {
+        if (-not $child.WaitForExit(120000)) { $child.Kill(); throw '安装或卸载超时。' }
+        if (($child.ExitCode -eq 0) -ne $ExpectOk) { throw ('安装入口返回码与预期不符，实际为 ' + $child.ExitCode) }
+    } finally { $child.Dispose() }
+}
+
+$keep = Join-Path $blocked '已有文件.txt'
+[IO.File]::WriteAllText($keep, 'keep')
+Invoke-TrialCommand $install @('-Silent','-InstallDir',$blocked,'-NoShortcut') $false
+if ([IO.File]::ReadAllText($keep) -ne 'keep' -or [IO.Directory]::GetFileSystemEntries($blocked).Length -ne 1) {
+    throw '拒绝安装时改变了原有目录。'
+}
+$options = @('-Silent','-InstallDir',$dest)
+if (-not $useMenu) { $options += '-NoShortcut' }
+Invoke-TrialCommand $install $options $true
+if (-not [IO.File]::Exists($app)) { throw '安装完成后缺少应用。' }
+if ($useMenu) {
+    $shell = New-Object -ComObject WScript.Shell
+    $menuItem = $shell.CreateShortcut($shortcut)
+    if ($menuItem.TargetPath -ne $app -or $menuItem.WorkingDirectory -ne $dest) { throw '快捷方式未指向本次安装。' }
+}
+$before = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+Invoke-TrialCommand $install @('-Silent','-InstallDir',$dest,'-NoShortcut') $false
+if ((Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash -ne $before) { throw '重复安装覆盖了已有安装。' }
+
+$info = New-Object System.Diagnostics.ProcessStartInfo
+$info.FileName = $app
+$info.WorkingDirectory = $dest
+$info.Arguments = '--trial-smoke'
+$info.UseShellExecute = $false
+$info.EnvironmentVariables['TEMP'] = $checkRoot
+$info.EnvironmentVariables['TMP'] = $checkRoot
+$process = [Diagnostics.Process]::Start($info)
+try {
+    if (-not $process.WaitForExit(180000)) { $process.Kill(); throw '应用验收未按时结束。' }
+    if ($process.ExitCode -ne 0) { throw ('已安装应用验收失败，返回码为 ' + $process.ExitCode) }
+    $proofRoot = Join-Path $checkRoot ('Ronghe-Trial-Check-' + $process.Id)
+} finally { $process.Dispose() }
+$proof = Join-Path $proofRoot 'report.json'
+$report = [IO.File]::ReadAllText($proof, [Text.Encoding]::UTF8) | ConvertFrom-Json
+if ($report.verified -isnot [bool] -or -not $report.verified -or $report.negative_cases -ne 6 -or
+    @($report.artifacts).Count -ne 3 -or $report.architecture -ne 'x86_64' -or $report.os -ne 'windows') {
+    throw '应用验收报告的平台、状态或数量不符。'
+}
+$artifacts = Join-Path $proofRoot 'com.ronghe.enterprise-agent\artifacts'
+$expected = @{recon='荣赫试用-A.xlsx'; weekly='荣赫试用-C.pptx'; minutes='荣赫试用-D.docx'}
+foreach ($row in $report.artifacts) {
+    if (-not $expected.ContainsKey($row.kind) -or $row.file -cne $expected[$row.kind] -or
+        $row.verified -isnot [bool] -or -not $row.verified -or $row.sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+        [string]::IsNullOrWhiteSpace($row.receipt)) { throw '业务成果类型或回执不符。' }
+    $file = Join-Path $artifacts $expected[$row.kind]
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $row.sha256) { throw '业务成果摘要不符。' }
+    $expected.Remove($row.kind)
+}
+if ($expected.Count -ne 0) { throw '业务成果种类不完整。' }
+
+# 模拟安装后修改的文件、用户自行添加的文件。两者均须留在原地。
+$modified = Join-Path $dest 'runtime\LICENSE'
+$extra = Join-Path $dest '工作资料.txt'
+[IO.File]::AppendAllText($modified, 'QA-LOCAL-CHANGE')
+[IO.File]::WriteAllText($extra, 'QA-LOCAL-DATA')
+Invoke-TrialCommand $uninstall @('-Silent') $true
+if ([IO.File]::Exists($app) -or [IO.File]::Exists((Join-Path $dest 'runtime\node.exe'))) { throw '卸载后仍残留未修改的程序。' }
+if (-not [IO.File]::ReadAllText($modified).EndsWith('QA-LOCAL-CHANGE') -or
+    [IO.File]::ReadAllText($extra) -ne 'QA-LOCAL-DATA') { throw '卸载改变了用户文件。' }
+if ($useMenu -and [IO.File]::Exists($shortcut)) { throw '卸载后仍存在本次创建的快捷方式。' }
+foreach ($row in $report.artifacts) {
+    if ((Get-FileHash -LiteralPath (Join-Path $artifacts $row.file) -Algorithm SHA256).Hash -ne $row.sha256) {
+        throw '卸载影响工作区成果。'
+    }
+}
+
+# 复验并行安装、未改动时的完整移除，以及安装源缺损时的失败保护。
+$second = Join-Path $area '新版本'
+Invoke-TrialCommand $install @('-Silent','-InstallDir',$second,'-NoShortcut') $true
+Invoke-TrialCommand (Join-Path $second 'Uninstall.cmd') @('-Silent') $true
+if ([IO.Directory]::Exists($second)) { throw '未改动的安装目录没有清理干净。' }
+[IO.File]::AppendAllText((Join-Path $unpacked 'runtime\LICENSE'), 'QA-CORRUPT')
+Invoke-TrialCommand $install @('-Silent','-InstallDir',$second,'-NoShortcut') $false
+if ([IO.File]::Exists((Join-Path $second 'enterprise-agent.exe'))) { throw '损坏的安装包留下了应用文件。' }
+[IO.File]::Copy($proof,$reportDest,$false)
+Write-Host 'Windows x64 安装、启动、三类成果摘要、六个反例、卸载保留和完整性复验通过。'
+Write-Host ('报告已保存到 ' + $reportDest)
