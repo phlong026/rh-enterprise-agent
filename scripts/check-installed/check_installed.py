@@ -445,6 +445,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # CI 将输出重定向到管道，Windows 的默认代码页可能无法表示中文路径。
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and not stream.isatty():
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     try:
         main()
     except (OSError, Failure, ValueError, RuntimeError, KeyError, TypeError, AttributeError) as error:

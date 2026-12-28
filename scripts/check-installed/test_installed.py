@@ -2,7 +2,9 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -28,6 +30,17 @@ def simple_archive(target, kind):
         if kind == "weekly":
             for i in [1, 2]:
                 z.writestr(f"ppt/media/image{i}.png", b"\x89PNG\r\n\x1a\n" + bytes([i]))
+
+
+class ConsoleTests(unittest.TestCase):
+    def test_chinese_evidence_log_on_a_redirected_windows_code_page(self):
+        result = subprocess.run(
+            [sys.executable, "-B", qa.__file__, "--help"],
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"},
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        self.assertIn("新证据目录", result.stdout.decode("utf-8"))
 
 
 class InstalledTests(unittest.TestCase):
