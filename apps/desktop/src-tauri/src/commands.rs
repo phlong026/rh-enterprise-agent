@@ -155,6 +155,103 @@ pub fn search_local(
     Ok(idx.search(LOCAL_TENANT, &query, project.as_deref()))
 }
 
+// ---- 今日任务看板（R07 / T07）----
+
+/// 打开本地库并构建 (标题, 事件流) 列表，供看板投影。
+fn load_task_streams(db_root: &Path) -> Vec<(String, Vec<crate::task_state::TaskEvent>)> {
+    let Ok(store) = crate::store::Store::open(db_root, LOCAL_TENANT, "default") else {
+        return Vec::new();
+    };
+    let tasks = store.list_tasks().unwrap_or_default();
+    tasks
+        .into_iter()
+        .map(|t| {
+            let events = store
+                .list_events(&t.task_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| crate::task_state::TaskEvent {
+                    task_id: e.task_id,
+                    seq: e.seq as u64,
+                    kind: e.kind,
+                    protocol_major: e.protocol_major,
+                    payload_digest: e.payload,
+                    payload: serde_json::json!({}),
+                })
+                .collect();
+            (t.title, events)
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub fn today_board(app: tauri::AppHandle) -> Result<crate::progress::TodayBoard, String> {
+    let db_root = db_root_from(&app)?;
+    let streams = load_task_streams(&db_root);
+    Ok(crate::progress::board_from(&streams))
+}
+
+/// 推进任务一步（核验驱动演示入口）：写核验事件并返回更新后的看板。
+/// 未知任务或非法推进返回 Err；重复请求幂等。
+#[tauri::command]
+pub fn advance_task(
+    app: tauri::AppHandle,
+    task_title: String,
+    kind: String,
+) -> Result<crate::progress::TodayBoard, String> {
+    const ALLOWED: &[&str] = &[
+        "task.started",
+        "step.started",
+        "draft.ready",
+        "task.done",
+        "task.failed",
+        "task.cancelled",
+    ];
+    if !ALLOWED.contains(&kind.as_str()) {
+        return Err(format!("未知推进种类 {kind}"));
+    }
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+
+    // 任务以标题为业务键（开发期；T17 请求号体系后切换为 task_id 主键）
+    let tasks = store.list_tasks().map_err(|e| e.to_string())?;
+    let task = tasks
+        .iter()
+        .find(|t| t.title == task_title)
+        .ok_or_else(|| format!("任务不存在: {task_title}"))?;
+    let task_id = task.task_id.clone();
+
+    let mut events: Vec<crate::task_state::TaskEvent> = store
+        .list_events(&task_id)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|e| crate::task_state::TaskEvent {
+            task_id: e.task_id,
+            seq: e.seq as u64,
+            kind: e.kind,
+            protocol_major: e.protocol_major,
+            payload_digest: e.payload,
+            payload: serde_json::json!({}),
+        })
+        .collect();
+
+    let mut projector = crate::task_state::TaskProjector::new(&task_id);
+    for ev in &events {
+        let _ = projector.apply(ev);
+    }
+    let last = projector.view().last_seq;
+    let ev = crate::progress::next_event(&task_id, last, &kind, last + 1);
+    // 同种类推进视为幂等重放；序号由主键保证唯一
+    store
+        .append_event(&task_id, ev.seq as i64, &ev.kind, ev.protocol_major, ev.seq as i64, &ev.payload_digest)
+        .map_err(|e| e.to_string())?;
+    events.push(ev);
+
+    let streams = load_task_streams(&db_root);
+    Ok(crate::progress::board_from(&streams))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

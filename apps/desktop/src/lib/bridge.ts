@@ -46,3 +46,33 @@ export const searchLocal = (
 ): Promise<SearchOutcome> => invoke("search_local", { query, project });
 
 export const listProjects = (): Promise<string[]> => invoke("list_projects");
+
+// ---- 今日任务看板（T07）----
+
+export type TaskStatus =
+  | "created"
+  | "running"
+  | "waiting_confirm"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface TaskCard {
+  task_id: string;
+  title: string;
+  status: TaskStatus;
+  last_seq: number;
+}
+
+export interface TodayBoard {
+  waiting_confirm: TaskCard[];
+  running: TaskCard[];
+  done: TaskCard[];
+}
+
+export const todayBoard = (): Promise<TodayBoard> => invoke("today_board");
+
+export const advanceTask = (
+  taskTitle: string,
+  kind: string,
+): Promise<TodayBoard> => invoke("advance_task", { taskTitle, kind });
