@@ -1,3 +1,4 @@
+mod commands;
 mod paths;
 mod sidecar;
 mod store;
@@ -38,7 +39,11 @@ pub fn run() {
             eprintln!("[workspace] 数据根: {}", root.display());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![workspace_info])
+        .invoke_handler(tauri::generate_handler![
+            workspace_info,
+            commands::list_samples,
+            commands::submit_task
+        ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");
 }

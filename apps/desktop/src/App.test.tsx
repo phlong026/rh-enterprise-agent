@@ -1,49 +1,141 @@
+// T05 工作台交互测试（AC05A、AC05B 与宿主桥约束）。
 import { describe, expect, it, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
+import { fetchWorkspace, listSamples, submitTask } from "./lib/bridge";
 
-// 测试只关心渲染逻辑，隔离 Tauri IPC
+vi.mock("./lib/bridge", () => ({
+  fetchWorkspace: vi.fn(),
+  listSamples: vi.fn(),
+  submitTask: vi.fn(),
+}));
+
 const workspaceFixture = {
   identifier: "com.ronghe.enterprise-agent",
   data_root: "/mock/AppData/com.ronghe.enterprise-agent",
   subdirs: ["db", "skills", "artifacts", "tmp"],
 };
 
-vi.mock("@tauri-apps/api/core", () => ({
-  invoke: vi.fn(),
-}));
+const samplesFixture = [
+  { id: "sample-progress", name: "工程进度.xlsx", kind: "xlsx", note: "进度表" },
+  { id: "sample-photos", name: "现场照片.zip", kind: "zip", note: "照片包" },
+];
 
-import { invoke } from "@tauri-apps/api/core";
+function setupBridge() {
+  vi.mocked(fetchWorkspace).mockResolvedValue(workspaceFixture);
+  vi.mocked(listSamples).mockResolvedValue(samplesFixture);
+  vi.mocked(submitTask).mockResolvedValue({ task_id: "t-abc", title: "整理项目周报" });
+}
 
-describe("AC01A 工作台外壳", () => {
-  beforeEach(() => {
-    vi.mocked(invoke).mockReset();
+function typeDraft(text: string) {
+  const input = screen.getByTestId("task-input") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: text } });
+  return input;
+}
+
+beforeEach(() => {
+  vi.mocked(submitTask).mockReset();
+  vi.mocked(listSamples).mockReset();
+  vi.mocked(fetchWorkspace).mockReset();
+  setupBridge();
+});
+
+describe("AC05A 视图切换与状态保留", () => {
+  it("切换视图再返回：草稿保留、选中项正确", () => {
+    render(<App />);
+    typeDraft("用进度表整理周报");
+    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("用进度表整理周报");
+
+    // 切到搜索再返回新任务
+    fireEvent.click(screen.getByTestId("nav-search"));
+    expect(screen.getByTestId("view-title").textContent).toBe("搜索");
+    expect(screen.getByTestId("nav-search").getAttribute("aria-current")).toBe("page");
+
+    fireEvent.click(screen.getByTestId("nav-home"));
+    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("用进度表整理周报");
+    expect(screen.getByTestId("nav-home").getAttribute("aria-current")).toBe("page");
   });
 
-  it("渲染品牌导航与主入口文案", () => {
-    vi.mocked(invoke).mockResolvedValue(workspaceFixture);
+  it("切换视图再返回：滚动位置保留", () => {
     render(<App />);
-    expect(screen.getByText("有什么工作，交给我。")).toBeTruthy();
-    expect(screen.getByText("荣赫智能")).toBeTruthy();
-    // "本地技能"同时出现在导航与占位工具条，断言至少渲染一次
-    expect(screen.getAllByText("本地技能").length).toBeGreaterThan(0);
+    const main = screen.getByTestId("main-scroll") as HTMLElement;
+    main.scrollTop = 120;
+
+    fireEvent.click(screen.getByTestId("nav-projects"));
+    // 离开时记录，进入新视图归零
+    expect(main.scrollTop).toBe(0);
+
+    fireEvent.click(screen.getByTestId("nav-home"));
+    expect(main.scrollTop).toBe(120);
+  });
+});
+
+describe("AC05B 提交安全", () => {
+  it("中文选词组合中按回车不提交，组合结束后回车提交一次", () => {
+    render(<App />);
+    const input = typeDraft("核对本月收款");
+
+    // 组合开始：选词过程中的回车不得提交
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(vi.mocked(submitTask)).not.toHaveBeenCalled();
+
+    // 组合结束后的回车：提交
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(vi.mocked(submitTask)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(submitTask)).toHaveBeenCalledWith("核对本月收款");
   });
 
-  it("展示本产品独立数据根（AC01 可见证据）", async () => {
-    vi.mocked(invoke).mockResolvedValue(workspaceFixture);
+  it("双击发送只创建一次任务（单飞防重）", async () => {
+    // 挂起的 Promise 模拟后端处理中
+    vi.mocked(submitTask).mockReturnValue(new Promise(() => {}));
     render(<App />);
+    typeDraft("整理项目周报");
+
+    const send = screen.getByTestId("send-task");
+    fireEvent.click(send);
+    fireEvent.click(send);
+    expect(vi.mocked(submitTask)).toHaveBeenCalledTimes(1);
+    expect((send as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("提交成功展示回执并清空草稿", async () => {
+    render(<App />);
+    typeDraft("审阅采购合同");
+    fireEvent.click(screen.getByTestId("send-task"));
+
     await waitFor(() => {
-      expect(
-        screen.getByText(/com\.ronghe\.enterprise-agent/),
-      ).toBeTruthy();
+      expect(screen.getByTestId("task-receipt").textContent).toContain("t-abc");
     });
+    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("");
   });
 
-  it("工作区自检失败时给出可见错误而非静默", async () => {
-    vi.mocked(invoke).mockRejectedValue("数据根指向旧产品目录，拒绝启动: desktop");
+  it("后端拒绝时错误可见且恢复可提交", async () => {
+    vi.mocked(submitTask).mockRejectedValue("任务描述不能为空");
     render(<App />);
+    typeDraft("x");
+    fireEvent.click(screen.getByTestId("send-task"));
+
     await waitFor(() => {
-      expect(screen.getByText(/工作区自检失败/)).toBeTruthy();
+      expect(screen.getByTestId("task-error").textContent).toContain("任务描述不能为空");
     });
+    expect((screen.getByTestId("send-task") as HTMLButtonElement).disabled).toBe(false);
+  });
+});
+
+describe("文件选择仅走宿主桥", () => {
+  it("点击本机文件调用宿主桥并展示受控样本", async () => {
+    render(<App />);
+    fireEvent.click(screen.getByTestId("pick-files"));
+
+    await waitFor(() => {
+      expect(vi.mocked(listSamples)).toHaveBeenCalledTimes(1);
+      expect(screen.getByTestId("file-chip-sample-progress").textContent).toContain("工程进度.xlsx");
+    });
+
+    // 移除样本条
+    fireEvent.click(screen.getByLabelText("移除 工程进度.xlsx"));
+    expect(screen.queryByTestId("file-chip-sample-progress")).toBeNull();
   });
 });

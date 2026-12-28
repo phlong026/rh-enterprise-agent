@@ -1,0 +1,136 @@
+//! 工作台命令（R05 / T05 / AC05A、AC05B）。
+//!
+//! 文件选择只经宿主桥（`list_samples` 返回受控样本），前端不接触磁盘路径；
+//! 任务提交落 T03 分库，任务号用 T04 的稳定摘要生成（开发期标识，T07 换请求号体系）。
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tauri::Manager;
+
+/// 受控样本文件：文件选择的唯一来源（"先接受控样本"）。
+#[derive(Serialize)]
+pub struct SampleFile {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub kind: &'static str,
+    pub note: &'static str,
+}
+
+/// 受控样本清单：与业务验收样例同源（R24–R29 的输入素材占位）。
+pub fn sample_catalog() -> Vec<SampleFile> {
+    vec![
+        SampleFile {
+            id: "sample-progress",
+            name: "工程进度.xlsx",
+            kind: "xlsx",
+            note: "分项权重与计划/实际进度（样例 C 输入）",
+        },
+        SampleFile {
+            id: "sample-photos",
+            name: "现场照片.zip",
+            kind: "zip",
+            note: "已批准本地图像包（样例 C 图片占位）",
+        },
+        SampleFile {
+            id: "sample-meeting",
+            name: "会议记录.txt",
+            kind: "txt",
+            note: "会议文字记录（样例 D 输入）",
+        },
+    ]
+}
+
+#[tauri::command]
+pub fn list_samples() -> Vec<SampleFile> {
+    sample_catalog()
+}
+
+/// 任务提交回执：前端展示与后续订阅使用。
+#[derive(Serialize)]
+pub struct TaskSubmission {
+    pub task_id: String,
+    pub title: String,
+}
+
+fn now_unix_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+/// 提交任务核心逻辑（可测）：写入 local/default 分库，返回任务号。
+/// 空描述拒绝；任务号 = 稳定摘要(标题|纳秒) 避免同标题覆盖。
+pub fn submit_task_in(db_root: &Path, title: &str) -> Result<String, String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return Err("任务描述不能为空".to_string());
+    }
+    let salt = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let digest = crate::task_state::stable_digest64(
+        format!("{trimmed}|{salt}|{}", now_unix_ms()).as_bytes(),
+    );
+    let task_id = format!("t-{digest:016x}");
+    let store = crate::store::Store::open(db_root, "local", "default")
+        .map_err(|e| e.to_string())?;
+    store.create_task(&task_id, trimmed).map_err(|e| e.to_string())?;
+    Ok(task_id)
+}
+
+#[tauri::command]
+pub fn submit_task(app: tauri::AppHandle, title: String) -> Result<TaskSubmission, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    let trimmed = title.trim().to_string();
+    let task_id = submit_task_in(&root.join("db"), &title)?;
+    Ok(TaskSubmission { task_id, title: trimmed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ac05b_提交有效任务落库且重启可找回() {
+        let root = tempfile::tempdir().unwrap();
+        let id = submit_task_in(root.path(), "整理项目周报").unwrap();
+        assert!(id.starts_with("t-"));
+
+        // 重启（重新打开）后仍能查到
+        let store = crate::store::Store::open(root.path(), "local", "default").unwrap();
+        let tasks = store.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].task_id, id);
+        assert_eq!(tasks[0].title, "整理项目周报");
+    }
+
+    #[test]
+    fn ac05b_空描述与纯空白被拒绝() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(submit_task_in(root.path(), "").is_err());
+        assert!(submit_task_in(root.path(), "   \n\t ").is_err());
+        assert_eq!(
+            crate::store::Store::open(root.path(), "local", "default")
+                .unwrap()
+                .list_tasks()
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn list_samples_受控样本固定三条且标识唯一() {
+        let samples = sample_catalog();
+        assert_eq!(samples.len(), 3);
+        let mut ids: Vec<_> = samples.iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+    }
+}
