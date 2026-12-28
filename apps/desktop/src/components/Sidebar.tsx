@@ -16,11 +16,12 @@ export const RECENT_TASKS = ["整理项目周报", "核对本月收款", "审阅
 interface SidebarProps {
   active: ViewId;
   onSelect: (id: ViewId) => void;
+  onOpenSettings: () => void;
   workspace: WorkspaceInfo | null;
   workspaceError: string | null;
 }
 
-function Sidebar({ active, onSelect, workspace, workspaceError }: SidebarProps) {
+function Sidebar({ active, onSelect, onOpenSettings, workspace, workspaceError }: SidebarProps) {
   return (
     <aside className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-slate-50/80 px-4 py-5">
       <div className="flex items-center gap-2 px-2">
@@ -66,9 +67,14 @@ function Sidebar({ active, onSelect, workspace, workspaceError }: SidebarProps) 
           </span>
           <span className="text-sm text-slate-700">荣蛭</span>
         </div>
-        <span className="text-slate-400" title="设置（T10 实现）">
+        <button
+          data-testid="open-settings"
+          className="text-slate-400 hover:text-slate-600"
+          title="账号与使用设置"
+          onClick={onOpenSettings}
+        >
           ⚙️
-        </span>
+        </button>
       </div>
 
       {/* 工作区自检：AC01 可见证据（T10 迁入设置页） */}

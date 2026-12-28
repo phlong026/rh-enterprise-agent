@@ -114,7 +114,8 @@ mod tests {
 
     #[test]
     fn ac10a_切换单机与受管身份目录模型权限对应切换() {
-        let (_dir, store) = opened();
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path(), "local", "default").unwrap();
         // 默认单机
         let s0 = load(&store).unwrap();
         assert_eq!(s0.mode, MODE_STANDALONE);
@@ -129,9 +130,9 @@ mod tests {
         assert!(s1.gateway_url.is_some());
         assert!(s1.scope.contains("策略锁定"));
 
-        // 重启保持
+        // 重启保持（同一库重开）
         drop(store);
-        let (_d2, store2) = opened();
+        let store2 = Store::open(root.path(), "local", "default").unwrap();
         let s2 = load(&store2).unwrap();
         assert_eq!(s2.mode, MODE_MANAGED);
         assert_eq!(s2.data_dir, "files/managed");

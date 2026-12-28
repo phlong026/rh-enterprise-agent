@@ -132,3 +132,24 @@ export const finalizePreview = (presentedRevision: number): Promise<string> =>
   invoke("finalize_preview", { presentedRevision });
 
 export const replaceSampleFile = (): Promise<number> => invoke("replace_sample_file");
+
+// ---- 账号与使用设置（T10）----
+
+export interface UsageSettings {
+  mode: "standalone" | "managed";
+  model_route: string;
+  gateway_url: string | null;
+  data_dir: string;
+  scope: string;
+}
+
+export const fetchUsageSettings = (): Promise<UsageSettings> =>
+  invoke("usage_settings");
+
+export const switchIdentityMode = (mode: "standalone" | "managed"): Promise<UsageSettings> =>
+  invoke("switch_identity_mode", { mode });
+
+export const setGatewayUrl = (url: string): Promise<UsageSettings> =>
+  invoke("set_gateway_url", { url });
+
+export const signOut = (): Promise<UsageSettings> => invoke("sign_out");
