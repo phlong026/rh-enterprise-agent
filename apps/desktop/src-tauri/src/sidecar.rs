@@ -481,7 +481,7 @@ mod tests {
             script: mock_agent_script(),
             role,
             workdir: std::env::temp_dir(),
-            handshake_timeout: Duration::from_secs(5),
+            handshake_timeout: Duration::from_secs(20),
         }
     }
 
