@@ -10,6 +10,7 @@ mod egress;
 mod gateway;
 mod grant;
 mod index;
+mod isolated;
 mod inference;
 mod migration;
 mod memory;
