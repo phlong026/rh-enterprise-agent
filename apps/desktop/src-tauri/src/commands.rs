@@ -91,6 +91,70 @@ pub fn submit_task(app: tauri::AppHandle, title: String) -> Result<TaskSubmissio
     Ok(TaskSubmission { task_id, title: trimmed })
 }
 
+// ---- 搜索与项目（R06 / T06）----
+
+/// 全局可变状态：撤销授权记录跨查询保留（AC06B）。
+pub struct AppState {
+    pub index: std::sync::Mutex<crate::index::SearchIndex>,
+}
+
+/// 单机身份的租户标识（受管身份在 T31 接入后替换）。
+const LOCAL_TENANT: &str = "local";
+
+/// 从本机分库与受控样本构建索引条目（只索引获准数据）。
+fn current_entries(db_root: &Path) -> Vec<crate::index::IndexEntry> {
+    let mut entries = Vec::new();
+    if let Ok(store) = crate::store::Store::open(db_root, LOCAL_TENANT, "default") {
+        for task in store.list_tasks().unwrap_or_default() {
+            entries.push(crate::index::IndexEntry {
+                tenant: LOCAL_TENANT.to_string(),
+                project: "本地任务".to_string(),
+                title: task.title,
+                file_name: String::new(),
+            });
+        }
+    }
+    for sample in sample_catalog() {
+        entries.push(crate::index::IndexEntry {
+            tenant: LOCAL_TENANT.to_string(),
+            project: "验收样例".to_string(),
+            title: sample.note.to_string(),
+            file_name: sample.name.to_string(),
+        });
+    }
+    entries
+}
+
+fn db_root_from(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    Ok(root.join("db"))
+}
+
+#[tauri::command]
+pub fn list_projects(
+    state: tauri::State<AppState>,
+    app: tauri::AppHandle,
+) -> Result<Vec<String>, String> {
+    let db_root = db_root_from(&app)?;
+    let mut idx = state.index.lock().map_err(|_| "索引状态不可用".to_string())?;
+    idx.rebuild(current_entries(&db_root));
+    Ok(idx.projects(LOCAL_TENANT))
+}
+
+#[tauri::command]
+pub fn search_local(
+    state: tauri::State<AppState>,
+    app: tauri::AppHandle,
+    query: String,
+    project: Option<String>,
+) -> Result<crate::index::SearchOutcome, String> {
+    let db_root = db_root_from(&app)?;
+    let mut idx = state.index.lock().map_err(|_| "索引状态不可用".to_string())?;
+    idx.rebuild(current_entries(&db_root));
+    Ok(idx.search(LOCAL_TENANT, &query, project.as_deref()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

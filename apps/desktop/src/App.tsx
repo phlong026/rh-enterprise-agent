@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Sidebar, { type ViewId } from "./components/Sidebar";
 import HomeView from "./views/HomeView";
 import PlaceholderView from "./views/PlaceholderView";
+import SearchView from "./views/SearchView";
 import {
   fetchWorkspace,
   listSamples,
@@ -109,6 +110,8 @@ function App() {
             receipt={receipt}
             error={error}
           />
+        ) : view === "search" ? (
+          <SearchView />
         ) : (
           <PlaceholderView
             title={meta.title}

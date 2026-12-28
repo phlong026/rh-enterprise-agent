@@ -26,3 +26,23 @@ export const submitTask = (title: string): Promise<TaskSubmission> =>
 
 export const fetchWorkspace = (): Promise<WorkspaceInfo> =>
   invoke("workspace_info");
+
+// ---- 搜索与项目（T06）----
+
+export interface SearchHit {
+  project: string;
+  title: string;
+  file_name: string;
+}
+
+export interface SearchOutcome {
+  hits: SearchHit[];
+  notice: string | null;
+}
+
+export const searchLocal = (
+  query: string,
+  project: string | null,
+): Promise<SearchOutcome> => invoke("search_local", { query, project });
+
+export const listProjects = (): Promise<string[]> => invoke("list_projects");
