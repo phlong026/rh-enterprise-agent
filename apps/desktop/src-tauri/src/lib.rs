@@ -5,6 +5,7 @@ mod gateway;
 mod grant;
 mod index;
 mod migration;
+mod netcheck;
 mod paths;
 mod preview;
 mod progress;
