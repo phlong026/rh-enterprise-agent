@@ -1,5 +1,6 @@
 mod commands;
 mod paths;
+mod sidecar;
 mod store;
 mod task_state;
 

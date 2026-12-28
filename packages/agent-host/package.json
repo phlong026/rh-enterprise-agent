@@ -1,0 +1,10 @@
+{
+  "name": "@rh/agent-host",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "荣赫企业 Agent 子进程宿主：Pi / 办公工具角色，stdio JSON 协议 v1",
+  "scripts": {
+    "test": "node --test"
+  }
+}

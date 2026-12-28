@@ -1,0 +1,118 @@
+#!/usr/bin/env node
+// 荣赫企业 Agent · 子进程宿主（协议 v1：stdio JSON 行）
+// 角色决定工具清单；工具只读本机、限制在 workdir 内；本进程不发起任何网络请求。
+
+import { createInterface } from "node:readline";
+import { readdir, stat } from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+export const PROTOCOL_VERSION = 1;
+
+/** 角色工具清单：宿主与这里双端校验；越权调用一律拒绝 */
+const TOOL_ALLOWLIST = {
+  pi: ["read_template_summary", "list_local_files"],
+  office: [], // P4（T24）接入办公解析器后按角色补充
+};
+
+const MAX_LIST = 100;
+
+const state = { role: null, workdir: null };
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+/** 解析 workdir 内的路径；越界即抛错（R15 的最小实现） */
+function resolveInsideWorkdir(rel) {
+  const target = path.resolve(state.workdir, rel);
+  if (target !== state.workdir && !target.startsWith(state.workdir + path.sep)) {
+    throw new Error("path_outside_workdir");
+  }
+  return target;
+}
+
+const TOOLS = {
+  async read_template_summary(args) {
+    const target = resolveInsideWorkdir(args.path);
+    const info = await stat(target);
+    if (!info.isFile()) throw new Error("not_a_file");
+    return {
+      name: path.basename(target),
+      byteSize: info.size,
+      modifiedAt: info.mtime.toISOString(),
+    };
+  },
+  async list_local_files() {
+    const names = await readdir(state.workdir);
+    return { names: names.slice(0, MAX_LIST), truncated: names.length > MAX_LIST };
+  },
+};
+
+async function handle(msg) {
+  switch (msg.type) {
+    case "hello": {
+      if (msg.v !== PROTOCOL_VERSION) {
+        send({ type: "fatal", reason: "version_mismatch" });
+        process.exit(2);
+      }
+      if (!TOOL_ALLOWLIST[msg.role]) {
+        send({ type: "fatal", reason: "unknown_role" });
+        process.exit(2);
+      }
+      state.role = msg.role;
+      state.workdir = path.resolve(msg.workdir ?? process.cwd());
+      send({
+        v: PROTOCOL_VERSION,
+        type: "helloAck",
+        host: "agent-host",
+        role: state.role,
+        tools: TOOL_ALLOWLIST[state.role],
+      });
+      return;
+    }
+    case "tool.call": {
+      if (!state.role) {
+        send({ id: msg.id, type: "tool.result", ok: false, error: "not_handshaken" });
+        return;
+      }
+      if (!TOOL_ALLOWLIST[state.role].includes(msg.tool)) {
+        send({ id: msg.id, type: "tool.result", ok: false, error: "tool_not_permitted_for_role" });
+        return;
+      }
+      try {
+        const result = await TOOLS[msg.tool](msg.args ?? {});
+        send({ id: msg.id, type: "tool.result", ok: true, result });
+      } catch (err) {
+        send({ id: msg.id, type: "tool.result", ok: false, error: String(err?.message ?? err) });
+      }
+      return;
+    }
+    case "cancel":
+      // v1 的工具均为同步短操作；长任务取消在引入流式工具时实现（见协议文档）
+      return;
+    default:
+      send({ type: "error", message: "unknown_message_type" });
+  }
+}
+
+function main() {
+  const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (!line.trim()) return;
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      send({ type: "error", message: "malformed_json_line" });
+      return;
+    }
+    handle(msg).catch((err) => send({ type: "error", message: String(err) }));
+  });
+  rl.on("close", () => process.exit(0));
+}
+
+// 直接运行时走 stdio 主循环；被导入时（测试）仅暴露实现
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main();
+}
