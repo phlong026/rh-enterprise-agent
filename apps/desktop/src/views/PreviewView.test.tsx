@@ -296,3 +296,24 @@ it("通过桌面 IPC 将清单确认和另存绑定到同一工作区，按钮�
  ]);
  expect(firstItem().checked).toBe(true);expect(firstItem().disabled).toBe(true);
 });
+
+it("改换项目后清除已越出适用范围的技能，切回时仍需明确选用",()=>{
+ const job={...j,options:{...j.options,project:"云栖庭院"},head:{...j.head,files:[{name:"例会.txt",size:56,sha256:"input"}]}};
+ const scoped={...j.skill!,project:"云栖庭院",state:"active",source:"personal"} as import("../lib/skillRuntime").TrialSkill;
+ const api={...trial("local"),revise:vi.fn()};
+ render(<PreviewView api={api} job={job} skills={[scoped]} update={vi.fn()} port={null} managed={false} refresh={vi.fn()} onSettings={vi.fn()}/>);
+ fireEvent.click(screen.getByRole("button",{name:"修改草稿"}));
+ const project=screen.getByLabelText("项目");
+ const generate=screen.getByRole("button",{name:"生成新版本"}) as HTMLButtonElement;
+ expect(generate.disabled).toBe(false);
+ fireEvent.change(project,{target:{value:"另一个项目"}});
+ expect(generate.disabled).toBe(true);
+ fireEvent.click(generate);
+ expect(api.revise).not.toHaveBeenCalled();
+ fireEvent.change(project,{target:{value:"云栖庭院"}});
+ expect(generate.disabled).toBe(true);
+ const selector=screen.getByLabelText(/使用技能/) as HTMLSelectElement;
+ expect(selector.value).toBe("");
+ fireEvent.change(selector,{target:{value:scoped.skill_id}});
+ expect(generate.disabled).toBe(false);
+});

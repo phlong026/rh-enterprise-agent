@@ -227,7 +227,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
       <Attachments draft={draft} change={setDraft}/>
       <div className="row"><button className="soft-btn" disabled={!!busy} onClick={pick}><Icon name="projects" size={16}/>{draft.files.length?"追加文件":h.files.length?"重新选取材料":"选择本机文件"}</button>
        {h.files.length>0&&<span className="small-hint">{draft.files.length?"本次所选将整组替换原材料":"未重新选择时沿用以上原件"}</span>}</div>
-      <OfficeFields kind={current?.kind} page={page} options={draft.options} update={options=>setDraft({...draft,options})}/>
+      <OfficeFields kind={current?.kind} page={page} options={draft.options} update={options=>{
+        const active=skills.find(s=>s.skill_id===draft.skill_id);
+        setDraft({...draft,options,skill_id:active&&!inProject(active,options.project)?"":draft.skill_id});
+      }}/>
       <div className="row end">{j.sha256&&<button className="soft-btn" onClick={showOriginal} disabled={!!busy}>放弃修改</button>}
        <button className="dark-btn" disabled={!!busy||!draft.skill_id||(!draft.files.length&&!h.files.length)} onClick={()=>run(generating,()=>api.revise(h,draft,port),"revise")}>{j.sha256?"生成新版本":"生成草稿"}</button></div>
    </section>}
