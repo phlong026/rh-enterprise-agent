@@ -10,6 +10,8 @@ import {createEnterpriseServer} from "../services/enterprise-server/src/app.mjs"
 const actual=process.argv.includes("--mlx");
 const offline=process.argv.includes("--offline");
 const scan=process.argv.includes("--scan");
+const outage=process.argv.includes("--outage");
+if(outage && (actual||offline||scan||process.argv.includes("--default-route")))throw Error("上游中断验收只能使用一次性合成企业");
 if(scan && (actual || offline))throw Error("扫描隔离验收须单独运行，禁止连接模型");
 if(offline&&actual)throw Error("离线验收禁止配置模型");
 const dir=await mkdtemp(join(tmpdir(),"rh-acceptance-"));
@@ -17,12 +19,15 @@ const adminToken=randomBytes(32).toString("hex");
 const ctx=createEnterpriseServer({
   mode:"trial",tenantId:"trial",adminToken,signingPassphrase:randomBytes(32).toString("hex"),database:join(dir,"trial.db"),
   ...(actual ? {modelEndpoint:"http://127.0.0.1:18638/v1/chat/completions",modelName:"default_model"}
-    : {upstreamFn:async()=>({output:"本地验收响应",usage:{total_tokens:1}})}),
+    : {upstreamFn:async()=>{if(outage)throw Error("模拟上游中断");return {output:"本地验收响应",usage:{total_tokens:1}};}}),
 });
 try {
   await ctx.ready;
   let switched=false, employeeRequests=0;
   let issued=0, packages=0, modelRequests=0;
+  if(outage)ctx.server.prependListener("request",request=>{
+    if(request.url==="/v1/gateway/infer")modelRequests++;
+  });
   if(scan)ctx.server.prependListener("request",(request,response)=>{
     const path=request.url.split("?")[0];
     if(path==="/v1/gateway/infer")modelRequests++;
@@ -39,14 +44,17 @@ try {
   ctx.server.listen(0,"127.0.0.1");
   await once(ctx.server,"listening");
   const child=spawn("cargo",["test","--locked","--offline","--manifest-path","apps/desktop/src-tauri/Cargo.toml","--lib",
-    scan?"managed_inspection_outage_and_authorization":offline?"managed_signed_offline_revocation":"managed_office_and_ledger","--","--ignored","--nocapture"],{
+    outage?"ac30b_managed_outage_exports_once":scan?"managed_inspection_outage_and_authorization":offline?"managed_signed_offline_revocation":"managed_office_and_ledger","--","--ignored","--nocapture"],{
     cwd:new URL("../",import.meta.url),stdio:"inherit",timeout:240000,
     env:{...process.env,RH_TEST_PORT:String(ctx.server.address().port),RH_TEST_ADMIN:adminToken,
       RH_TEST_ROUTE:process.argv.includes("--default-route")?"intranet-qwen":"local-llama"}
   });
   const [status]=await once(child,"exit");
   if (status!==0 || ctx.getUpstreamCalls()!==((offline||scan)?0:1)) throw Error("企业流程或调用次数核对失败");
-  if(scan){
+  if(outage){
+    if(modelRequests!==1)throw Error("模型中断后不得再次发起请求");
+    console.log("AC30B_GATEWAY model_requests=1 upstream_calls=1 real_model=false");
+  } else if(scan){
     if(issued!==3 || packages<2 || modelRequests!==0)throw Error("扫描验收未完成两人三次配对、企业取包或零推理核验");
     console.log("SCAN_ISOLATION issued=%d packages=%d model_requests=0 upstream_calls=0",issued,packages);
   } else if(offline){

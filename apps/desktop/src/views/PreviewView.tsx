@@ -44,6 +44,7 @@ function Approval({ticket:t,j,confirm,close,busy}:{ticket:Ticket;j:Job;confirm:(
  },[]);
  return <dialog ref={ref} className="approval" aria-label="核对另存内容" onCancel={e=>{e.preventDefault();if(!busy)close();}}>
   <h2>确认另存这份草稿？</h2><p>只新建一个文件，不覆盖原件或同名文件。</p>
+  {j.inference?.status==="needs_review"&&<p className="warning">模型说明缺失，原请求费用待核对。仅另存已核对的本地成果。</p>}
   <div className="facts">
    <span>文件位置</span><strong>{t.target}</strong>
    <span>版本</span><span>V{t.revision} · {j.extension.toUpperCase()} · {byteText(t.bytes)}</span>
@@ -89,8 +90,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const inferring=h.status==="review"&&phase==="preparing";
  const progress=!old&&!j.unavailable?activeProgress(h):undefined;
  const locked=terminal(j)||pending||inferring;
+ const missing=managed&&review?.route==="enterprise"&&review.status==="needs_review"&&
+   review.revision===h.revision&&!!review.request_id&&review.cost_cents===null&&!review.output;
  const complete=!j.batch||(!j.batch.rejected&&j.batch.completed.length===j.batch.actions.length);
- const reviewable=!j.unavailable&&!old&&!edit&&!locked&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
+ const reviewable=!j.unavailable&&!old&&!edit&&(!locked||missing&&!inferring)&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
  const approve=reviewable&&(!j.batch?.checklist.length||j.batch.confirmed);
  const validTicket=approve&&ticket&&matches(ticket,j);
  const binding=draftKey(j);
@@ -226,7 +229,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    {!locked&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={requestStop}>{stop?"确认停止并保留历史":"停止任务"}</button>}
    {stop&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={()=>setStopRequest(null)}>继续保留</button>}
  </>;
- const checkModel=pending&&!offline&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"),"query")} disabled={!!busy&&running.current?.kind!=="model"}>{managed?"查询原请求":"停止等待本机模型"}</button>;
+ const checkModel=pending&&!offline&&h.status!=="publishing"&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"),"query")} disabled={!!busy&&running.current?.kind!=="model"}>{managed?"查询原请求":"停止等待本机模型"}</button>;
  return <div className="task-page page-width">
    <header className="task-heading"><div><h1>{h.title}</h1><p>{h.project||"未归档"}　·　{timeText(h.updated_at)}</p></div><span className={"phase "+phase}>{phases[phase]}</span></header>
    <section className="task-source">
@@ -282,7 +285,9 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    {!old&&(!edit||pending)&&(j.approved_fields||review)&&<section className="model-review paper">
      <h2><Icon name="model"/>{managed?"企业模型复核":"本机模型复核"}</h2>
      {review&&<>
-       {review.output&&<p className="advice">{review.output}</p>}{review.error&&<p className="warning">{review.error}</p>}
+       {review.output&&<p className="advice">{review.output}</p>}
+       {missing?<p className="warning">企业模型说明缺失，费用待核对。系统保留原请求号，不会自动重发。{h.status==="review"&&j.can_finalize?"核对通过后可单独另存本地成果。":""}</p>
+         :review.error&&<p className="warning">{review.error}</p>}
        <small>{review.status==="settled"?"已结算":inferring?"复核中":pending?"待核对":"未完成"}{review.tokens!==null?" · "+review.tokens+" tokens":""}{review.cost_cents!==null?(managed?" · "+review.cost_cents+" 试用积分":" · 本机执行"):""}</small>
        <details><summary>请求记录</summary><div className="facts"><span>请求号</span><code>{review.request_id}</code>
          <span>模型标识</span><code>{review.model||"旧版本未记录"}</code></div></details>

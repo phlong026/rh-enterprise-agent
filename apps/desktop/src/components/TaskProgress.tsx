@@ -3,6 +3,7 @@ import "./TaskProgress.css";
 
 // 复核已生成的草稿时，持久化状态仍是 review。仅活跃的复核请求归入处理中。
 export function displayPhase(head: Header): Phase {
+  if (head.status === "done" && head.fee_pending) return "review";
   return head.status === "review" && head.progress?.phase === "inference" ? "preparing" : head.status;
 }
 

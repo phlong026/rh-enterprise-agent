@@ -627,6 +627,7 @@ mod egress;
 mod inspection;
 mod live_model;
 mod offline;
+mod outage;
 mod preflight;
 mod preview;
 mod progress;

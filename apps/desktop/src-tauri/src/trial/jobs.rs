@@ -55,6 +55,8 @@ pub struct Header {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fee_pending: Option<bool>,
     pub title: String,
     pub project: String,
     pub status: String,
@@ -167,6 +169,18 @@ impl Record {
                 .as_ref()
                 .is_some_and(|i| matches!(i.status.as_str(), "pending" | "needs_review"))
     }
+    // 本机文件不含模型说明。独立另存不替换原请求，仍禁止改稿、取消和再次发送。
+    fn missing_advice(&self) -> bool {
+        self.job.inference.as_ref().is_some_and(|i| {
+            i.route == "enterprise"
+                && i.status == "needs_review"
+                && !i.request_id.is_empty()
+                && i.revision == self.job.head.revision
+                && i.cost_cents.is_none()
+                && i.output.is_empty()
+                && Some(&i.fields) == self.job.approved_fields.as_ref()
+        })
+    }
     fn step(&mut self, label: impl Into<String>) {
         self.job.steps.push(Step {
             at: now(),
@@ -236,6 +250,14 @@ fn persist(
     record.job.head.generation += 1;
     record.job.head.status = status.to_owned();
     record.job.head.progress = Progress::committed(&record.job, status, event);
+    record.job.head.fee_pending = record
+        .job
+        .inference
+        .as_ref()
+        .is_some_and(|i| {
+            i.route == "enterprise" && matches!(i.status.as_str(), "pending" | "needs_review")
+        })
+        .then_some(true);
     record.job.head.updated_at = now();
     record.step(description);
     let h = &record.job.head;
@@ -275,10 +297,12 @@ fn persist(
         )
         .map_err(|_| DB)?;
     }
-    if matches!(
-        event,
-        "batch.acknowledged" | "model.intent" | "model.result" | "model.query"
-    ) {
+    if status == "review"
+        && matches!(
+            event,
+            "batch.acknowledged" | "model.intent" | "model.result" | "model.query"
+        )
+    {
         // 只更新当前版本的复核状态，同版成果字节和摘要必须仍与草稿归档一致。
         let changed = tx.execute(
             "UPDATE meta SET value=?1 WHERE key=?2 AND EXISTS(SELECT 1 FROM office_drafts WHERE task_id=?3 AND revision=?4 AND sha256=?5)",
@@ -708,7 +732,7 @@ fn review(r: &Record, expected_generation: u64, digest: &str) -> Result<(), Stri
     }) {
         return Err("当前技能与草稿项目不匹配，请重新选择".into());
     }
-    if r.locked() {
+    if r.locked() && !r.missing_advice() {
         return Err(LOCKED.into());
     }
     if r.job.head.status != "review"
@@ -1013,7 +1037,7 @@ fn review_model(
             "failed".into()
         };
         if managed {
-            "企业模型请求待查单，未自动重试"
+            "企业模型说明缺失，费用待核对。保留本机草稿，未自动重试"
         } else {
             "本机模型暂不可用，原有草稿已保留"
         }
@@ -1027,23 +1051,52 @@ fn review_model(
 }
 
 fn query_or_stop(root: &Path, id: &str, generation: u64) -> Result<Job, String> {
+    let scope = session::scope(root)?;
     let store = open(root)?;
     let mut r = load(&store, id)?;
     r.check(generation)?;
+    // 另存提交中只能核对文件回执，避免查单推进代次干扰写入。
+    let status = match r.job.head.status.as_str() {
+        "review" => "review",
+        "done"
+            if r.job
+                .receipt
+                .as_ref()
+                .is_some_and(|p| !p.receipt_id.is_empty()) =>
+        {
+            "done"
+        }
+        _ => return Err(LOCKED.into()),
+    };
     let i = r.job.inference.as_mut().ok_or(INVALID)?;
-    if !matches!(i.status.as_str(), "needs_review" | "pending") {
+    if i.revision != r.job.head.revision || !matches!(i.status.as_str(), "needs_review" | "pending")
+    {
         return Err(STALE.into());
     }
     let label = if i.route == "enterprise" {
         let row = session::query(root, &i.request_id)?;
-        read_inference(i, &row)?;
-        "已查询企业结算回执，未重新发起模型请求"
+        if row["request_id"] == i.request_id
+            && row["model"] == i.model
+            && row["status"] == "needs_review"
+        {
+            if i.status == "needs_review" {
+                return Err("原请求仍待企业管理员核对，未重新发送".into());
+            }
+            i.status = "needs_review".into();
+            i.error = "未取回模型建议，请联系企业管理员查询原请求".into();
+            "说明缺失，原请求仍待核对，未重发"
+        } else {
+            read_inference(i, &row)?;
+            "已查询企业结算回执，未重新发起模型请求"
+        }
     } else {
         i.status = "cancelled".into();
         i.error = "已停止等待本机模型，丢弃迟到回复".into();
         "已停止本机模型复核"
     };
-    persist(&store, &mut r, "review", "model.query", label, None)?;
+    session::with_current(root, &scope, || {
+        persist(&store, &mut r, status, "model.query", label, None)
+    })?;
     Ok(r.job)
 }
 

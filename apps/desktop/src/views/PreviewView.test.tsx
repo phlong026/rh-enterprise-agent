@@ -497,3 +497,39 @@ it("AC07A 同一窗口发起复核后可以停止等待，不接收已经停止�
  expect(update).toHaveBeenCalledTimes(1);
  expect(screen.queryByText("迟到的建议")).toBeNull();
 });
+
+it("AC30B 企业模型说明缺失时保留当前本地成果和原单，不开放换稿或再次发送",async()=>{
+ const review={request_id:"old-req",route:"enterprise" as const,model:"intranet-qwen",status:"needs_review" as const,
+   revision:2,fields:{action_count:1},tokens:null,cost_cents:null,output:"",error:"原请求状态待复核"};
+ const failed={...j,inference:review};
+ const api={...trial("trial"),prepare:vi.fn(async()=>grant),review:vi.fn(),action:vi.fn()};
+ const node=(value:Job)=><PreviewView api={api} job={value} skills={[]} update={vi.fn()} port={null}
+   managed refresh={vi.fn()} onSettings={vi.fn()}/>;
+ const page=render(node(failed));
+ expect(screen.getByText(/模型说明缺失/)).toBeTruthy();
+ expect(screen.queryByText("生成复核建议")).toBeNull();
+ expect(screen.queryByText("修改草稿")).toBeNull();
+ expect(screen.queryByText("停止任务")).toBeNull();
+ expect(screen.getByRole("button",{name:"查询原请求"})).toBeTruthy();
+ fireEvent.click(screen.getByRole("button",{name:"另存为"}));
+ expect((await screen.findByRole("dialog")).textContent).toContain("费用待核对");
+ expect(api.review).not.toHaveBeenCalled();
+ expect(api.action).not.toHaveBeenCalled();
+ for (const locked of [
+    {...failed,unavailable:true},
+    {...failed,can_finalize:false},
+    {...failed,inference:{...review,route:"local" as const}},
+    {...failed,inference:{...review,status:"pending" as const}},
+    {...failed,inference:{...review,revision:1}},
+ ]){
+   page.rerender(node(locked));
+   expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
+   expect(screen.queryByRole("dialog")).toBeNull();
+ }
+ page.rerender(node({...failed,head:{...j.head,status:"done",generation:8},can_finalize:false,
+    receipt:{receipt_id:"original-file",target:"原单.docx",sha256:j.sha256,at:1,request_id:"file",inputs:[],revision:2,skill_digest:"a"}}));
+ expect(screen.getByText("成果已另存")).toBeTruthy();
+ expect(screen.getByText("original-file")).toBeTruthy();
+ expect(screen.getByRole("button",{name:"查询原请求"})).toBeTruthy();
+ expect(screen.queryByText("另存为")).toBeNull();
+});

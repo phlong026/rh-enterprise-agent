@@ -75,3 +75,13 @@ it("没有执行计划或步数不合法只显示宿主动作，不补估算百�
  expect(screen.getByTestId("board-working").textContent).not.toContain("步");
  expect(screen.getByTestId("board-working").textContent).not.toContain("%");
 });
+
+it("AC30B 文件已有回执但企业费用未明时，整项待确认直到原请求结清",()=>{
+ const row={...head("done"),fee_pending:true};
+ const page=render(<TodayBoard {...props} rows={[row]}/>);
+ expect(screen.getByTestId("board-confirm").textContent).toContain("费用待核对");
+ expect(screen.getByTestId("board-done").textContent).not.toContain(row.title);
+ page.rerender(<TodayBoard {...props} rows={[head("done")]}/>);
+ expect(screen.getByTestId("board-done").textContent).toContain(row.title);
+ expect(screen.getByTestId("board-confirm").textContent).not.toContain(row.title);
+});

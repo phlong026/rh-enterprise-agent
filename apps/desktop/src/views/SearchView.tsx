@@ -16,6 +16,7 @@ type Hit = {
   project: string;
   skill_name: string;
   status: Phase;
+  fee_pending?: boolean;
   updated_at: number;
   file_names: string[];
 };
@@ -80,7 +81,7 @@ export function TaskResults({ scope, onOpen, query, project, inProject }: Result
             </span>
             {hit.file_names.length > 0 && <span className="ps-files">{hit.file_names.join("、")}</span>}
           </span>
-          <span className={"ps-phase is-" + hit.status}>{phases[hit.status] ?? "待核对"}</span>
+          <span className={"ps-phase is-" + (hit.fee_pending?"review":hit.status)}>{hit.fee_pending?"费用待核对":phases[hit.status] ?? "待核对"}</span>
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" width="16" height="16" aria-hidden="true">
             <path d="m7 4 6 6-6 6" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
           </svg>

@@ -18,6 +18,8 @@ pub struct Hit {
     project: String,
     skill_name: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fee_pending: Option<bool>,
     updated_at: u64,
     file_names: Vec<String>,
 }
@@ -217,6 +219,7 @@ fn search(
             project: head.project,
             skill_name: head.skill_name,
             status: head.status,
+            fee_pending: head.fee_pending,
             updated_at: head.updated_at,
             file_names,
         });

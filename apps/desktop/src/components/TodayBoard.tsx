@@ -23,6 +23,7 @@ export default function TodayBoard({rows,onOpen,onClose,refresh,loading,error}:P
              {progress&&<TaskProgress progress={progress} compact/>}
            </span>
            {(h.status==="publishing"||h.status==="awaiting")&&<small>{phases[h.status]}</small>}
+           {h.fee_pending&&displayPhase(h)==="review"&&<small>费用待核对</small>}
            <Icon name="right" size={13}/>
          </button>;
        })}
