@@ -6,6 +6,7 @@ pub(crate) mod files;
 pub(crate) mod jobs;
 mod model;
 mod runtime;
+pub(crate) mod search;
 pub(crate) mod session;
 mod transport;
 

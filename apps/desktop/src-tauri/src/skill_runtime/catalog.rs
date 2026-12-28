@@ -91,6 +91,7 @@ fn builtin(kind: &str) -> Result<TrialSkill, String> {
         digest,
     };
     Ok(TrialSkill {
+        workflow: Vec::new(),
         receipt: Some(receipt(&skill)),
         skill,
         source: "builtin".into(),
@@ -210,9 +211,16 @@ impl Catalog {
         for row in &mut rows {
             row.proof = None; // 签名与清单岗位保留在宿主，界面仅展示本岗位可见项。
         }
+        let rank = |item: &TrialSkill| {
+            package::KINDS
+                .iter()
+                .position(|kind| *kind == item.skill.kind)
+                .unwrap_or(usize::MAX)
+        };
         rows.sort_by(|a, b| {
             b.pinned
                 .cmp(&a.pinned)
+                .then_with(|| rank(a).cmp(&rank(b)))
                 .then_with(|| a.skill.skill_id.cmp(&b.skill.skill_id))
                 .then_with(|| crate::upgrade::version_cmp(&b.skill.version, &a.skill.version))
         });
@@ -250,5 +258,29 @@ impl Catalog {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_catalog_follows_the_planned_office_order_until_pinned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = Catalog::open(tmp.path()).unwrap();
+        let ordered = |db: &Catalog| {
+            db.visible()
+                .into_iter()
+                .map(|s| s.skill.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ordered(&db), ["weekly", "recon", "minutes"]);
+        db.items
+            .iter_mut()
+            .find(|row| row.skill.kind == "minutes")
+            .unwrap()
+            .pinned = true;
+        assert_eq!(ordered(&db), ["minutes", "weekly", "recon"]);
     }
 }

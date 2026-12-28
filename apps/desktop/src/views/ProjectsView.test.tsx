@@ -1,94 +1,92 @@
-// 项目工作台测试：T02 子进程探测 + T24 表格解析 + T25 收款差异对账。
-import { expect, it, vi, beforeEach } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import ProjectsView from "./ProjectsView";
-import {
-  exportOfficeArtifact,
-  listRealSamples,
-  parseRealSample,
-  reconcileRealSample,
-  sidecarProbe,
-} from "../lib/bridge";
 
-vi.mock("../lib/bridge", () => ({
-  sidecarProbe: vi.fn(),
-  listRealSamples: vi.fn(),
-  parseRealSample: vi.fn(),
-  reconcileRealSample: vi.fn(),
-  exportOfficeArtifact: vi.fn(),
-}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const call = vi.mocked(invoke);
+const props = { scope: "local", onOpen: vi.fn(), onNew: vi.fn() };
+const projects = [{ name: "云栖庭院", tasks: 1, updated_at: 1 }, { name: "望山别院", tasks: 0, updated_at: 2 }];
+const hit = { id: "job-1", title: "会议纪要待复核", project: "云栖庭院", status: "review", skill_name: "会议纪要", file_names: [], updated_at: 1 };
+const results = { hits: [hit], notice: null, next_offset: null };
+const library = (project: string) => ({ project, sources: [], hits: [], invalidated: 0, memories: [
+  { memory_id: "m", scope: "project", key: "format", value: "docx", effective: true, source: "用户在本机确认", revision: "r1", expires_at: null },
+] });
 
 beforeEach(() => {
-  vi.mocked(sidecarProbe).mockReset();
-  vi.mocked(listRealSamples).mockReset();
-  vi.mocked(parseRealSample).mockReset();
-  vi.mocked(reconcileRealSample).mockReset();
-  vi.mocked(listRealSamples).mockResolvedValue(["A_流水.csv", "E1_缺金额列.csv"]);
-});
-
-it("T02 子进程探测展示角色、退出码 0 与允许工具清单", async () => {
-  vi.mocked(sidecarProbe).mockResolvedValue({
-    role: "office",
-    allowed_tools: ["inspect_table_header"],
-    exit_code: 0,
-    tool_called: "inspect_table_header",
-    tool_output: { headers: ["门店", "日期", "单据号", "币种", "金额"] },
-  });
-  render(<ProjectsView />);
-  fireEvent.click(screen.getByTestId("probe-office"));
-  await waitFor(() => {
-    expect(screen.getByTestId("probe-result").textContent).toContain("退出码 0");
-    expect(screen.getByTestId("probe-result").textContent).toContain("inspect_table_header");
+  vi.clearAllMocks();
+  call.mockReset().mockImplementation(async (cmd, args) => {
+    const data = args as { project: string };
+    if (cmd === "list_trial_projects") return projects;
+    if (cmd === "list_project_library") return library(data.project);
+    if (cmd === "search_trial_jobs") return data.project === projects[0].name ? results : { ...results, hits: [] };
+    throw new Error("非项目入口 " + cmd);
   });
 });
 
-it("T24 异常表 E1 展示精确错误信息", async () => {
-  vi.mocked(parseRealSample).mockRejectedValue("表 E1_缺金额列.csv 第 1 行 [金额]: 缺表头列");
-  render(<ProjectsView />);
-  await waitFor(() => screen.getByTestId("parse-E1_缺金额列.csv"));
-  fireEvent.click(screen.getByTestId("parse-E1_缺金额列.csv"));
-  await waitFor(() => {
-    expect(screen.getByTestId("parse-error").textContent).toContain("E1_缺金额列.csv");
-  });
+it("项目页从真实目录进入原任务，按项目新建并传入偏好", async () => {
+  render(<ProjectsView {...props} />);
+  await screen.findByText("会议纪要待复核");
+  expect(call).toHaveBeenCalledWith("search_trial_jobs", { scope: "local", project: "云栖庭院", query: "", offset: 0 });
+  fireEvent.click(screen.getByRole("button", { name: /会议纪要待复核/ }));
+  expect(props.onOpen).toHaveBeenCalledWith("job-1");
+  fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+  expect(props.onNew).toHaveBeenCalledWith("云栖庭院");
+  fireEvent.click(await screen.findByRole("button", { name: "按偏好新建" }));
+  await waitFor(() => expect(props.onNew).toHaveBeenCalledWith("云栖庭院", "builtin-minutes"));
+  expect(screen.queryByTestId("probe-office")).toBeNull();
+  expect(screen.queryByTestId("export-recon-a")).toBeNull();
 });
 
-it("T25 样例 A 展示净差 -80.00 元，样例 B 展示待复核", async () => {
-  vi.mocked(reconcileRealSample)
-    .mockResolvedValueOnce({
-      groups: [],
-      net_difference_cents: -8000,
-      needs_review: false,
-    })
-    .mockResolvedValueOnce({
-      groups: [],
-      net_difference_cents: null,
-      needs_review: true,
-    });
-  render(<ProjectsView />);
-  fireEvent.click(screen.getByTestId("recon-a"));
-  await waitFor(() => {
-    expect(screen.getByTestId("recon-result").textContent).toContain("-80.00 元");
+it("首次无项目时不填充样例，创建后选择刚建立的项目", async () => {
+  call.mockImplementation(async (cmd) => {
+    if (cmd === "list_trial_projects") return [];
+    if (cmd === "create_trial_project") return [projects[1]];
+    if (cmd === "list_project_library") return library("望山别院");
+    return { ...results, hits: [] };
   });
-  fireEvent.click(screen.getByTestId("recon-b"));
-  await waitFor(() => {
-    expect(screen.getByTestId("recon-result").textContent).toContain("待复核");
-  });
+  render(<ProjectsView {...props} />);
+  await screen.findByText(/还没有项目/);
+  expect(screen.queryByText("云栖庭院")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+  fireEvent.change(screen.getByLabelText("项目名称"), { target: { value: " 望山别院 " } });
+  fireEvent.click(screen.getByRole("button", { name: "确认创建" }));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("create_trial_project", { scope: "local", name: "望山别院" }));
+  await screen.findByRole("heading", { name: "望山别院" });
+  expect(await screen.findByText(/此项目还没有任务/)).toBeTruthy();
 });
 
-it("导出真实 OOXML 成果展示回执与 SHA-256", async () => {
-  vi.mocked(exportOfficeArtifact).mockResolvedValue({
-    kind: "recon_a",
-    format: "xlsx",
-    path: "/tmp/收款差异对账_样例A.xlsx",
-    byte_size: 2048,
-    sha256: "abcdef1234567890abcdef1234567890",
-    receipt_id: "rcpt-123",
-    request_id: "exp-recon_a-abcdef",
+it("受管项目不挂载个人资料库，切换项目时丢弃旧任务", async () => {
+  let release!: (v: unknown) => void;
+  call.mockImplementation(async (cmd, args) => {
+    if (cmd === "list_trial_projects") return projects;
+    if (cmd === "search_trial_jobs" && (args as { project: string }).project === "云栖庭院") {
+      return new Promise((resolve) => { release = resolve; });
+    }
+    return { ...results, hits: [] };
   });
-  render(<ProjectsView />);
-  fireEvent.click(screen.getByTestId("export-recon-a"));
-  await waitFor(() => {
-    expect(screen.getByTestId("export-result").textContent).toContain("XLSX");
-    expect(screen.getByTestId("export-result").textContent).toContain("rcpt-123");
+  render(<ProjectsView {...props} scope="staff" />);
+  fireEvent.click(await screen.findByRole("button", { name: /望山别院/ }));
+  await screen.findByRole("heading", { name: "望山别院" });
+  release(results);
+  await Promise.resolve();
+  expect(screen.queryByText("会议纪要待复核")).toBeNull();
+  expect(call.mock.calls.some(([cmd]) => cmd === "list_project_library")).toBe(false);
+});
+
+it("项目名冲突明确显示并保留输入", async () => {
+  call.mockImplementation(async (cmd, args) => {
+    if (cmd === "list_trial_projects") return projects;
+    if (cmd === "create_trial_project") throw "项目已存在";
+    if (cmd === "list_project_library") return library((args as { project: string }).project);
+    return results;
   });
+  render(<ProjectsView {...props} />);
+  await screen.findByRole("heading", { name: "云栖庭院" });
+  fireEvent.click(screen.getByRole("button", { name: "新建项目" }));
+  const input = screen.getByLabelText("项目名称") as HTMLInputElement;
+  fireEvent.change(input, { target: { value: "云栖庭院" } });
+  fireEvent.click(screen.getByRole("button", { name: "确认创建" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("项目已存在");
+  expect(input.value).toBe("云栖庭院");
 });

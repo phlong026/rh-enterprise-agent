@@ -1,91 +1,82 @@
-// T06 搜索视图交互测试（AC06A 过滤、清除选择、失效提示展示）。
-import { expect, it, vi, beforeEach } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { invoke } from "@tauri-apps/api/core";
 import SearchView from "./SearchView";
-import { listProjects, searchLocal } from "../lib/bridge";
 
-vi.mock("../lib/bridge", () => ({
-  listProjects: vi.fn(),
-  searchLocal: vi.fn(),
-}));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+const call = vi.mocked(invoke);
+const props = { scope: "local", onOpen: vi.fn(), onNew: vi.fn() };
+const projects = ["云栖庭院", "望山别院", ""].map((name) => ({ name, tasks: 1, updated_at: 1 }));
+const hit = { id: "office-1", title: "阶段周报", project: "云栖庭院", file_names: ["工程进度.xlsx"], skill_name: "项目周报", status: "review", updated_at: 20 };
+const found = { hits: [hit], notice: null, next_offset: null };
+const input = (value: string) => fireEvent.change(screen.getByTestId("search-input"), { target: { value } });
+const run = () => fireEvent.click(screen.getByTestId("search-run"));
 
 beforeEach(() => {
-  vi.mocked(listProjects).mockReset();
-  vi.mocked(searchLocal).mockReset();
-  vi.mocked(listProjects).mockResolvedValue(["云栖庭院", "望山别院"]);
-  vi.mocked(searchLocal).mockResolvedValue({ hits: [], notice: "输入关键词后搜索" });
+  vi.clearAllMocks();
+  call.mockReset().mockImplementation(async (cmd) => cmd === "list_trial_projects" ? projects : found);
 });
 
-it("加载项目清单并支持按项目过滤搜索（AC06A）", async () => {
-  vi.mocked(searchLocal).mockResolvedValue({
-    hits: [{ project: "云栖庭院", title: "项目周报", file_name: "工程进度.xlsx" }],
-    notice: null,
-  });
-  render(<SearchView />);
-
-  // 项目清单加载
-  await waitFor(() => {
-    expect(vi.mocked(listProjects)).toHaveBeenCalledTimes(1);
-  });
-
-  // 输入关键词并选择项目
-  fireEvent.change(screen.getByTestId("search-input"), { target: { value: "工程进度" } });
+it("项目筛选传当前身份和项目，显示获准附件并按原任务号打开", async () => {
+  render(<SearchView {...props} />);
+  expect(screen.getByTestId("view-title").textContent).toBe("搜索");
+  await screen.findByRole("option", { name: "云栖庭院" });
+  input("工程进度");
   fireEvent.change(screen.getByTestId("project-filter"), { target: { value: "云栖庭院" } });
-
-  await waitFor(() => {
-    expect(vi.mocked(searchLocal)).toHaveBeenCalledWith("工程进度", "云栖庭院");
-    expect(screen.getAllByTestId("search-hit")[0].textContent).toContain("云栖庭院");
-  });
+  const row = await screen.findByTestId("search-hit");
+  expect(row.textContent).toContain("工程进度.xlsx");
+  expect(call).toHaveBeenCalledWith("search_trial_jobs", { scope: "local", query: "工程进度", project: "云栖庭院", offset: 0 });
+  fireEvent.click(screen.getByRole("button", { name: /阶段周报/ }));
+  expect(props.onOpen).toHaveBeenCalledWith("office-1");
+  fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
+  expect(props.onNew).toHaveBeenCalledWith("云栖庭院");
 });
 
-it("清除选择清空输入、过滤与结果", async () => {
-  vi.mocked(searchLocal).mockResolvedValue({
-    hits: [{ project: "望山别院", title: "收款核对", file_name: "" }],
-    notice: null,
-  });
-  render(<SearchView />);
-  fireEvent.change(screen.getByTestId("search-input"), { target: { value: "收款" } });
-  fireEvent.click(screen.getByTestId("search-run"));
-
-  await waitFor(() => {
-    expect(screen.getAllByTestId("search-hit").length).toBe(1);
-  });
-
+it("清除条件、结果和项目，迟到响应不恢复", async () => {
+  let release!: (value: unknown) => void;
+  call.mockImplementation(async (cmd) => cmd === "list_trial_projects" ? projects : new Promise((resolve) => { release = resolve; }));
+  render(<SearchView {...props} />);
+  await screen.findByRole("option", { name: "云栖庭院" });
+  input("进度");
+  fireEvent.change(screen.getByTestId("project-filter"), { target: { value: "云栖庭院" } });
   fireEvent.click(screen.getByTestId("search-clear"));
+  release(found);
+  await Promise.resolve();
   expect((screen.getByTestId("search-input") as HTMLInputElement).value).toBe("");
   expect((screen.getByTestId("project-filter") as HTMLSelectElement).value).toBe("");
   expect(screen.queryByTestId("search-hit")).toBeNull();
 });
 
-it("后端失效提示如实展示（AC06B 授权收回场景）", async () => {
-  vi.mocked(searchLocal).mockResolvedValue({
-    hits: [],
-    notice: "项目「云栖庭院」的授权已收回，无可用结果",
-  });
-  render(<SearchView />);
-  fireEvent.change(screen.getByTestId("search-input"), { target: { value: "工程进度" } });
-  fireEvent.click(screen.getByTestId("search-run"));
-
-  await waitFor(() => {
-    expect(screen.getByTestId("search-notice").textContent).toContain("授权已收回");
-  });
+it("源文件变化时只显示失效提示", async () => {
+  call.mockImplementation(async (cmd) => cmd === "list_trial_projects" ? projects : { hits: [], notice: "授权已收回", next_offset: null });
+  render(<SearchView {...props} />);
+  input("周报"); run();
+  expect((await screen.findByTestId("search-notice")).textContent).toContain("授权已收回");
   expect(screen.queryByTestId("search-hit")).toBeNull();
 });
 
-it("在途搜索被清除选择后，迟到响应不会回填旧结果", async () => {
-  let resolveSearch!: (v: { hits: { project: string; title: string; file_name: string }[]; notice: string | null }) => void;
-  vi.mocked(searchLocal).mockImplementation(
-    () => new Promise((resolve) => { resolveSearch = resolve; }),
-  );
-  render(<SearchView />);
-  fireEvent.change(screen.getByTestId("search-input"), { target: { value: "迟到" } });
-  fireEvent.click(screen.getByTestId("search-run"));
-  fireEvent.click(screen.getByTestId("search-clear"));
-
-  resolveSearch({
-    hits: [{ project: "云栖庭院", title: "过期结果", file_name: "" }],
-    notice: null,
+it("翻页保留已见任务，同一任务只出现一次", async () => {
+  call.mockImplementation(async (cmd, args) => {
+    if (cmd === "list_trial_projects") return projects;
+    if ((args as { offset: number }).offset === 0) return { ...found, next_offset: 12 };
+    return { ...found, hits: [hit, { ...hit, id: "task-2", title: "第二份周报" }] };
   });
-  await Promise.resolve();
+  render(<SearchView {...props} />);
+  input("周报"); run();
+  fireEvent.click(await screen.findByRole("button", { name: "加载更多" }));
+  await screen.findByText("第二份周报");
+  expect(screen.getAllByTestId("search-hit")).toHaveLength(2);
+  expect(call).toHaveBeenCalledWith("search_trial_jobs", { scope: "local", query: "周报", project: null, offset: 12 });
+  fireEvent.click(screen.getByTestId("search-clear"));
   expect(screen.queryByTestId("search-hit")).toBeNull();
+});
+
+it("切换身份不保留旧关键词、任务或筛选项", async () => {
+  const { rerender } = render(<SearchView {...props} />);
+  input("周报"); run();
+  await screen.findByTestId("search-hit");
+  rerender(<SearchView {...props} scope="managed-a" />);
+  expect(screen.queryByTestId("search-hit")).toBeNull();
+  expect((screen.getByTestId("search-input") as HTMLInputElement).value).toBe("");
+  await waitFor(() => expect(call).toHaveBeenCalledWith("list_trial_projects", { scope: "managed-a" }));
 });

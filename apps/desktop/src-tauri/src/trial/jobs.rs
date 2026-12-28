@@ -103,9 +103,9 @@ pub struct Job {
     pub approved_fields: Option<Value>,
 }
 #[derive(Serialize, Deserialize, Clone)]
-struct Record {
+pub(super) struct Record {
     job: Job,
-    sources: Vec<Source>,
+    pub(super) sources: Vec<Source>,
     request_hash: String,
 }
 impl Record {
@@ -132,7 +132,7 @@ impl Record {
     }
 }
 
-fn open(root: &Path) -> Result<Store, String> {
+pub(super) fn open(root: &Path) -> Result<Store, String> {
     Store::open(&root.join("db"), "local", "default").map_err(|_| DB.to_string())
 }
 fn encoded(value: &impl Serialize) -> Result<String, String> {
@@ -149,10 +149,10 @@ fn find(store: &Store, id: &str) -> Result<Option<Record>, String> {
     data.map(|s| serde_json::from_str(&s).map_err(|_| INVALID.into()))
         .transpose()
 }
-fn load(store: &Store, id: &str) -> Result<Record, String> {
+pub(super) fn load(store: &Store, id: &str) -> Result<Record, String> {
     find(store, id)?.ok_or_else(|| INVALID.to_owned())
 }
-fn list(store: &Store) -> Result<Vec<Header>, String> {
+pub(super) fn list(store: &Store) -> Result<Vec<Header>, String> {
     let mut stmt=store.conn.prepare("SELECT j.summary FROM office_jobs j JOIN tasks t ON t.task_id=j.task_id ORDER BY t.updated_at DESC, t.rowid DESC").map_err(|_|DB)?;
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))

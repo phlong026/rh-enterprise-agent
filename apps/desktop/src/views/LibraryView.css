@@ -45,6 +45,7 @@
 .project-library blockquote { margin: 12px 0 0; border-left: 3px solid #a5ccc6; padding: 2px 0 2px 12px; }
 .project-library .library-list { padding: 0; list-style: none; margin: 6px 0 0; }
 .project-library .library-list li { display: flex; justify-content: space-between; gap: 8px 18px; padding: 10px 0; align-items: center; flex-wrap: wrap; }
+.project-library .library-list li > div:first-child { flex: 1 1 170px; min-width: 0; }
 .project-library .library-list li + li { border-top: 1px solid #eef0f1; }
 .project-library .library-list strong { font-weight: 550; }
 .project-library .library-prefs { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--lib-rule); }

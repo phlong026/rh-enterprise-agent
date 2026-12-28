@@ -62,7 +62,7 @@
 .skills-page .skill-glyph svg { width: 26px; height: 26px; stroke-width: 1.35; }
 .skills-page .skill-label { min-width: 0; flex: 1; }
 .skills-page h2 { margin: 0; font-size: 16px; font-weight: 650; line-height: 1.45; }
-.skills-page .skill-label p { font-size: 13px; margin: 3px 0 0; color: var(--skill-muted); }
+.skills-page .skill-label p { text-wrap: balance; font-size: 13px; margin: 3px 0 0; color: var(--skill-muted); }
 .skills-page .skill-pin { display: grid; place-items: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 8px; }
 .skills-page .skill-pin[aria-pressed=true] { color: var(--skill-accent); background: #e2f3ef; }
 .skills-page .skill-line { flex-wrap: wrap; gap: 5px 12px; margin-top: 12px; font-size: 13px; color: var(--skill-muted); }
