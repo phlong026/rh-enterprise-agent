@@ -3,10 +3,18 @@
 use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
+mod overlap;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlap_is_an_independent_exact_invocation() {
+        assert!(requested(Some("--trial-ui-overlap")));
+        assert!(!model_mode(Some("--trial-ui-overlap")));
+        assert!(!requested(Some("--trial-ui-overlap=18638")));
+        assert!(!requested(Some("--trial-ui-overlap=/tmp/other")));
+    }
     #[test]
     fn real_ui_model_requires_exact_opt_in_and_two_recorded_calls() {
         assert!(requested(Some("--trial-ui-model")));
@@ -35,7 +43,7 @@ mod tests {
 }
 
 pub(super) fn requested(arg: Option<&str>) -> bool {
-    arg == Some("--trial-ui-smoke") || model_mode(arg)
+    arg == Some("--trial-ui-smoke") || model_mode(arg) || overlap::requested(arg)
 }
 
 fn model_mode(arg: Option<&str>) -> bool {
@@ -178,6 +186,18 @@ pub async fn trial_ui_check(app: tauri::AppHandle, phase: u16) -> Result<bool, S
     if phase == 5 {
         return Ok(model_mode(std::env::args().nth(1).as_deref()));
     }
+    let paired = overlap::requested(std::env::args().nth(1).as_deref());
+    if phase == 7 {
+        return Ok(paired);
+    }
+    if paired && (1450..=1452).contains(&phase) {
+        return blocking(move || {
+            let root = local_root(&app)?;
+            overlap::checkpoint(&root, &runtime::Runtime::from_app(&app)?, phase)?;
+            Ok(true)
+        })
+        .await;
+    }
     if (1100..=1410).contains(&phase) {
         eprintln!("UI check step {}", phase - 1000);
         return Ok(true);
@@ -185,7 +205,9 @@ pub async fn trial_ui_check(app: tauri::AppHandle, phase: u16) -> Result<bool, S
     let exit_handle = app.clone();
     let result = blocking(move || {
         let root = local_root(&app)?;
-        let report = if phase == 1 {
+        let report = if paired && phase == 1 {
+            overlap::proof(&root, &runtime::Runtime::from_app(&app)?)?
+        } else if phase == 1 {
             proof(&root)?
         } else {
             failure(&root, phase)

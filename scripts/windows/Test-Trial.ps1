@@ -138,6 +138,10 @@ if ($env:GITHUB_ACTIONS -eq 'true') {
     $fixture = Join-Path $output 'ui-loopback-fixture.json'
     & (Join-Path $dest 'runtime\node.exe') $observer --fixture $app $fixture
     if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($fixture)) { throw '安装版的六次本机协议对照未完成。' }
+    $overlap = Join-Path $PSScriptRoot '..\probe-local-model\overlap.mjs'
+    $overlapProof = Join-Path $output 'ui-overlap-fixture.json'
+    & (Join-Path $dest 'runtime\node.exe') $overlap --fixture $app $overlapProof
+    if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($overlapProof)) { throw '安装版的两项任务交错推进及停止验证失败。' }
     $qa = Join-Path $PSScriptRoot '..\check-installed\check_installed.py'
     $evidence = Join-Path $output 'offline-audit'
     & python -B $qa $dest --require-workflow --out $evidence

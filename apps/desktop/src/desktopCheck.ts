@@ -1,6 +1,7 @@
-// 只在 --trial-ui-smoke 的隔离窗口中加载。所有操作通过产品控件执行，
-// 自检不接收路径、企业凭据、外部文本或模型地址。--trial-ui-model 只测固定的本机端口。
+// 只在宿主指定的隔离验收窗口中加载。所有操作通过产品控件执行，
+// 自检不接收路径、企业凭据、外部文本或模型地址。
 import {invoke} from "@tauri-apps/api/core";
+import {titleFor} from "./lib/trial";
 
 const byId=(id:string)=>document.querySelector<HTMLElement>('[data-testid="'+id+'"]');
 const button=(label:string)=>Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
@@ -33,20 +34,107 @@ const press=(label:string)=>click(()=>button(label));
 const row=(prefix:string)=>document.querySelector<HTMLButtonElement>('[data-testid^="'+prefix+'-personal-"]');
 const finish=(phase:number)=>invoke("trial_ui_check",{phase});
 
+async function configureLoopback(){
+  await press("账号与设置");
+  const port=await waitFor(()=>document.querySelector<HTMLInputElement>(".settings input[type=number]"));
+  if(port.value!=="18638")throw Error("未使用固定的本机验收端口");
+  await press("保存模型端口");
+  await waitFor(()=>document.body.textContent?.includes("当前端口 18638"));
+  await test("nav-home");
+}
+
+async function sample(label:string,count:number,useModel:boolean){
+  await press("试用样例");
+  await click(()=>Array.from(document.querySelectorAll<HTMLButtonElement>(".sample-menu > button"))
+    .find(b=>b.querySelector("span")?.textContent===label));
+  await waitFor(()=>document.querySelectorAll(".file-chip").length===count);
+  if(useModel){
+    const toggle=await waitFor(()=>button("本机模型"));
+    if(toggle.getAttribute("aria-pressed")!=="false")throw Error("意外启用了模型");
+    await press("本机模型");
+    await waitFor(()=>toggle.getAttribute("aria-pressed")==="true");
+  }
+}
+
+function planning(panel:HTMLElement|null){
+  const bar=panel?.querySelector("progress");
+  return panel?.textContent?.includes("等待本机模型核对处理方案")&&bar?.max===3&&bar.value===0;
+}
+
+function detail(kind:"weekly"|"recon",state:string){
+  if(document.querySelector(".receipt,.approval,.task-page [role=alert],.global-error")||byId("task-error"))
+    throw Error("双任务验收出现写出或异常");
+  if(document.querySelector(".task-heading h1")?.textContent!==titleFor(kind)||
+    document.querySelector(".task-heading .phase")?.textContent!==state)return null;
+  if(state==="处理中"&&(!planning(byId("task-progress"))||!button("停止任务")))return null;
+  if(kind==="recon"&&(!byId("office-preview")?.querySelector('[aria-label="差异明细"]')||
+    document.querySelector(".op-net")?.textContent!=="净差 -80.00 元"))return null;
+  return byId("task-receipt")?.textContent;
+}
+
+function groups(overlapping:boolean){
+  const working=byId("board-working")?.querySelectorAll("button");
+  const review=byId("board-confirm")?.querySelectorAll("button");
+  if(!working||!review||byId("board-done")?.querySelectorAll("button").length!==0||
+    working.length!==(overlapping?1:0)||review.length!==1||
+    review[0].querySelector(".board-title")?.textContent!==titleFor("recon"))return null;
+  if(overlapping&&(!planning(working[0])||working[0].querySelector(".board-title")?.textContent!==titleFor("weekly")))return null;
+  return overlapping?working[0]:review[0];
+}
+
+async function overlap(mark:(phase:number)=>void){
+  mark(450);
+  if(await finish(1450)!==true)throw Error("隔离观察器未准备好");
+  await configureLoopback();
+  mark(451);
+  await sample("项目周报",3,true);
+  await test("send-task");
+  const first=await waitFor(()=>detail("weekly","处理中"),30000);
+  mark(452);
+  await test("nav-home");
+  await sample("收款对账",2,false);
+  if(button("本机模型")?.getAttribute("aria-pressed")!=="false")throw Error("对账不应请求模型");
+  await test("send-task");
+  const second=await waitFor(()=>detail("recon","待确认"),30000);
+  if(first===second)throw Error("两次提交未创建独立任务");
+  mark(453);
+  await press("今日任务");
+  await click(()=>groups(true));
+  await waitFor(()=>detail("weekly","处理中")===first);
+  await press("停止任务");
+  await waitFor(()=>button("确认停止并保留历史"));
+  if(!planning(byId("task-progress"))||await finish(1451)!==true)throw Error("确认前未同时保留两个任务");
+  mark(454);
+  await press("确认停止并保留历史");
+  await waitFor(()=>detail("weekly","已取消")===first);
+  if(byId("task-progress")||button("另存为"))throw Error("停止后仍可执行");
+  if(!byId("board-confirm"))await press("今日任务");
+  await click(()=>groups(false));
+  await waitFor(()=>detail("recon","待确认")===second);
+  // 端点已观察到原连接主动断开后，再从真实任务列表重新打开同一份草稿。
+  mark(455);
+  if(await finish(1452)!==true||detail("recon","待确认")!==second)throw Error("旧任务覆盖了当前草稿");
+  await test("nav-home");
+  await press("今日任务");
+  await click(()=>groups(false));
+  await waitFor(()=>detail("recon","待确认")===second);
+  if(document.querySelectorAll(".rail-recent button").length!==2)throw Error("历史任务数量不符");
+}
+
 export async function verifyDesktop(){
   let phase=2;
   try{
     await waitFor(()=>byId("task-input"));
     if(!document.body.textContent?.includes("有什么工作，交给我。"))throw Error("未显示中文工作台");
+    if(await finish(7)===true){
+      await overlap(next=>{phase=next;});
+      await finish(1);
+      return;
+    }
     const useModel=await invoke<boolean>("trial_ui_check",{phase:5})===true;
     if(useModel){
       phase=6;
-      await press("账号与设置");
-      const port=await waitFor(()=>document.querySelector<HTMLInputElement>(".settings input[type=number]"));
-      if(port.value!=="18638")throw Error("未使用固定的本机验收端口");
-      await press("保存模型端口");
-      await waitFor(()=>document.body.textContent?.includes("当前端口 18638"));
-      await test("nav-home");
+      await configureLoopback();
     }
     const jobs=[["weekly","项目周报",3],["recon","收款对账",2],["minutes","会议纪要",1]] as const;
     for(const [index,[kind,label,count]] of jobs.entries()){
@@ -67,16 +155,7 @@ export async function verifyDesktop(){
       await test("activate-"+id);
       await test("use-"+id);
       phase=base+4;
-      await press("试用样例");
-      await click(()=>Array.from(document.querySelectorAll<HTMLButtonElement>(".sample-menu > button"))
-        .find(b=>b.querySelector("span")?.textContent===label));
-      await waitFor(()=>document.querySelectorAll(".file-chip").length===count);
-      if(useModel){
-        const toggle=await waitFor(()=>button("本机模型"));
-        if(toggle.getAttribute("aria-pressed")!=="false")throw Error("意外启用了模型");
-        await press("本机模型");
-        await waitFor(()=>toggle.getAttribute("aria-pressed")==="true");
-      }
+      await sample(label,count,useModel);
       phase=base+5;
       await finish(1000+phase);
       await test("send-task");

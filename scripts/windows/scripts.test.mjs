@@ -132,3 +132,18 @@ test("卸载从安装目录外直接启动 PowerShell，避免删除仍在解释
   assert.ok(script.includes("$settings.Arguments"));
   assert.ok(script.includes("改动后的卸载入口"));
 });
+
+test("实装双任务中断须独占测试端口，完成后保留独立报告",()=>{
+  const script=load("Test-Trial.ps1");
+  const loopback=script.indexOf("probe-local-model\\installed.mjs");
+  const overlap=script.indexOf("probe-local-model\\overlap.mjs");
+  const offline=script.indexOf("check-installed\\check_installed.py");
+  assert.ok(loopback>=0&&overlap>loopback&&offline>overlap);
+  const part=script.slice(overlap,offline);
+  for(const mark of ["ui-overlap-fixture.json","runtime\\node.exe","--fixture $app","$LASTEXITCODE -ne 0","[IO.File]::Exists"]){
+    assert.ok(part.includes(mark),mark);
+  }
+  const ci=load("../../.github/workflows/ci.yml");
+  assert.ok(ci.includes("scripts/probe-local-model/overlap.test.mjs"));
+  assert.ok(ci.includes("dist/ui-overlap-fixture.json"));
+});
