@@ -120,6 +120,13 @@ fn approved_rounds(root: &Path, rt: &Runtime) {
 
 fn blocked_before_network(root: &Path, rt: &Runtime) {
     let port = signal("blocked");
+    let files = marked_files(root, rt, "A");
+    let path = files[0].path.clone();
+    let changed = create(root, rt, req("recon"), files).unwrap();
+    assert!(changed.can_finalize);
+    std::fs::write(path, "替换后的合成收款资料").unwrap();
+    assert!(review_at(root, &changed, port).is_err());
+    assert!(load(&open(root).unwrap(), &changed.head.id).unwrap().job.inference.is_none());
     super::preflight::bad_materials(Some(port));
     super::preflight::skill_only_column(port);
     let b = create(root, rt, req("recon"), sample(rt, "B")).unwrap();
@@ -222,7 +229,8 @@ fn egress_roundtrip() {
     assert_eq!(after.inference.unwrap().status, "failed");
     let store = open(&root).unwrap();
     let jobs = list(&store).unwrap();
-    assert_eq!(jobs.len(), 15);
+    // 新增的第 16 个任务在原表被替换后禁止复核。观察器收到的请求仍为 15 个。
+    assert_eq!(jobs.len(), 16);
     for h in jobs {
         let events = store.list_events(&h.id).unwrap();
         assert!(!events.is_empty());

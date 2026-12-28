@@ -82,22 +82,35 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
      if(window.innerWidth<1120)setBoard(false);
    }).catch(e=>{if(live.current&&n===navigation.current)setError(String(e));});
  }
- function applyJob(next:Job){
-    setJob(old=>old&&old.head.id===next.head.id&&old.head.generation>next.head.generation?old:next);
- }
+ const detailSeq=useRef(0);
+ const applyJob=useCallback((next:Job)=>{
+    setJob(old=>!old||old.head.id!==next.head.id||old.head.generation>next.head.generation?old:next);
+ },[]);
+ const reread=useCallback((id:string)=>{
+    const request=++detailSeq.current,n=navigation.current;
+    const valid=()=>live.current&&request===detailSeq.current&&n===navigation.current&&viewRef.current==="job";
+    api.job(id).then(value=>{
+      if(valid()&&value.head.id===id)applyJob(value);
+    }).catch(e=>{
+      if(valid()){setJob(old=>old?.head.id===id?null:old);setError(String(e));}
+    });
+ },[api,applyJob]);
+ useEffect(()=>{
+   if(view!=="job"||!job?.sha256)return;
+   const id=job.head.id;
+   const focus=()=>reread(id);
+   window.addEventListener("focus",focus);
+   return()=>window.removeEventListener("focus",focus);
+ },[view,job?.head.id,job?.sha256,reread]);
  useEffect(()=>{
    if(!job||view!=="job")return;
    const id=job.head.id;
    const next=rows.find(r=>r.id===id);
-   let current=true;
-   const sync=()=>{
-     api.job(id).then(value=>{if(current&&value.head.id===id)applyJob(value);}).catch(e=>{if(current)setError(String(e));});
-   };
-   if(next&&next.generation>job.head.generation)sync();
+   if(next&&next.generation>job.head.generation)reread(id);
    const poll=job.head.status==="preparing"||job.inference?.status==="pending";
-   const timer=poll?setInterval(()=>{sync();void refresh();},1800):undefined;
-   return()=>{current=false;clearInterval(timer);};
- },[view,job?.head.id,job?.head.generation,rows,refresh]);
+   const timer=poll?setInterval(()=>{reread(id);void refresh();},1800):undefined;
+   return()=>clearInterval(timer);
+ },[view,job?.head.id,job?.head.generation,rows,refresh,reread]);
  useEffect(()=>{
    let active=true;
    const unsubs=[
@@ -197,8 +210,8 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
        {view==="timers"&&<ScheduleView managed={!!identity} scope={scope} offline={!!identity?.offline}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}
-          onSettings={()=>navigate("settings")} dropped={dropped} onDropHandled={()=>setDropped([])}/>}
-       {view==="job"&&!job&&<button className="soft-btn" onClick={()=>navigate("settings")}>核对账号与设备</button>}
+          revalidate={()=>reread(job.head.id)} onSettings={()=>navigate("settings")} dropped={dropped} onDropHandled={()=>setDropped([])}/>}
+       {view==="job"&&!job&&<button className="soft-btn" onClick={()=>navigate(identity?"settings":"home")}>{identity?"核对账号与设备":"返回任务列表"}</button>}
      </main>
      {over&&<div className="drop-cover"><Icon name="projects" size={32}/>松开以添加本次材料</div>}
    </div>

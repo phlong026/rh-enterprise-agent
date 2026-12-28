@@ -6,7 +6,7 @@ import {inProject,type TrialSkill} from "../lib/skillRuntime";
 import OfficePreview from "./OfficePreview";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
-type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
+type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;revalidate?:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
 type Operation="current"|"history"|"revise"|"stop";
 const generating="正在生成草稿";
 const labels:Record<string,string>={action_count:"行动项数",diff_cents:"净差（分）",actual_pct:"实际完成率（%）",plan_pct:"计划完成率（%）"};
@@ -55,7 +55,7 @@ function Approval({ticket:t,j,confirm,close,busy}:{ticket:Ticket;j:Job;confirm:(
  </dialog>;
 }
 
-export default function PreviewView({api,job:j,skills,update,port,managed,offline,refresh,onSettings,dropped,onDropHandled}:Props){
+export default function PreviewView({api,job:j,skills,update,port,managed,offline,refresh,revalidate,onSettings,dropped,onDropHandled}:Props){
  const h=j.head;
  const [old,setOld]=useState<Job|null>(null);
  const [page,setPage]=useState(1);
@@ -85,7 +85,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const pending=review?.status==="pending"||review?.status==="needs_review";
  const locked=terminal(j)||pending;
  const complete=!j.batch||(!j.batch.rejected&&j.batch.completed.length===j.batch.actions.length);
- const reviewable=!old&&!edit&&!locked&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
+ const reviewable=!j.unavailable&&!old&&!edit&&!locked&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
  const approve=reviewable&&(!j.batch?.checklist.length||j.batch.confirmed);
  const validTicket=approve&&ticket&&matches(ticket,j);
  const binding=draftKey(j);
@@ -103,12 +103,12 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
      (request.kind==="stop"?request.stopScope!==stopScope:
       request.binding!==binding&&!(request.kind==="revise"&&h.status==="preparing"));
    if(obsolete){running.current=null;setBusy("");}
- },[h.generation,binding,stopScope]);
+ },[h.generation,binding,stopScope,j.unavailable]);
  useLayoutEffect(()=>{if(!approve)setTicket(null);},[approve]);
  useLayoutEffect(()=>{setStopRequest(null);},[stopScope]);
  useLayoutEffect(()=>{
    setEdit(needsEdit(j));setDraft(editable(j));setError("");setNotice("");
- },[h.id,h.revision,h.status,j.sha256]);
+ },[h.id,h.revision,h.status,j.sha256,j.unavailable]);
  useEffect(()=>{
    if(busy!==generating||h.status==="preparing")return;
    const timer=setInterval(refresh,1800);
@@ -122,9 +122,9 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  },[dropped]);
  useEffect(()=>{
    let live=true;setPhotos([]);
-   if(version.extension==="pptx"&&version.sha256)api.photos(version).then(rows=>{if(live)setPhotos(rows);}).catch(e=>{if(live)setError(textError(e));});
+   if(!version.unavailable&&version.extension==="pptx"&&version.sha256)api.photos(version).then(rows=>{if(live)setPhotos(rows);}).catch(e=>{if(live)setError(textError(e));});
    return()=>{live=false;};
- },[api,version.head.id,version.head.revision,version.sha256]);
+ },[api,version.head.id,version.head.revision,version.sha256,version.unavailable]);
  function sameDraft(){
    return latest.current.head.generation===h.generation&&draftKey(latest.current)===binding;
  }
@@ -136,11 +136,11 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    try{
      const next=await work(live);
      if(!live()||!next||next.head.id!==h.id||next.head.generation<latest.current.head.generation)return;
-     if(kind==="current"&&draftKey(next)!==binding)throw Error("返回结果与当前草稿不符，请重新核对。");
+     if(kind==="current"&&draftKey(next)!==binding&&!(next.unavailable&&next.sha256===j.sha256&&next.head.revision===j.head.revision))throw Error("返回结果与当前草稿不符，请重新核对。");
      update(next);setTicket(null);setConsent(false);setOld(null);
      setEdit(needsEdit(next));setDraft(editable(next));refresh();
    }catch(e){
-     if(live()){if(sameDraft())setError(textError(e));refresh();}
+     if(live()){if(sameDraft())setError(textError(e));if(j.sha256)revalidate?.();refresh();}
    }finally{
      if(live()){running.current=null;setBusy("");}
    }
@@ -221,7 +221,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
     </div>}
    {old&&<p className="warning">历史版本只读，请返回当前任务后修改或另存。</p>}
    {version.warnings.map((w,n)=><p className="warning" key={n}>{w}</p>)}
-   {version.preview!==null&&version.skill&&<OfficePreview kind={version.skill.kind} preview={version.preview} revision={version.head.revision} page={page} onPageChange={setPage} photos={photos}/>}
+   {!version.unavailable&&version.preview!==null&&version.skill&&<OfficePreview kind={version.skill.kind} preview={version.preview} revision={version.head.revision} page={page} onPageChange={setPage} photos={photos}/>}
    {version.batch&&<WorkflowChecklist key={JSON.stringify([draftKey(version),!!old,edit])} batch={version.batch}
       editable={reviewable} busy={!!busy} acknowledge={acknowledge}/>}
    {approve&&<div className="row end after-preview"><button className="link-btn" disabled={!!busy} onClick={()=>prepare(true)}><Icon name="projects" size={16}/>保存到本机成果目录</button></div>}
@@ -246,7 +246,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
       <div className="row end">{j.sha256&&<button className="soft-btn" onClick={showOriginal} disabled={!!busy}>放弃修改</button>}
        <button className="dark-btn" disabled={!!busy||!draft.skill_id||(!draft.files.length&&!h.files.length)} onClick={()=>run(generating,()=>api.revise(h,draft,port),"revise")}>{j.sha256?"生成新版本":"生成草稿"}</button></div>
    </section>}
-   {!old&&!edit&&(j.approved_fields||review)&&<section className="model-review paper">
+   {!old&&(!edit||pending)&&(j.approved_fields||review)&&<section className="model-review paper">
      <h2><Icon name="model"/>{managed?"企业模型复核":"本机模型复核"}</h2>
      {review&&<>
        {review.output&&<p className="advice">{review.output}</p>}{review.error&&<p className="warning">{review.error}</p>}

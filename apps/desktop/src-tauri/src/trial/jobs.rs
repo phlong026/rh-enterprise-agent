@@ -94,6 +94,9 @@ pub struct Inference {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Job {
     pub head: Header,
+    /// 仅界面读取时标记，绝不持久化替换原任务。
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<bool>,
     pub skill: Option<ResolvedSkill>,
     pub options: OfficeOptions,
     pub preview: Value,
@@ -125,6 +128,22 @@ pub(super) struct Record {
     denied_inputs: Vec<String>,
 }
 impl Record {
+    fn check_sources(&self, draft: &Job) -> Result<(), String> {
+        if self.sources.is_empty() || self.sources.len() != draft.head.files.len() {
+            return Err("草稿未绑定完整材料，请重新选择原件".into());
+        }
+        for (source, expected) in self.sources.iter().zip(&draft.head.files) {
+            if source.info.sha256 != expected.sha256
+                || source.info.size != expected.size
+                || source.info.name != expected.name
+            {
+                return Err("该版本对应的原件已更换，请核对当前材料".into());
+            }
+            source.read()?;
+        }
+        Ok(())
+    }
+
     fn check(&self, generation: u64) -> Result<(), String> {
         if self.job.head.generation != generation {
             return Err(STALE.into());
@@ -671,6 +690,7 @@ fn prepare(
     files::check_target(&path, &job.extension)?;
     session::require_task(root, &job.skill.as_ref().ok_or(UNSAFE)?.skill_id, None)?;
     skill_runtime::resolve_pinned(root, job.skill.as_ref().ok_or(UNSAFE)?)?;
+    r.check_sources(job)?;
     let policy = super::managed_skill_policy(root)?.map(|p| p.revocation_seq);
     let bytes = artifact(&store, job)?.len() as u64;
     let folder = path
@@ -723,9 +743,7 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
     let path = PathBuf::from(&ticket.target);
     session::require_task(root, &skill.skill_id, None)?;
     let bytes = artifact(&store, &r.job)?;
-    for source in &r.sources {
-        source.read()?;
-    }
+    r.check_sources(&r.job)?;
     session::check_tool(root, "validate_office_result")?;
     if super::managed_skill_policy(root)?.map(|p| p.revocation_seq) != ticket.policy {
         return Err(EXPIRED.into());
@@ -894,6 +912,8 @@ fn review_model(
     } else {
         "default_model".to_owned()
     };
+    // 模型意图、待结算记录和请求都必须晚于原件的最后一次核对。
+    r.check_sources(&r.job)?;
     let request_id = random_token("review")?;
     let managed = port.is_none();
     r.job.inference = Some(Inference {
@@ -1120,6 +1140,7 @@ fn photos(root: &Path, id: &str, revision: u32, sha: &str) -> Result<Vec<String>
     if job.sha256 != sha || job.extension != "pptx" {
         return Err(STALE.into());
     }
+    verify_preview(root, &load(&store, id)?, &job)?;
     let mut archive =
         zip::ZipArchive::new(std::io::Cursor::new(artifact(&store, &job)?)).map_err(|_| INVALID)?;
     let mut images = vec![];
@@ -1194,14 +1215,56 @@ pub async fn trial_job(
     id: String,
     revision: Option<u32>,
 ) -> Result<Job, String> {
-    command(app, scope, move |root, _| {
-        let store = open(root)?;
-        if let Some(revision) = revision {
-            return snapshot(&store, &id, revision);
+    command(app, scope, move |root, _| read_view(root, &id, revision)).await
+}
+
+fn verify_preview(root: &Path, record: &Record, draft: &Job) -> Result<(), String> {
+    let skill = draft.skill.as_ref().ok_or(UNSAFE)?;
+    session::require_task(root, &skill.skill_id, None)?;
+    skill_runtime::resolve_pinned(root, skill)?;
+    record.check_sources(draft)
+}
+
+fn read_view(root: &Path, id: &str, revision: Option<u32>) -> Result<Job, String> {
+    let store = open(root)?;
+    let record = load(&store, id)?;
+    if let Some(revision) = revision {
+        let draft = snapshot(&store, id, revision)?;
+        verify_preview(root, &record, &draft)?;
+        return Ok(draft);
+    }
+    let current = &record.job;
+    if current.sha256.is_empty() && current.preview.is_null() {
+        return Ok(record.job);
+    }
+    let check = verify_preview(root, &record, current)
+        .and_then(|_| artifact(&store, current).map(|_| ()));
+    let mut job = record.job;
+    if let Err(reason) = check {
+        // 只清理本次显示副本。避免读取缓存的数字、正文、模板说明与照片，同时保留查单能力。
+        job.unavailable = Some(true);
+        job.can_finalize = false;
+        job.preview = Value::Null;
+        job.approved_fields = None;
+        job.batch = None;
+        job.warnings.clear();
+        job.steps.clear();
+        job.options = OfficeOptions {
+            project: job.head.project.clone(),
+            ..Default::default()
+        };
+        if let Some(skill) = &mut job.skill {
+            skill.title.clear();
+            skill.note.clear();
         }
-        Ok(load(&store, &id)?.job)
-    })
-    .await
+        if let Some(i) = &mut job.inference {
+            i.fields = json!({});
+            i.output.clear();
+            i.error.clear();
+        }
+        job.error = format!("{reason}。预览已关闭，请核对授权、重新选择材料或新建任务。");
+    }
+    Ok(job)
 }
 
 #[tauri::command]
@@ -1227,7 +1290,7 @@ pub async fn trial_create(
             if r.request_hash != sha256_hex(encoded(&request)?.as_bytes()) {
                 return Err(STALE.into());
             }
-            return Ok(r.job);
+            return read_view(root, &request.id, None);
         }
         let sources = if request.files.is_empty() {
             Vec::new()
@@ -1288,7 +1351,8 @@ pub async fn trial_model(
     port: Option<u16>,
 ) -> Result<Job, String> {
     command(app, scope, move |root, _| {
-        review_model(root, &id, generation, &sha, port)
+        review_model(root, &id, generation, &sha, port)?;
+        read_view(root, &id, None)
     })
     .await
 }
@@ -1302,7 +1366,11 @@ pub async fn trial_action(
     action: String,
 ) -> Result<Job, String> {
     command(app, scope, move |root, _| {
-        act(root, &id, generation, &action)
+        let result = act(root, &id, generation, &action)?;
+        if result.sha256.is_empty() {
+            return Ok(result);
+        }
+        read_view(root, &id, None)
     })
     .await
 }
@@ -1337,6 +1405,9 @@ pub async fn trial_prepare(
     command(app, scope, move |root, _| {
         let r = load(&open(root)?, &id)?;
         review(&r, generation, &sha)?;
+        if !internal {
+            verify_preview(root, &r, &r.job)?;
+        }
         let ext = &r.job.extension;
         let label = match ext.as_str() {
             "xlsx" => "收款对账",

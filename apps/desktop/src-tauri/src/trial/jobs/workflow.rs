@@ -478,6 +478,7 @@ pub(super) fn acknowledge(root: &Path, id: &str, generation: u64) -> Result<Job,
         return Err(STALE.into());
     }
     skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
+    r.check_sources(&r.job)?;
     artifact(&store, &r.job)?;
     let b = r.job.batch.as_mut().ok_or(UNSAFE)?;
     if !b.rejected.is_empty() || b.completed.len() != b.actions.len() {

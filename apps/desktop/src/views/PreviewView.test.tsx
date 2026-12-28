@@ -54,6 +54,26 @@ it("查验无效或输入缺件不显示定稿按钮，模型不自动发起",as
  expect(screen.getByText("缺少附件")).toBeTruthy();
  expect(api.review).not.toHaveBeenCalled();
 });
+it("材料失效时收起已打开的旧预览和确认，保留重新选择入口",async()=>{
+ const {replace}=setup();
+ fireEvent.click(screen.getByRole("button",{name:"另存为"}));
+ await screen.findByRole("dialog");
+ const blocked={...j,unavailable:true,can_finalize:false,preview:null,error:"重新选择原件"};
+ replace(blocked);
+ expect(screen.queryByRole("dialog")).toBeNull();
+ expect(screen.queryByTestId("office-preview")).toBeNull();
+ expect(screen.queryByText("生成复核建议")).toBeNull();
+ expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
+ expect(screen.getByRole("button",{name:/选择本机文件|重新选取材料/})).toBeTruthy();
+});
+it("原件缺失时仍能核对未决请求，但不能重发或定稿",()=>{
+ const pending={...j,unavailable:true,can_finalize:false,approved_fields:null,preview:null,error:"请重新选择",
+  inference:{request_id:"old",route:"local" as const,model:"local",status:"pending" as const,fields:{},output:"",error:"",revision:2,tokens:null,cost_cents:null}};
+ setup(pending);
+ expect(screen.getByRole("button",{name:"停止等待本机模型"})).toBeTruthy();
+ expect(screen.queryByText("生成复核建议")).toBeNull();
+ expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
+});
 it("完成页保留实际回执和 SHA-256",()=>{
  setup({...j,head:{...j.head,status:"done"},can_finalize:false,receipt:{receipt_id:"local-proof",target:"最终稿.docx",sha256:"actual-sha",at:2,request_id:"once",inputs:[],revision:2,skill_digest:"abc"}});
  expect(screen.getByText("local-proof")).toBeTruthy();

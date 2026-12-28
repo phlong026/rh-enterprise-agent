@@ -226,6 +226,25 @@ it("从项目与搜索新建时不会恢复离开项目时失效的技能",async
  expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"builtin-recon",options:{project:"园区"}}});
 });
 
+it("窗口重新聚焦时在任务号和版本均未改变的情况下撤下已失效的预览",async()=>{
+ const original=vi.mocked(invoke).getMockImplementation()!;
+ const ready={...job,can_finalize:true,sha256:"draft",extension:"xlsx",head:{...head,status:"review",revision:1}};
+ let revoked=false;
+ rows=[ready.head];
+ vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>{
+    if(cmd==="trial_job")return revoked?{...ready,unavailable:true,can_finalize:false,error:"文件已更改，请重新选择"}:ready;
+    return original(cmd,args);
+ }) as typeof invoke);
+ await openHome();
+ fireEvent.click((await screen.findAllByText(head.title))[0]);
+ await screen.findByRole("button",{name:"另存为"});
+ revoked=true;
+ fireEvent.focus(window);
+ expect(await screen.findByText("文件已更改，请重新选择")).toBeTruthy();
+ expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
+ expect(calls("trial_create")).toHaveLength(0);
+});
+
 it("隔离身份在完整工作台中不能导入个人技能或同步企业", async()=>{
  vi.mocked(invoke).mockResolvedValueOnce({tenant_id:"qa",device_id:"desk",subject:"isotest",role:"工程",port:0,scope:"isolated",expires_at:Date.now()+90000,offline:true,isolated:{"s-weekly":"sha256:"+"c".repeat(64)}});
  await openHome();
