@@ -14,7 +14,7 @@ it("请求记录标明本次模型路由，供查单核对",()=>{
  expect(screen.getByText("local-llama")).toBeTruthy();
 });
 function setup(job=j,port:number|null=null){
- const api={...trial("local"),revise:vi.fn(async():Promise<Job>=>job),action:vi.fn(async(_head:Job["head"],_action:string):Promise<Job>=>job),prepare:vi.fn(async()=>grant),confirm:vi.fn(async()=>({...j,head:{...j.head,status:"done" as const},receipt:{receipt_id:"local-proof",target:"试用.docx",sha256:j.sha256,request_id:"once",at:2,revision:2,inputs:[],skill_digest:"abc"}})),job:vi.fn(async():Promise<Job>=>({...j,head:{...j.head,revision:1},can_finalize:false,sha256:"old"})),review:vi.fn(async()=>j)};
+ const api={...trial("local"),photos:vi.fn(async(_job:Job):Promise<string[]>=>[]),revise:vi.fn(async():Promise<Job>=>job),action:vi.fn(async(_head:Job["head"],_action:string):Promise<Job>=>job),prepare:vi.fn(async()=>grant),confirm:vi.fn(async()=>({...j,head:{...j.head,status:"done" as const},receipt:{receipt_id:"local-proof",target:"试用.docx",sha256:j.sha256,request_id:"once",at:2,revision:2,inputs:[],skill_digest:"abc"}})),job:vi.fn(async():Promise<Job>=>({...j,head:{...j.head,revision:1},can_finalize:false,sha256:"old"})),review:vi.fn(async()=>j)};
  const update=vi.fn();
  function node(value:Job){return <PreviewView api={api} job={value} skills={[]} update={update} port={port} managed={false} refresh={vi.fn()} onSettings={vi.fn()}/>;}
  const page=render(node(job));
@@ -45,6 +45,66 @@ it("AC09B 迟到的旧确认随新版本清空",async()=>{
  await screen.findByRole("dialog");
  replace({...j,head:{...j.head,revision:3,generation:5},sha256:"changed"});
  expect(screen.queryByRole("dialog")).toBeNull();
+});
+function weeklyDraft(revision:number):Job{
+ const skill_id=revision===1?"personal-old":"builtin-weekly";
+ const pages=["cover","overall","breakdown","photos","deviation","next_week"].map((kind,i)=>({
+   kind,index:i+1,title:"周报 V"+revision+" 第 "+(i+1)+" 页",fields:i?{}:{项目:j.head.project},photos:i===3?["现场照片 1"]:[],
+ }));
+ return {...j,head:{...j.head,revision},extension:"pptx",sha256:"pptx-v"+revision,preview:{pages},
+   skill:{...j.skill!,kind:"weekly",name:revision===1?"已移走的个人周报":"内置周报",skill_id,digest:skill_id}};
+}
+const historicalPhoto="data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==";
+async function oldPhotoPage(late?:Promise<string[]>){
+ const view=setup(weeklyDraft(2));
+ view.api.job.mockResolvedValueOnce(weeklyDraft(1));
+ view.api.photos.mockReturnValueOnce(late??Promise.resolve([historicalPhoto]));
+ fireEvent.change(screen.getByLabelText("草稿版本"),{target:{value:"1"}});
+ await screen.findByText("已移走的个人周报");
+ for(let i=0;i<3;i++)fireEvent.click(screen.getByRole("button",{name:"下一页"}));
+ return view;
+}
+it("AC09B 聚焦时即使当前稿未换代，也关闭原技能的旧照片、版本差异和历史预览",async()=>{
+ const {api,replace}=await oldPhotoPage();
+ expect((await screen.findByRole("img")).getAttribute("src")).toBe(historicalPhoto);
+ fireEvent.click(screen.getByText("版本差异"));
+ await screen.findByText("成果摘要");
+ fireEvent.focus(window);
+ replace(weeklyDraft(2));
+ expect(screen.queryByTestId("revision-diff")).toBeNull();
+ expect(screen.queryByText("已移走的个人周报")).toBeNull();
+ expect(screen.queryByRole("img")).toBeNull();
+ expect((screen.getByLabelText("草稿版本") as HTMLSelectElement).value).toBe("2");
+ expect(screen.getByText(/请重新选择草稿版本/)).toBeTruthy();
+ expect(api.job).toHaveBeenCalledTimes(1);
+ api.job.mockRejectedValueOnce("原技能已移走");
+ fireEvent.change(screen.getByLabelText("草稿版本"),{target:{value:"1"}});
+ expect((await screen.findByRole("alert")).textContent).toContain("原技能已移走");
+ expect(screen.queryByTestId("revision-diff")).toBeNull();
+});
+it("AC09B 在途的历史请求聚焦后失效，旧响应不能覆盖重新选择的历史版本",async()=>{
+ const {api}=setup({...j,head:{...j.head,revision:3}});
+ const pending=deferred<Job>();
+ api.job.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({...j,can_finalize:false});
+ const selector=screen.getByLabelText("草稿版本") as HTMLSelectElement;
+ fireEvent.change(selector,{target:{value:"1"}});
+ expect(selector.disabled).toBe(true);
+ fireEvent.focus(window);
+ expect(selector.disabled).toBe(false);
+ fireEvent.change(selector,{target:{value:"2"}});
+ await screen.findByText(/历史版本只读/);
+ await act(async()=>pending.resolve({...j,head:{...j.head,revision:1},sha256:"old"}));
+ expect(selector.value).toBe("2");
+ expect(screen.getByTestId("revision-diff").textContent).toContain("V2 → V3");
+});
+it("聚焦前的历史照片在关闭预览后到达，不会出现在当前稿",async()=>{
+ const pending=deferred<string[]>();
+ const {api}=await oldPhotoPage(pending.promise);
+ fireEvent.focus(window);
+ await act(async()=>pending.resolve([historicalPhoto]));
+ expect(screen.queryByRole("img")).toBeNull();
+ expect(screen.queryByTestId("revision-diff")).toBeNull();
+ expect(api.photos.mock.calls.map(([job])=>job.head.revision)).toEqual([2,1,2]);
 });
 it("AC09B 被拒绝时明确保留旧稿，不显示成功回执",async()=>{
  const {api}=setup();api.confirm.mockRejectedValueOnce("原件已变化");

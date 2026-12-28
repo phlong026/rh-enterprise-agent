@@ -97,6 +97,19 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  useLayoutEffect(()=>{latest.current=j;},[j]);
  useLayoutEffect(()=>()=>{running.current=null;},[]);
  useLayoutEffect(()=>{
+   // 旧稿可绑定另一份个人技能。重新聚焦时，当前稿仍有效不能证明旧稿仍获准。
+   const closeHistory=()=>{
+     const loadingHistory=running.current?.kind==="history";
+     if(!old&&!loadingHistory)return;
+     if(loadingHistory){running.current=null;setBusy("");}
+     if(old){setOld(null);setPhotos([]);}
+     setError("");
+     setNotice("已关闭历史预览。如需查看，请重新选择草稿版本。");
+   };
+   window.addEventListener("focus",closeHistory);
+   return()=>window.removeEventListener("focus",closeHistory);
+ },[old]);
+ useLayoutEffect(()=>{
    setTicket(null);setConsent(false);setOld(null);
    const request=running.current;
    if(!request)return;
@@ -121,7 +134,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    else{try{setDraft({...draft,files:combined(draft.files,dropped)});setEdit(true);setTicket(null);setConsent(false);setStopRequest(null);}catch(e){setError(textError(e));}}
    onDropHandled?.();
  },[dropped]);
- useEffect(()=>{
+ useLayoutEffect(()=>{
    let live=true;setPhotos([]);
    if(!version.unavailable&&version.extension==="pptx"&&version.sha256)api.photos(version).then(rows=>{if(live)setPhotos(rows);}).catch(e=>{if(live)setError(textError(e));});
    return()=>{live=false;};
