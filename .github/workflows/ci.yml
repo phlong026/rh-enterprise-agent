@@ -25,7 +25,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm -r run test
       - run: pnpm --filter @rh/desktop build
-      - run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs
+      - run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs scripts/enterprise-kit/build.test.mjs
 
   rust:
     name: Windows 宿主、安装与交付物核验
@@ -56,6 +56,21 @@ jobs:
         run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs
       - name: 构建 Windows x64 试用程序
         run: pnpm desktop:build
+      - name: 构建可选企业配套包并用桌面随附运行时配对与重启
+        run: |
+          python scripts/enterprise-kit/build.py --output dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\apps\desktop\src-tauri\target\release\runtime\node.exe scripts/enterprise-kit/verify.mjs dist/Ronghe-Enterprise-Kit.zip
+      - name: 上传可选企业配套包及验证记录
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ronghe-Enterprise-Kit
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/Ronghe-Enterprise-Kit.zip
+            dist/Ronghe-Enterprise-Kit.zip.sha256
+            dist/enterprise-kit-report.json
       - name: 生成用户级安装 ZIP 并在新目录实装、核验、卸载
         shell: powershell
         run: |
