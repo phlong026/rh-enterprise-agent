@@ -516,13 +516,18 @@ pub async fn pair_workspace(app: tauri::AppHandle, info: Pairing) -> Result<Iden
     super::blocking(move || pair(&super::root(&app)?, info)).await
 }
 
+// 到期或本机时间异常时，使失效授权和内存凭据一同退出。这里不请求企业网关。
+fn live_identity(state: &mut Option<Session>) -> Option<Identity> {
+    if state.as_ref().is_some_and(|s| !s.valid()) {
+        *state = None;
+    }
+    state.as_ref().map(|s| s.identity.clone())
+}
+
 #[tauri::command]
 pub fn current_identity() -> Result<Option<Identity>, String> {
-    Ok(ACTIVE
-        .lock()
-        .map_err(|_| SESSION_ERR)?
-        .as_ref()
-        .map(|s| s.identity.clone()))
+    let mut state = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
+    Ok(live_identity(&mut state))
 }
 
 pub(super) fn sign_out() -> Result<(), String> {

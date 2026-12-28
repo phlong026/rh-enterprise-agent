@@ -56,6 +56,20 @@ mod tests {
         .to_string()
     }
     #[test]
+    fn local_identity_check_removes_expired_online_and_offline_sessions() {
+        let base = tempfile::tempdir().unwrap();
+        let (s, key) = online(base.path());
+        let mut state = Some(s.clone());
+        assert_eq!(live_identity(&mut state).unwrap().scope, "old");
+        state.as_mut().unwrap().identity.expires_at = now().saturating_sub(1);
+        assert!(live_identity(&mut state).is_none() && state.is_none());
+        let t = now();
+        let mut off = admit(&s, grant(&key, t, t + 60_000, 4)).unwrap();
+        off.lease.as_mut().unwrap().anchor = t + 10_000;
+        state = Some(off);
+        assert!(live_identity(&mut state).is_none() && state.is_none());
+    }
+    #[test]
     fn explicit_grant_drops_online_credentials_changes_scope_and_never_falls_back() {
         let dir = tempfile::tempdir().unwrap();
         let (s, key) = online(dir.path());

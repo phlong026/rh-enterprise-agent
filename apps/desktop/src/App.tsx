@@ -19,8 +19,8 @@ function getPort(){
   try{const p=Number(localStorage.getItem(modelKey));return Number.isInteger(p)&&p>=1024&&p<=65535?p:null;}catch{return null;}
 }
 type Drop={files?:Attachment[];scope?:string;error?:string};
-type WorkProps={identity:Identity|null;switchTo:(v:Identity|null)=>void};
-function Workbench({identity,switchTo}:WorkProps){
+type WorkProps={identity:Identity|null;switchTo:(v:Identity|null)=>void;initialWarning:string};
+function Workbench({identity,switchTo,initialWarning}:WorkProps){
  const scope=identity?.scope??"local";
  const api=useMemo(()=>trial(scope),[scope]);
  const [port,setPort]=useState<number|null>(()=>identity?null:getPort());
@@ -35,7 +35,7 @@ function Workbench({identity,switchTo}:WorkProps){
  const [loading,setLoading]=useState(false);
  const [submitBusy,setSubmitBusy]=useState(false);
  const [message,setMessage]=useState("");
- const [error,setError]=useState("");
+ const [error,setError]=useState(initialWarning);
  const [dropped,setDropped]=useState<Attachment[]>([]);
  const [over,setOver]=useState(false);
  const live=useRef(true),navigation=useRef(0),historySeq=useRef(0),skillSeq=useRef(0),single=useRef(false);
@@ -197,8 +197,32 @@ function Workbench({identity,switchTo}:WorkProps){
 export default function App(){
  const [identity,setIdentity]=useState<Identity|null|undefined>(undefined);
  const [error,setError]=useState("");
+ const [warning,setWarning]=useState("");
  const [attempt,setAttempt]=useState(0);
  useEffect(()=>{let live=true;currentIdentity().then(v=>{if(live)setIdentity(v);}).catch(e=>{if(live)setError(String(e));});return()=>{live=false;};},[attempt]);
+ useEffect(()=>{
+    if(!identity)return;
+    let live=true,checking=false;
+    let timer:number|undefined;
+    const schedule=()=>{timer=window.setTimeout(check,Math.min(60000,Math.max(100,identity.expires_at-Date.now())));};
+    async function check(){
+      if(checking||!live)return;
+      checking=true;
+      window.clearTimeout(timer);
+      try{
+        const actual=await currentIdentity();
+        if(!live)return;
+        if(actual?.scope===identity?.scope){schedule();return;}
+        setWarning(actual?"":"企业会话已到期或失效，已回到本机工作区。请重新配对。");
+        setIdentity(old=>old?.scope===identity?.scope?actual:old);
+      }catch(e){
+        if(live){setError(String(e));setIdentity(old=>old?.scope===identity?.scope?undefined:old);}
+      }finally{checking=false;}
+    }
+    schedule();
+    window.addEventListener("focus",check);
+    return()=>{live=false;window.clearTimeout(timer);window.removeEventListener("focus",check);};
+ },[identity]);
  if(identity===undefined)return <main className="start-state">{error?<><p>无法连接桌面工作区。请从完整的荣赫企业 Agent 应用打开。</p><button className="soft-btn" onClick={()=>{setError("");setAttempt(attempt+1);}}>重试</button></>:<p>正在打开工作区…</p>}</main>;
- return <Workbench key={identity?.scope??"local"} identity={identity} switchTo={setIdentity}/>;
+ return <Workbench key={identity?.scope??"local"} identity={identity} initialWarning={warning} switchTo={v=>{setWarning("");setIdentity(v);}}/>;
 }

@@ -62,13 +62,16 @@ pub struct WorkspaceInfo {
 
 /// 返回本产品数据根与目录布局；目录在首次调用时创建。
 #[tauri::command]
-fn workspace_info(app: tauri::AppHandle) -> Result<WorkspaceInfo, String> {
-    let root = trial::root(&app)?;
-    Ok(WorkspaceInfo {
-        identifier: paths::IDENTIFIER,
-        data_root: root.display().to_string(),
-        subdirs: paths::SUBDIRS.to_vec(),
+async fn workspace_info(app: tauri::AppHandle) -> Result<WorkspaceInfo, String> {
+    trial::blocking(move || {
+        let root = trial::root(&app)?;
+        Ok(WorkspaceInfo {
+            identifier: paths::IDENTIFIER,
+            data_root: root.display().to_string(),
+            subdirs: paths::SUBDIRS.to_vec(),
+        })
     })
+    .await
 }
 
 /// 供 QA 示例程序与交叉校验脚本调用的导出入口（复用 commands::export_office_artifact_in）。

@@ -169,3 +169,22 @@ describe("项目与试用样例",()=>{
    expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"s-recon"}});
  });
 });
+
+it("休眠返回后回查企业会话，失效时卸载旧工作区并提示重新配对", async () => {
+ const user={tenant_id:"firm",device_id:"test",subject:"alice",role:"工程",port:17880,scope:"scoped",expires_at:Date.now()+300000,offline:true};
+ vi.mocked(invoke).mockResolvedValueOnce(user);
+ const draft=await openHome();
+ change(draft,"不能复制给本机的企业文稿");
+ fireEvent.focus(window);
+ const warning=await screen.findByText(/企业会话已到期/);
+ expect(warning.textContent).toContain("重新配对");
+ expect(calls("current_identity").length).toBeGreaterThan(1);
+ expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("");
+ expect(calls("logout_workspace")).toHaveLength(0);
+});
+it("到期的企业身份无需切换页面就会被重新核对", async () => {
+ vi.mocked(invoke).mockResolvedValueOnce({tenant_id:"firm",device_id:"test",subject:"alice",role:"工程",port:17880,scope:"short",expires_at:Date.now()+50});
+ await openHome();
+ expect(await screen.findByText(/企业会话已到期/)).toBeTruthy();
+ expect(calls("current_identity")).toHaveLength(2);
+});
