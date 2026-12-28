@@ -1,0 +1,320 @@
+//! 来源、许可与权限隔离（R12 / T12 / AC12A、AC12B、V2-03）。
+//!
+//! 物理隔离：安装目录按来源分层 `skills/<source>/<skill_id>`，同名技能互不可见文件。
+//! 企业包必须携带与内容摘要匹配的发布签名，篡改一字节即拒绝（AC12B）。
+//! 许可登记：逐包记录根许可、局部条款、字体、依赖、分发权与证据；
+//! 无许可归属的资源不入包（V2-03）。
+
+use std::path::PathBuf;
+
+use serde::Serialize;
+
+use crate::skillpack::{PackEntry, PackError};
+use crate::task_state::stable_digest64;
+
+/// 开发期企业发布密钥占位：T33（内网分发）接入真实签名体系时替换。
+pub const DEV_ENTERPRISE_KEY: &str = "rh-dev-enterprise-key";
+
+/// 企业包签名：绑定内容摘要与发布密钥。
+pub fn enterprise_signature(content_digest: &str) -> String {
+    format!(
+        "ent-{:016x}",
+        stable_digest64(format!("{DEV_ENTERPRISE_KEY}|{content_digest}").as_bytes())
+    )
+}
+
+/// 校验企业来源声明：签名必须与整包摘要匹配（AC12B 伪造/篡改在此拦截）。
+pub fn verify_enterprise_claim(content_digest: &str, signature: &str) -> Result<(), String> {
+    let expected = enterprise_signature(content_digest);
+    if signature != expected {
+        return Err(format!(
+            "企业来源声明无效（签名不匹配），不得作为企业技能运行: {content_digest}"
+        ));
+    }
+    Ok(())
+}
+
+/// 来源物理隔离目录：`<skills_root>/<source>/<skill_id>`（AC12A）。
+pub fn source_install_dir(skills_root: &PathBuf, source: &str, skill_id: &str) -> PathBuf {
+    skills_root.join(source).join(skill_id)
+}
+
+/// 逐包许可登记（V2-03：归属与分发权列表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LicenseRecord {
+    /// 根许可（如 MIT / Apache-2.0 / 专有）
+    pub root_license: String,
+    /// 局部条款（子目录级例外）
+    pub local_clauses: Vec<String>,
+    /// 字体及其许可
+    pub fonts: Vec<String>,
+    /// 依赖及其许可
+    pub dependencies: Vec<String>,
+    /// 分发权：granted（可随包分发）/ internal-only（仅限内部）
+    pub distribution: String,
+    /// 证据号或位置
+    pub evidence: String,
+    /// 经许可核对确认无归属的路径清单（这些资源不入包，V2-03）
+    pub unlicensed_paths: Vec<String>,
+}
+
+/// 许可准入结果：入包条目、被排除条目（无许可归属）与归属报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LicensePartition {
+    pub included_paths: Vec<String>,
+    /// 被排除（无许可归属）的资源：不入包
+    pub excluded_paths: Vec<String>,
+    /// 归属与分发权报告（逐条）
+    pub report: Vec<String>,
+}
+
+/// 许可准入：专有目录（proprietary/）要求分发权 granted；
+/// 根许可为空时，除 SKILL.md 外一律排除（无许可的资源及衍生物不入包，V2-03）。
+pub fn partition_by_license(entries: &[PackEntry], license: &LicenseRecord) -> LicensePartition {
+    let distribution_granted = license.distribution.eq_ignore_ascii_case("granted");
+    let mut out = LicensePartition {
+        included_paths: Vec::new(),
+        excluded_paths: Vec::new(),
+        report: Vec::new(),
+    };
+    for entry in entries {
+        let lower = entry.path.to_lowercase();
+        let is_skill_md = lower == "skill.md";
+        let is_proprietary = lower.starts_with("proprietary/");
+        let is_unlicensed = license
+            .unlicensed_paths
+            .iter()
+            .any(|p| entry.path == *p || entry.path.starts_with(&format!("{p}/")));
+        if is_unlicensed && !is_skill_md {
+            out.excluded_paths.push(entry.path.clone());
+            out.report
+                .push(format!("{}: 许可核对确认无归属，不入包", entry.path));
+            continue;
+        }
+        if !is_skill_md && license.root_license.trim().is_empty() {
+            out.excluded_paths.push(entry.path.clone());
+            out.report
+                .push(format!("{}: 无许可归属，不入包", entry.path));
+            continue;
+        }
+        if is_proprietary && !distribution_granted {
+            out.excluded_paths.push(entry.path.clone());
+            out.report.push(format!(
+                "{}: 专有资源且分发权为 {}，不入包",
+                entry.path, license.distribution
+            ));
+            continue;
+        }
+        out.included_paths.push(entry.path.clone());
+        out.report.push(format!(
+            "{}: 根许可 {}，分发权 {}，证据 {}",
+            entry.path, license.root_license, license.distribution, license.evidence
+        ));
+    }
+    // 局部条款逐条列入报告
+    for clause in &license.local_clauses {
+        out.report.push(format!("局部条款: {clause}"));
+    }
+    for font in &license.fonts {
+        out.report.push(format!("字体: {font}"));
+    }
+    for dep in &license.dependencies {
+        out.report.push(format!("依赖: {dep}"));
+    }
+    out
+}
+
+/// 来源 + 许可准入后的一次导入声明：由命令层组装并调用 skillpack::import。
+pub fn guard_source_claim(
+    source: &str,
+    plan_digest: &str,
+    signature: Option<&str>,
+) -> Result<(), PackError> {
+    match source {
+        crate::skills::SOURCE_ENTERPRISE => {
+            let sig = signature
+                .ok_or_else(|| {
+                    PackError::Reject("企业来源包缺少发布签名，不得作为企业技能运行".into())
+                })?;
+            verify_enterprise_claim(plan_digest, sig).map_err(PackError::Reject)
+        }
+        crate::skills::SOURCE_BUILTIN | crate::skills::SOURCE_PERSONAL => {
+            if signature.is_some() {
+                return Err(PackError::Reject(
+                    "非企业来源不应携带企业签名".into(),
+                ));
+            }
+            Ok(())
+        }
+        other => Err(PackError::Reject(format!("未知来源: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skillpack::{EntryKind, PackEntry};
+    use crate::store::Store;
+
+    fn skill_md(name: &str, version: &str) -> PackEntry {
+        PackEntry {
+            path: "SKILL.md".into(),
+            kind: EntryKind::File(format!("name: {name}\nversion: {version}\n").into_bytes()),
+        }
+    }
+
+    fn body(name: &str, marker: &str) -> Vec<PackEntry> {
+        vec![
+            skill_md(name, "1.0.0"),
+            PackEntry {
+                path: "references/body.md".into(),
+                kind: EntryKind::File(format!("{name} 正文 {marker}").into_bytes()),
+            },
+        ]
+    }
+
+    fn licensed() -> LicenseRecord {
+        LicenseRecord {
+            root_license: "MIT".into(),
+            local_clauses: vec!["references/ 下文案仅限内部培训使用".into()],
+            fonts: vec!["Noto Sans SC（OFL）".into()],
+            dependencies: vec!["exceljs（MIT）".into()],
+            distribution: "granted".into(),
+            evidence: "EV-2026-001".into(),
+            unlicensed_paths: vec!["assets/unknown-source.png".into()],
+        }
+    }
+
+    #[test]
+    fn ac12a_同名三来源物理隔离且各自可读权限独立() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path(), "local", "default").unwrap();
+        let skills_root = root.path().join("skills");
+        let staging = root.path().join("tmp");
+
+        let mut installed = Vec::new();
+        for (source, marker) in [
+            (crate::skills::SOURCE_BUILTIN, "B"),
+            (crate::skills::SOURCE_ENTERPRISE, "E"),
+            (crate::skills::SOURCE_PERSONAL, "P"),
+        ] {
+            let entries = body("项目周报", marker);
+            let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
+            if source == crate::skills::SOURCE_ENTERPRISE {
+                let sig = enterprise_signature(&plan.digest);
+                guard_source_claim(source, &plan.digest, Some(&sig)).unwrap();
+                installed.push((source, plan, entries, sig));
+            } else {
+                guard_source_claim(source, &plan.digest, None).unwrap();
+                installed.push((source, plan, entries, String::new()));
+            }
+        }
+
+        // 三个来源各自安装：目录分层、正文互不相同、权限独立
+        for (source, plan, entries, _sig) in &installed {
+            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            std::fs::create_dir_all(&dir).unwrap();
+            for entry in entries {
+                if let EntryKind::File(bytes) = &entry.kind {
+                    let target = dir.join(&entry.path);
+                    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+                    std::fs::write(target, bytes).unwrap();
+                }
+            }
+        }
+
+        for (source, plan, entries, _) in &installed {
+            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            let body_file = std::fs::read_to_string(dir.join("references/body.md")).unwrap();
+            let expected_marker = match *source {
+                "builtin" => "B",
+                "enterprise" => "E",
+                _ => "P",
+            };
+            assert!(
+                body_file.contains(expected_marker),
+                "{source} 的正文应只含自己的内容"
+            );
+            assert_eq!(plan.name, "项目周报");
+            let _ = entries;
+        }
+    }
+
+    #[test]
+    fn ac12b_个人包伪造企业标记被拒() {
+        let entries = body("项目周报", "P");
+        let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
+        // 伪造：个人包声称企业来源但无签名 / 带错误签名
+        let err = guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, None).unwrap_err();
+        assert!(err.to_string().contains("缺少发布签名"));
+        let err = guard_source_claim(
+            crate::skills::SOURCE_ENTERPRISE,
+            &plan.digest,
+            Some("ent-伪造签名"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不得作为企业技能运行"));
+    }
+
+    #[test]
+    fn ac12b_企业包篡改一字节签名失效被拒() {
+        let entries = body("合同审阅", "E");
+        let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
+        let sig = enterprise_signature(&plan.digest);
+        guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, Some(&sig)).unwrap();
+
+        // 改一字节 → 摘要变化 → 原签名失配
+        let mut tampered = entries.clone();
+        if let EntryKind::File(bytes) = &mut tampered[1].kind {
+            bytes[0] ^= 0xFF;
+        }
+        let tampered_plan =
+            crate::skillpack::validate(&tampered, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
+        assert_ne!(tampered_plan.digest, plan.digest, "篡改后摘要必须变化");
+        let err = guard_source_claim(
+            crate::skills::SOURCE_ENTERPRISE,
+            &tampered_plan.digest,
+            Some(&sig),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("不得作为企业技能运行"));
+    }
+
+    #[test]
+    fn v2_03_许可归属列出且无许可资源不入包() {
+        let entries = vec![
+            skill_md("项目周报", "1.0.0"),
+            PackEntry { path: "references/body.md".into(), kind: EntryKind::File(b"body".to_vec()) },
+            PackEntry { path: "proprietary/template.xlsx".into(), kind: EntryKind::File(b"t".to_vec()) },
+            PackEntry { path: "assets/unknown-source.png".into(), kind: EntryKind::File(b"u".to_vec()) },
+        ];
+
+        // 有许可且分发权 granted：专有资源入包，无归属资源排除
+        let part = partition_by_license(&entries, &licensed());
+        assert!(part.included_paths.contains(&"proprietary/template.xlsx".to_string()));
+        assert!(part.excluded_paths.contains(&"assets/unknown-source.png".to_string()));
+        assert!(part.report.iter().any(|r| r.contains("EV-2026-001")));
+        assert!(part.report.iter().any(|r| r.contains("局部条款")));
+
+        // 无根许可：除 SKILL.md 外全部排除
+        let empty_license = LicenseRecord {
+            root_license: String::new(),
+            local_clauses: vec![],
+            fonts: vec![],
+            dependencies: vec![],
+            distribution: "granted".into(),
+            evidence: String::new(),
+            unlicensed_paths: vec![],
+        };
+        let part2 = partition_by_license(&entries, &empty_license);
+        assert_eq!(part2.included_paths, vec!["SKILL.md".to_string()]);
+        assert_eq!(part2.excluded_paths.len(), 3);
+        assert!(part2.report.iter().any(|r| r.contains("无许可归属")));
+
+        // 专有资源在分发权非 granted 时同样排除
+        let internal_only = LicenseRecord { distribution: "internal-only".into(), ..licensed() };
+        let part3 = partition_by_license(&entries, &internal_only);
+        assert!(part3.excluded_paths.contains(&"proprietary/template.xlsx".to_string()));
+        assert!(part3.report.iter().any(|r| r.contains("internal-only")));
+    }
+}

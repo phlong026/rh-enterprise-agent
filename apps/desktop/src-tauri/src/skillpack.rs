@@ -189,12 +189,14 @@ fn skill_id_for(name: &str, digest: &str) -> String {
 
 /// 完整导入：校验 → 暂存逐字节落盘 → 原子换名安装 → 写技能登记。
 /// 已安装同摘要整包时幂等返回 duplicate，不重复落盘（AC11A）。
+/// 来源隔离：安装目录按 source 分层（AC12A）。
 pub fn import(
     store: &Store,
     skills_root: &Path,
     staging_root: &Path,
     entries: &[PackEntry],
     max_template_bytes: usize,
+    source: &str,
 ) -> Result<ImportReceipt, PackError> {
     let plan = validate(entries, max_template_bytes)?;
     let skill_id = skill_id_for(&plan.name, &plan.digest);
@@ -215,7 +217,8 @@ pub fn import(
 
     let staged = staging_dir(staging_root, &plan.digest);
     let _ = fs::remove_dir_all(&staged);
-    let install_dir = skills_root.join(&skill_id);
+    let install_dir =
+        crate::source_isolation::source_install_dir(&skills_root.to_path_buf(), source, &skill_id);
 
     // 暂存逐字节落盘（只在暂存区内写）
     for entry in entries {
@@ -244,7 +247,12 @@ pub fn import(
             "同名不同摘要的版本已存在: {skill_id}；请先停用旧版或更换版本号"
         )));
     }
-    fs::create_dir_all(skills_root).map_err(|e| PackError::Reject(format!("安装目录创建失败: {e}")))?;
+    fs::create_dir_all(
+        install_dir
+            .parent()
+            .ok_or_else(|| PackError::Reject("非法安装目录".into()))?,
+    )
+    .map_err(|e| PackError::Reject(format!("安装目录创建失败: {e}")))?;
     fs::rename(&staged, &install_dir).map_err(|e| PackError::Reject(format!("安装失败: {e}")))?;
 
     // 失败回滚：删除已安装目录（暂存已不存在）
@@ -311,12 +319,12 @@ mod tests {
             template("assets/master.xlsx", 1024),
         ];
 
-        let r1 = import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES).unwrap();
+        let r1 = import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES, "personal").unwrap();
         assert_eq!(r1.outcome, "installed");
         assert_eq!(r1.state, "installed", "生效前不可调用");
 
         // 第二次导入同包：幂等
-        let r2 = import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES).unwrap();
+        let r2 = import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES, "personal").unwrap();
         assert_eq!(r2.outcome, "duplicate");
         assert_eq!(r2.digest, r1.digest);
 
@@ -335,17 +343,17 @@ mod tests {
         // 越界路径
         for evil in ["../escape.xlsx", "/abs/path", "a/../../b", "C:\\temp\\x"] {
             let pack = vec![skill_md("x", "1"), template(evil, 10)];
-            assert!(import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES).is_err(), "{evil} 应被拒绝");
+            assert!(import(&store, &skills, &staging, &pack, MAX_TEMPLATE_BYTES, "personal").is_err(), "{evil} 应被拒绝");
         }
         // 链接
         let link_pack = vec![
             skill_md("x", "1"),
             PackEntry { path: "assets/link.bin".into(), kind: EntryKind::Link("/etc/passwd".into()) },
         ];
-        assert!(import(&store, &skills, &staging, &link_pack, MAX_TEMPLATE_BYTES).is_err());
+        assert!(import(&store, &skills, &staging, &link_pack, MAX_TEMPLATE_BYTES, "personal").is_err());
         // 缺 SKILL.md
         let no_md = vec![template("assets/a.xlsx", 10)];
-        assert!(import(&store, &skills, &staging, &no_md, MAX_TEMPLATE_BYTES).is_err());
+        assert!(import(&store, &skills, &staging, &no_md, MAX_TEMPLATE_BYTES, "personal").is_err());
 
         // 全部拒绝后：目录外零写入（skills 目录仍为空、无残留暂存）
         let after = fs::read_dir(&skills).map(|d| d.count()).unwrap_or(0);
@@ -361,7 +369,7 @@ mod tests {
             skill_md("项目周报", "1.0.0"),
             template("assets/master.xlsx", 1024),
         ];
-        let receipt = import(&store, &skills, &staging, &good, MAX_TEMPLATE_BYTES).unwrap();
+        let receipt = import(&store, &skills, &staging, &good, MAX_TEMPLATE_BYTES, "personal").unwrap();
         let skills_before = store.list_skills().unwrap();
 
         // 超限（> 6 MiB 母版）
@@ -369,17 +377,17 @@ mod tests {
             skill_md("项目周报", "2.0.0"),
             template("assets/master.xlsx", MAX_TEMPLATE_BYTES + 1),
         ];
-        let err = import(&store, &skills, &staging, &oversized, MAX_TEMPLATE_BYTES).unwrap_err();
+        let err = import(&store, &skills, &staging, &oversized, MAX_TEMPLATE_BYTES, "personal").unwrap_err();
         assert!(err.to_string().contains("母版超限"));
 
         // 缺失母版（限额定为 6 MiB 的包但模板缺失）
-        let missing = vec![skill_md("项目周报", "2.0.0")];
+        let _missing = vec![skill_md("项目周报", "2.0.0")];
         // 无模板不算缺失（模板清单按包自述），缺 SKILL.md 字段才整包拒——这里验证内容损坏：
         // 损坏 = 同路径内容与登记摘要不符的场景以"暂存复核不一致"覆盖，这里用空内容 SKILL.md 模拟损坏包
         let corrupted = vec![
             PackEntry { path: "SKILL.md".into(), kind: EntryKind::File(vec![]) },
         ];
-        assert!(import(&store, &skills, &staging, &corrupted, MAX_TEMPLATE_BYTES).is_err());
+        assert!(import(&store, &skills, &staging, &corrupted, MAX_TEMPLATE_BYTES, "personal").is_err());
 
         // 旧版不受影响
         let skills_after = store.list_skills().unwrap();
