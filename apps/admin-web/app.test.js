@@ -5,7 +5,7 @@ import { createEnterpriseServer } from "../../services/enterprise-server/src/app
 import { fetchAudit, fetchOverview, revokeTarget, setBudgetDbOnline } from "./app.js";
 
 test("T35 管理台可拉取总览/审计、执行撤权与冻结，普通令牌被拒", async () => {
-  const ctx = createEnterpriseServer({ adminToken: "adm-test-only" });
+  const ctx = createEnterpriseServer({ mode: "demo", adminToken: "adm-test-only" });
   await new Promise((resolve) => ctx.server.listen(0, "127.0.0.1", resolve));
   const { port } = ctx.server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
@@ -30,4 +30,31 @@ test("T35 管理台可拉取总览/审计、执行撤权与冻结，普通令牌
   } finally {
     await new Promise((resolve) => ctx.server.close(resolve));
   }
+});
+
+test("T35 只在同源管理台配置令牌，配对、技能、对账工具均可加载", async t => {
+  const ctx = createEnterpriseServer({ mode:"demo", adminToken:"demo-test-admin" });
+  await ctx.ready;
+  await new Promise(resolve => ctx.server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{
+    await new Promise(resolve=>ctx.server.close(resolve));
+    await ctx.close();
+  });
+  const base = "http://127.0.0.1:" + ctx.server.address().port;
+  const page = await fetch(base+"/admin/");
+  assert.equal(page.status,200);
+  assert.match(page.headers.get("content-security-policy"), /connect-src 'self'/);
+  assert.equal(page.headers.get("access-control-allow-origin"),null);
+  const html=await page.text();
+  assert.ok(!html.includes("api-base")&&!html.includes("demo-test-admin"));
+  for (const id of ["admin-token","member","skill-list","pending","copy-pair","public-key"]) assert.ok(html.includes('id="'+id+'"'));
+  const css=await fetch(base+"/admin/style.css");
+  assert.match(css.headers.get("content-type"),/^text\/css/);
+  const script=await fetch(base+"/admin/app.js");
+  assert.match(script.headers.get("content-type"),/^text\/javascript/);
+  const js=await script.text();
+  assert.ok(!/localStorage|sessionStorage|innerHTML/.test(js));
+  assert.equal((await fetch(base+"/admin/app.test.js")).status,404);
+  const auth=await fetch(base+"/v1/admin/overview",{headers:{authorization:"Bearer demo-test-admin"}});
+  assert.equal((await auth.json()).mode,"demo");
 });

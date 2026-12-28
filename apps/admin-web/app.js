@@ -1,100 +1,285 @@
-// 荣赫企业 Agent 内网管理台前端（T35）：零外部依赖、严格 CSP、对接 @rh/enterprise-server。
-export function buildAdminHeaders(adminToken) {
-  return {
-    "content-type": "application/json",
-    authorization: `Bearer ${adminToken.trim()}`,
-  };
+// 管理员令牌仅在本页内存中使用，禁止重定向或发往其他地址。
+export function buildAdminHeaders(token) {
+  return { "content-type":"application/json", authorization:"Bearer " + token.trim() };
 }
 
-export async function fetchOverview(baseUrl, adminToken) {
-  const res = await fetch(`${baseUrl}/v1/admin/overview`, {
-    headers: buildAdminHeaders(adminToken),
+async function request(base, token, path, payload) {
+  const url = new URL("/v1/admin/" + path, base);
+  if (typeof window !== "undefined" && url.origin !== window.location.origin) throw Error("仅允许访问当前企业服务");
+  const res = await fetch(url, {
+    method:payload ? "POST" : "GET", headers:buildAdminHeaders(token),
+    body:payload ? JSON.stringify(payload) : undefined, redirect:"error", cache:"no-store",
+    credentials:"omit", signal:AbortSignal.timeout(12_000),
   });
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
+  if (!res.ok) throw Error(data.error ?? "服务不可用，请刷新后核对操作记录");
   return data;
 }
 
-export async function fetchAudit(baseUrl, adminToken) {
-  const res = await fetch(`${baseUrl}/v1/admin/audit`, {
-    headers: buildAdminHeaders(adminToken),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-  return data;
-}
+export const fetchOverview = (base,token,offset=0) => request(base,token,"overview?offset="+offset);
+export const fetchAudit = (base,token,offset=0) => request(base,token,"audit?offset="+offset);
+export const revokeTarget = (base,token,payload) => request(base,token,"revoke",payload);
+export const setBudgetDbOnline = (base,token,online) => request(base,token,"budget-db-status",{online});
 
-export async function revokeTarget(baseUrl, adminToken, payload) {
-  const res = await fetch(`${baseUrl}/v1/admin/revoke`, {
-    method: "POST",
-    headers: buildAdminHeaders(adminToken),
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-  return data;
-}
-
-export async function setBudgetDbOnline(baseUrl, adminToken, online) {
-  const res = await fetch(`${baseUrl}/v1/admin/budget-db-status`, {
-    method: "POST",
-    headers: buildAdminHeaders(adminToken),
-    body: JSON.stringify({ online }),
-  });
-  const data = await res.json();
-  if (!res.ok) throw new Error(data.error ?? `HTTP ${res.status}`);
-  return data;
-}
+const names = {
+  "s-weekly":"工程周报", "s-recon":"收款核对", "s-minutes":"会议纪要",
+  list_local_files:"列出本地文件", read_template_summary:"读取模板摘要", inspect_table_header:"查看表头",
+  validate_office_result:"本地复核成果", plan_office:"本机模型规划（可选）",
+  "local-llama":"本地模型", "intranet-qwen":"内网模型",
+};
+const events = {
+  "auth.issued":"设备已登录", "auth.logout":"设备已退出", "admin.member":"保存成员绑定",
+  "admin.pair":"签发配对信息", "admin.revoke":"撤销授权", "admin.role":"调整岗位",
+  "admin.catalog":"变更技能版本", "admin.freeze":"冻结新请求", "admin.unfreeze":"恢复新请求",
+  "admin.resolve":"人工核对结算", "admin.quota":"调整试用额度", "request.denied":"拒绝请求",
+  "skills.download":"下载技能", "gateway.reserved":"预占额度", "gateway.settled":"完成结算",
+  "gateway.needs_review":"等待人工核对", "restore.replayed":"已恢复撤权流水",
+};
 
 if (typeof document !== "undefined") {
-  let budgetOnline = true;
-  const $ = (id) => document.getElementById(id);
-  const msg = (text, ok = false) => {
-    const el = $("msg");
-    el.className = ok ? "ok" : "err";
-    el.textContent = text;
+  const $ = id => document.getElementById(id);
+  const base = window.location.origin;
+  const elem = (tag,text,style) => {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (style) node.className = style;
+    return node;
+  };
+  const message = (text,error=false) => {
+    $("msg").className = error ? "notice error" : "notice";
+    $("msg").textContent = text;
+    $("msg").hidden = !text;
+  };
+  const shortTime = ts => new Date(ts).toLocaleString("zh-CN",{hour12:false});
+  const format = value => value.toLocaleString("zh-CN");
+  const modeName = data => data.mode === "trial" ? "持久试用 · "+data.storage : "内存演示 · 关停即清空";
+  let token="",overview,memberOffset=0,auditOffset=0,clearTimer,sessionTimer;
+  function clearPair() {
+    clearTimeout(clearTimer);
+    $("pair-panel").hidden = true;
+    $("pair-json").value = "";
+    $("public-key").textContent = "";
+    $("pair-label").textContent = "";
+  }
+  function forget() {
+    clearPair();
+    clearTimeout(sessionTimer);
+    token="";
+    $("admin-token").value="";
+    $("console").hidden=true;
+  }
+  function logout() { forget(); window.location.reload(); }
+  window.addEventListener("pagehide",forget);
+  window.addEventListener("pageshow",e=>{ if(e.persisted) logout(); });
+  $("logout").onclick=logout;
+  $("hide-pair").onclick=clearPair;
+  $("copy-pair").onclick=async()=>{
+    try {
+      await navigator.clipboard.writeText($("pair-json").value);
+      message("已复制本设备的一次性配对信息。");
+    } catch {
+      $("pair-json").select();
+      message("未获剪贴板权限，已选中内容，请手动复制。",true);
+    }
   };
 
-  async function refresh() {
-    const base = $("api-base").value.trim().replace(/\/$/, "");
-    const tok = $("admin-token").value;
-    try {
-      const [ov, au] = await Promise.all([fetchOverview(base, tok), fetchAudit(base, tok)]);
-      budgetOnline = ov.budget_db_online;
-      $("status-badge").textContent = `在线 · 撤销序列 #${ov.revocation_seq}`;
-      $("overview").textContent = JSON.stringify(ov, null, 2);
-      $("audit").textContent = JSON.stringify(au.logs, null, 2);
-      msg("已刷新最新受管状态", true);
-    } catch (err) {
-      $("status-badge").textContent = "鉴权失败或不可达";
-      msg(String(err));
-    }
+  function act(button, handler) {
+    return async event => {
+      event?.preventDefault();
+      if (button.disabled) return;
+      button.disabled=true;
+      message("");
+      try { await handler(); }
+      catch (err) { message(err.message || "请求未完成，请先刷新核对。",true); }
+      finally { button.disabled=false; }
+    };
   }
 
-  $("btn-load").addEventListener("click", () => void refresh());
-  $("btn-revoke").addEventListener("click", async () => {
-    const base = $("api-base").value.trim().replace(/\/$/, "");
-    const tok = $("admin-token").value;
-    try {
-      const r = await revokeTarget(base, tok, {
-        tenant_id: $("rev-tenant").value.trim(),
-        subject: $("rev-subject").value.trim() || undefined,
-        device_id: $("rev-device").value.trim() || undefined,
-      });
-      msg(`已执行撤权，新撤销序列 #${r.revocation_seq}`, true);
-      await refresh();
-    } catch (err) {
-      msg(String(err));
+  function button(text,handler,style) {
+    const b=elem("button",text,style);
+    b.type="button";
+    b.onclick=act(b,handler);
+    return b;
+  }
+  const post=(path,body)=>request(base,token,path,body);
+  const identity=row=>({tenant_id:overview.tenants[0].tenant_id,subject:row.subject,device_id:row.device_id});
+  const change=async(path,body,confirmation)=>{
+    if (confirmation && !window.confirm(confirmation)) return;
+    await post(path,body);
+    clearPair();
+    await refresh();
+    message("已保存，最新状态已载入。");
+  };
+  function pagination(container, offset, hasNext, load) {
+    const left=button("上一页",()=>load(offset-50));
+    const right=button("下一页",()=>load(offset+50));
+    left.disabled=offset===0;
+    right.disabled=!hasNext;
+    $(container).replaceChildren(left,elem("span","第 "+(offset/50+1)+" 页"),right);
+  }
+  function row(body,values) {
+    const tr=elem("tr");
+    for (const value of values) {
+      const cell=elem("td");
+      cell.append(value);
+      tr.append(cell);
     }
-  });
-  $("btn-freeze").addEventListener("click", async () => {
-    const base = $("api-base").value.trim().replace(/\/$/, "");
-    const tok = $("admin-token").value;
-    try {
-      await setBudgetDbOnline(base, tok, !budgetOnline);
-      await refresh();
-    } catch (err) {
-      msg(String(err));
+    $(body).append(tr);
+  }
+  function empty(body,columns,text) {
+    const tr=elem("tr"),cell=elem("td",text);
+    cell.colSpan=columns;
+    tr.append(cell);
+    $(body).append(tr);
+  }
+  async function pair(item) {
+    clearPair();
+    const data=await post("pair",identity(item));
+    const {tenant_id,subject,device_id,public_key_hex,pairing_code}=data;
+    $("pair-label").textContent=subject+" · "+device_id+"，有效至 "+shortTime(data.expires_at);
+    $("public-key").textContent=public_key_hex;
+    $("pair-json").value=JSON.stringify({tenant_id,subject,device_id,public_key_hex,pairing_code});
+    $("pair-panel").hidden=false;
+    clearTimer=setTimeout(clearPair,Math.max(0,data.expires_at-Date.now()));
+    $("copy-pair").focus();
+    await loadAudit(0);
+  }
+  function renderBindings(data) {
+    $("bindings").replaceChildren();
+    for (const item of data.bindings) {
+      const {subject,device_id,department,role,user_active,device_active}=item;
+      const actions=elem("div",null,"actions");
+      if (user_active && device_active) {
+        actions.append(button("生成配对",()=>pair(item)));
+        actions.append(button("停用设备",()=>change("revoke",{tenant_id:data.tenants[0].tenant_id,device_id},
+          "确认停用设备 "+device_id+"？该设备将无法配对，其他在线设备需要重新登录。"),"danger"));
+      } else {
+        actions.append(button("重新启用",()=>change("members",{...identity(item),department,role,reactivate:true},
+          "确认重新启用账号 "+subject+" 和设备 "+device_id+"？该账号下其他未停用设备也可申请配对。")));
+      }
+      if (user_active) actions.append(button("停用账号",()=>change("revoke",{tenant_id:data.tenants[0].tenant_id,subject},
+        "确认停用 "+subject+" 的全部设备？其他在线设备需要重新登录。"),"danger"));
+      row("bindings",[subject,department+" · "+role,device_id,!user_active?"账号停用":!device_active?"设备停用":"已启用",actions]);
     }
+    if (!data.bindings.length) empty("bindings",5,"暂无设备，请先保存成员和设备绑定。");
+    pagination("member-pages",memberOffset,data.devices>memberOffset+data.limit,async offset=>{
+      memberOffset=offset;
+      await refresh();
+    });
+  }
+
+  function renderRole({role,baseline,config}) {
+    const form=elem("form",null,"role");
+    form.append(elem("h3",role));
+    for(const [key,label] of [["allowed_tools","工具"],["allowed_skills","技能"],["allowed_models","模型"]]) {
+      const group=elem("fieldset");
+      group.append(elem("legend",label));
+      for(const id of baseline[key]) {
+        const option=elem("label"),input=elem("input");
+        input.type="checkbox"; input.name=key; input.value=id; input.checked=config[key].includes(id);
+        option.append(input,names[id] ?? id);group.append(option);
+      }
+      form.append(group);
+    }
+    const lease=elem("label","离线分钟"),mins=elem("input");
+    mins.type="number"; mins.min=0; mins.max=30; mins.value=config.offline_minutes; mins.required=true;
+    lease.append(mins);
+    const save=elem("button","保存岗位");
+    form.append(lease,save);
+    form.onsubmit=act(save,async()=>{
+      const data=new FormData(form);
+      const next={offline_minutes:mins.valueAsNumber};
+      for(const key of ["allowed_tools","allowed_skills","allowed_models"]) next[key]=data.getAll(key);
+      await change("role",{role,config:next},"确认调整"+role+"岗位？所有在线设备需要重新配对。");
+    });
+    $("roles").append(form);
+  }
+  function renderSkill(item) {
+    const block=elem("div",null,"skill"),label=elem("label","版本"),select=elem("select");
+    for(const version of item.versions) select.add(new Option(version,version,false,version===item.version));
+    label.append(select);
+    const update=paused=>change("catalog",{skill_id:item.skill_id,version:select.value,paused},
+      "确认将"+names[item.skill_id]+"切换到 "+select.value+" 并"+(paused?"暂停":"启用")+"？所有在线设备需要重新配对。");
+    block.append(elem("h3",names[item.skill_id]),elem("span",item.roles.join("、")+" · "+(item.paused?"暂停":"启用")),
+      elem("span",null,"spacer"),label,button("应用版本",()=>update(Boolean(item.paused))),
+      button(item.paused?"恢复":"暂停",()=>update(!item.paused),item.paused?"":"danger"));
+    $("skill-list").append(block);
+  }
+  function renderPending(item) {
+    const block=elem("div",null,"pending-row");
+    block.append(elem("h3",item.request_id+" · "+(item.status==="reserved"?"执行中":"待核对")),
+      elem("p",shortTime(item.ts)+" · 预占 "+item.reserve+" 分 · "+item.model),elem("code",item.payload_digest));
+    if (item.status==="needs_review") {
+      const form=elem("form",null,"fields"),proof=elem("input"),amount=elem("input");
+      amount.type="number"; amount.min=0; amount.max=item.reserve; amount.required=true;
+      proof.maxLength=100; proof.required=true;
+      const ref=elem("label","核对凭证编号"),cost=elem("label","确认结算（分）"),submit=elem("button","确认结算");
+      ref.append(proof); cost.append(amount); form.append(ref,cost,submit);
+      form.onsubmit=act(submit,()=>change("resolve",{
+        request_id:item.request_id,payload_digest:item.payload_digest,
+        settled_cents:amount.valueAsNumber,evidence_id:proof.value.trim(),
+      },"确认已核对上游记录，按 "+amount.value+" 分结算？操作完成后不可重复结算。"));
+      block.append(form);
+    }
+    $("pending").append(block);
+  }
+
+  async function loadAudit(offset) {
+    const data=await fetchAudit(base,token,offset);
+    auditOffset=offset;
+    $("audit").replaceChildren();
+    for(const item of data.logs) row("audit",[String(item.id),shortTime(item.ts),events[item.event] ?? item.event,item.ref || "—"]);
+    if (!data.logs.length) empty("audit",4,"本页暂无操作记录。");
+    pagination("audit-pages",offset,data.logs.length===data.limit,loadAudit);
+  }
+  async function refresh() {
+    const [data]=await Promise.all([fetchOverview(base,token,memberOffset),loadAudit(auditOffset)]);
+    overview=data;
+    const company=data.tenants[0];
+    $("mode").textContent=modeName(data);
+    $("tenant").textContent=company.tenant_id;
+    const route={loopback:"本机模型已配置",simulated:"模拟模型",unconfigured:"未配置模型"}[data.model_route];
+    $("status-badge").textContent="策略序号 "+data.revocation_seq+" · "+route+" · "+(data.budget_db_online?"允许新请求":"新请求冻结");
+    $("member-count").textContent=data.users+" / "+data.devices;
+    $("skill-count").textContent=data.catalog_count;
+    $("remaining").textContent=format(company.budget_remaining_cents);
+    $("holds").textContent=data.ledger_count-data.settlements;
+    renderBindings(data);
+    $("roles").replaceChildren(); data.roles.forEach(renderRole);
+    $("skill-list").replaceChildren(); data.catalog.forEach(renderSkill);
+    $("budget-state").textContent=data.budget_db_online?"新请求已开放":"新请求已冻结";
+    $("freeze").textContent=data.budget_db_online?"冻结新请求":"恢复新请求";
+    $("amount").value=company.quota_cents;
+    $("costs").textContent="已结算 "+format(data.spent_cents)+" 分，预占 "+format(data.reserved_cents)+" 分。仅计算试用额度，不产生实际费用。";
+    $("pending").replaceChildren(); data.pending.forEach(renderPending);
+    if (!data.pending.length) $("pending").append(elem("p","暂无待结算请求。"));
+  }
+  $("login").onsubmit=act($("login").querySelector("button"),async()=>{
+    token=$("admin-token").value.trim(); $("admin-token").value="";
+    try { await refresh(); } catch(err) { token=""; throw err; }
+    $("access").hidden=true; $("console").hidden=false; $("logout").hidden=false;
+    sessionTimer=setTimeout(logout,30*60_000);
+    $("refresh").focus();
   });
+  $("member").onsubmit=act($("member").querySelector("button"),async()=>{
+    const item=Object.fromEntries(new FormData($("member")));
+    await change("members",{...identity(item),role:item.role,department:item.department},
+      "确认保存 "+item.subject+" 的设备和岗位？同一成员其他设备的岗位会同步调整，在线设备需重新配对。");
+  });
+  $("quota").onsubmit=act($("quota").querySelector("button"),()=>change("quota",{quota_cents:$("amount").valueAsNumber},
+    "确认将总试用额度调整为 "+$("amount").value+" 分？"));
+  $("freeze").onclick=act($("freeze"),()=>change("budget-db-status",{online:!overview.budget_db_online},
+    overview.budget_db_online?"确认冻结新请求？已发送的请求仍将完成结算。":"确认已核对数据，恢复新请求？"));
+  $("refresh").onclick=act($("refresh"),async()=>{clearPair();await refresh();message("数据已更新。");});
+  for(const n of document.querySelectorAll("nav button")) n.onclick=()=>{
+    clearPair();message("");
+    for(const b of document.querySelectorAll("nav button")) {
+      if (b===n) b.setAttribute("aria-current","page"); else b.removeAttribute("aria-current");
+      $(b.dataset.view).hidden=b!==n;
+    }
+  };
+  fetch("/health",{signal:AbortSignal.timeout(5000),redirect:"error"}).then(async r=>{
+    if (!r.ok) throw Error();
+    $("mode").textContent=modeName(await r.json());
+  }).catch(()=>{ $("mode").textContent="服务暂不可用"; });
 }

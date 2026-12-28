@@ -10,6 +10,7 @@ import {
 
 async function startTestServer() {
   const ctx = createEnterpriseServer({
+    mode: "demo",
     masterKey: "SUPER-SECRET-MASTER-KEY-DO-NOT-LEAK",
     adminToken: "admin-secret-token-for-test",
   });

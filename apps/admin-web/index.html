@@ -1,62 +1,101 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:8787 http://localhost:8787; object-src 'none'; frame-ancestors 'none'" />
-    <title>荣赫企业 Agent · 内网管理台</title>
-    <style>
-      body { font-family: -apple-system, "Microsoft YaHei", sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
-      header { background: #0f172a; color: #fff; padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; }
-      main { max-width: 1080px; margin: 24px auto; padding: 0 16px; display: grid; gap: 16px; }
-      .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px 20px; }
-      .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-      input, button { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 13px; }
-      button { background: #0f172a; color: #fff; border: none; cursor: pointer; }
-      button.secondary { background: #e2e8f0; color: #0f172a; }
-      pre { background: #f1f5f9; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 280px; }
-      .err { color: #dc2626; font-size: 13px; }
-      .ok { color: #059669; font-size: 13px; }
-      table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
-      th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; }
-    </style>
-  </head>
-  <body>
-    <header>
-      <strong>荣赫企业 Agent · 内网管理台（T35）</strong>
-      <span id="status-badge">未连接</span>
-    </header>
-    <main>
-      <section class="card">
-        <div class="row">
-          <input id="api-base" value="http://127.0.0.1:8787" style="width: 220px" placeholder="服务地址" />
-          <input id="admin-token" type="password" style="width: 300px" placeholder="管理员令牌（ADMIN_TOKEN）" />
-          <button id="btn-load">加载总览与审计</button>
-          <button id="btn-freeze" class="secondary">切换额度库冻结</button>
-        </div>
-        <p id="msg" class="err"></p>
-      </section>
-
-      <section class="card">
-        <h3>核心指标与受信 Ed25519 公钥</h3>
-        <pre id="overview">点击“加载总览与审计”拉取真实服务状态…</pre>
-      </section>
-
-      <section class="card">
-        <h3>撤权与停用账号/设备（T31/T32）</h3>
-        <div class="row">
-          <input id="rev-tenant" value="ronghe-demo" placeholder="企业 tenant_id" />
-          <input id="rev-subject" placeholder="账号 subject（可选）" />
-          <input id="rev-device" placeholder="设备 device_id（可选）" />
-          <button id="btn-revoke">立即撤权并递增序列</button>
-        </div>
-      </section>
-
-      <section class="card">
-        <h3>脱敏审计日志（严禁输出总密钥/原始凭证/禁用标记）</h3>
-        <pre id="audit">暂无日志</pre>
-      </section>
-    </main>
-    <script type="module" src="./app.js"></script>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>企业管理台 · 荣赫智能</title>
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap row">
+    <span class="mark" aria-hidden="true">荣</span><strong>荣赫智能</strong><span class="rule">企业管理台</span>
+    <span class="spacer"></span>
+    <span id="mode">正在确认服务</span>
+    <button id="logout" class="quiet" hidden>退出管理</button>
+  </div>
+</header>
+<main class="wrap">
+  <div id="msg" class="notice" role="status" aria-live="polite" hidden></div>
+  <section id="access">
+    <form id="login" autocomplete="off">
+      <h1>管理员登录</h1>
+      <p>在当前企业服务中管理成员、岗位、技能和试用额度。</p>
+      <label>管理员令牌<input id="admin-token" type="password" autocomplete="off" required maxlength="256" spellcheck="false"></label>
+      <button class="primary">进入管理台</button>
+      <small>凭证仅在当前页面使用。关闭页面或退出管理后需重新登录。</small>
+    </form>
+  </section>
+  <div id="console" hidden>
+    <div class="row title">
+      <div><h1 id="tenant"></h1><p id="status-badge"></p></div>
+      <button id="refresh">刷新数据</button>
+    </div>
+    <dl class="metrics">
+      <div><dt>成员 / 设备</dt><dd id="member-count"></dd></div>
+      <div><dt>启用技能</dt><dd id="skill-count"></dd></div>
+      <div><dt>剩余试用额度（分）</dt><dd id="remaining"></dd></div>
+      <div><dt>待结算请求</dt><dd id="holds"></dd></div>
+    </dl>
+    <nav aria-label="管理模块">
+      <button data-view="people" aria-current="page">成员与设备</button>
+      <button data-view="permission">岗位与技能</button>
+      <button data-view="budget">额度与查单</button>
+      <button data-view="events">操作记录</button>
+    </nav>
+    <section id="people">
+      <h2>绑定账号和设备</h2>
+      <p>先建立绑定，再为该设备生成一次性配对信息。成员或岗位变更后，已登录的设备需重新配对。</p>
+      <form id="member" class="fields" autocomplete="off">
+        <label>成员编号<input name="subject" placeholder="例如 staff-01" maxlength="100" required></label>
+        <label>部门<input name="department" placeholder="例如 工程一组" maxlength="48" required></label>
+        <label>岗位<select name="role"><option>工程</option><option>财务</option></select></label>
+        <label>设备编号<input name="device_id" placeholder="例如 desk-01" maxlength="100" required></label>
+        <button class="primary">保存绑定</button>
+      </form>
+      <div id="pair-panel" hidden>
+        <div class="row"><h3 id="pair-label"></h3><button id="hide-pair">收起并清除</button></div>
+        <p>通过受信渠道交给对应成员，粘贴到桌面端企业配对栏。仅能使用一次，请及时清除剪贴板。</p>
+        <label>企业签名公钥<code id="public-key"></code></label>
+        <label>设备配对信息<textarea id="pair-json" readonly rows="4" spellcheck="false"></textarea></label>
+        <button id="copy-pair" class="primary">复制配对信息</button>
+      </div>
+      <div class="row divider"><h2>设备清单</h2><div id="member-pages" class="actions"></div></div>
+      <div class="table"><table>
+        <thead><tr><th>成员</th><th>部门与岗位</th><th>设备</th><th>授权状态</th><th>操作</th></tr></thead>
+        <tbody id="bindings"></tbody>
+      </table></div>
+    </section>
+    <section id="permission" hidden>
+      <h2>岗位权限</h2>
+      <p>仅可选择该岗位基准范围内的工具与技能。保存后所有设备需要重新配对。</p>
+      <div id="roles"></div>
+      <h2 class="divider">技能版本</h2>
+      <p>仅分发经企业签名的版本。暂停后，在线设备无法继续下载或通过网关调用该技能。</p>
+      <div id="skill-list"></div>
+    </section>
+    <section id="budget" hidden>
+      <div class="row"><h2 id="budget-state"></h2><button id="freeze"></button></div>
+      <p id="costs"></p>
+      <form id="quota" class="fields">
+        <label>试用总额度（虚拟分）<input id="amount" type="number" min="0" step="1" max="1000000000" required></label>
+        <button>调整额度</button>
+      </form>
+      <h2 class="divider">待结算请求</h2>
+      <p>仅显示最早的 100 笔。上游返回不明时，先核对执行记录和原请求摘要。确认未执行可结算为 0 分。</p>
+      <div id="pending"></div>
+    </section>
+    <section id="events" hidden>
+      <div class="row"><h2>操作记录</h2><div id="audit-pages" class="actions"></div></div>
+      <p>仅显示事件、时间和关联标识摘要，便于核对授权变更和结算过程。</p>
+      <div class="table"><table>
+        <thead><tr><th>流水号</th><th>时间</th><th>操作</th><th>关联摘要 / 状态</th></tr></thead>
+        <tbody id="audit"></tbody>
+      </table></div>
+    </section>
+  </div>
+</main>
+<noscript>请启用浏览器脚本后使用企业管理台。</noscript>
+</body>
 </html>

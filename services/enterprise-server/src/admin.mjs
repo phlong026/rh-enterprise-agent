@@ -1,0 +1,124 @@
+import { audit, changePolicy } from "./database.mjs";
+import { check, identifier, defaults, baseline, restrictRole } from "./contract.mjs";
+import { roleConfig, fingerprint } from "./access.mjs";
+import { resolvePending } from "./billing.mjs";
+
+function page(url) {
+  const offset = Number(url.searchParams.get("offset") ?? 0);
+  const limit = Number(url.searchParams.get("limit") ?? 50);
+  check(Number.isSafeInteger(offset) && offset >= 0 && offset <= 1_000_000 &&
+    Number.isSafeInteger(limit) && limit >= 1 && limit <= 100, 400, "分页参数无效");
+  return { offset, limit };
+}
+
+async function overview(tx, url, state) {
+  const { mode, tenantId, packs, upstream, keypair } = state;
+  const { offset, limit } = page(url);
+  const register = await tx.one("SELECT * FROM journal.rh_register WHERE id=1");
+  const stats = await tx.one("SELECT COUNT(*) AS total, COUNT(cost) AS settlements, COALESCE(SUM(cost),0) AS spent, COALESCE(SUM(CASE WHEN cost IS NULL THEN reserve ELSE 0 END),0) AS held FROM journal.rh_ledger");
+  const pending = await tx.all("SELECT request_id,model,payload_digest,reserve,ts,status FROM journal.rh_ledger WHERE cost IS NULL ORDER BY ts,request_id LIMIT 100");
+  const bindings = await tx.all("SELECT u.subject,u.role,u.department,u.active AS user_active,d.device_id,d.active AS device_active FROM rh_users u JOIN rh_devices d ON d.subject=u.subject ORDER BY u.subject,d.device_id LIMIT ? OFFSET ?", limit, offset);
+  const counts = await tx.one("SELECT (SELECT COUNT(*) FROM rh_users) AS users, COUNT(*) AS devices FROM rh_devices");
+  const selections = await tx.all("SELECT * FROM rh_catalog");
+  const catalog = [];
+  for (const { entry } of packs) {
+    if (mode === "demo" && entry.skill_id === "s-minutes") continue;
+    const known = catalog.find(item => item.skill_id === entry.skill_id);
+    if (known) { known.versions.push(entry.version); continue; }
+    const current = selections.find(row => row.skill_id === entry.skill_id);
+    catalog.push({ skill_id:entry.skill_id, roles:entry.roles, versions:[entry.version],
+      version:current?.version ?? entry.version, paused:Boolean(current?.paused) });
+  }
+  const roles = [];
+  for (const role of ["工程", "财务"]) {
+    roles.push({ role, baseline:baseline(role), config:await roleConfig(tx, role) });
+  }
+  return {
+    mode, storage:tx.name, public_key_hex:keypair.publicKeyHex,
+    model_route:mode === "demo" ? "simulated" : upstream ? "loopback" : "unconfigured",
+    revocation_seq:register.seq, budget_db_online:Boolean(register.online),
+    tenants:[{tenant_id:tenantId, budget_remaining_cents:register.remaining, quota_cents:register.quota}],
+    users:counts.users, devices:counts.devices, bindings, offset, limit, roles, catalog,
+    catalog_count:catalog.filter(item => !item.paused).length, ledger_count:stats.total,
+    settlements:stats.settlements, spent_cents:stats.spent, reserved_cents:stats.held, pending,
+  };
+}
+
+async function member(tx, body) {
+  const { role, department } = body;
+  defaults(role);
+  const subject = identifier(body.subject);
+  const device_id = identifier(body.device_id);
+  check(typeof department === "string" && /^[\p{L}\p{N} _-]{1,48}$/u.test(department) && department.trim(), 400, "请填写部门名称");
+  const device = await tx.one("SELECT * FROM rh_devices WHERE device_id=?", device_id);
+  const user = await tx.one("SELECT active FROM rh_users WHERE subject=?", subject);
+  check(!device || device.subject === subject, 409, "设备已归属其他账号");
+  check(body.reactivate === true || (user?.active !== 0 && device?.active !== 0), 409, "请明确确认重新启用已撤权账号或设备");
+  return { subject, device_id, role, department:department.trim() };
+}
+
+async function revoke(tx, body) {
+  const target = {};
+  if (body.subject !== undefined) {
+    target.subject = identifier(body.subject);
+    check(await tx.one("SELECT subject FROM rh_users WHERE subject=?", target.subject), 404, "未找到账号");
+  }
+  if (body.device_id !== undefined) {
+    target.device_id = identifier(body.device_id);
+    const row = await tx.one("SELECT subject FROM rh_devices WHERE device_id=?", target.device_id);
+    check(row && (!target.subject || row.subject === target.subject), 404, "未找到对应设备");
+  }
+  check(target.subject || target.device_id, 400, "请先指定账号或设备");
+  return target;
+}
+
+export async function handleAdmin(tx, route, url, body, state) {
+  const { tenantId, access, now, packs } = state;
+  const update = async (kind, data, ref) => {
+    const revocation_seq = await changePolicy(tx, kind, data, now());
+    await audit(tx, now(), "admin." + kind, fingerprint(ref));
+    return { ok:true, revocation_seq };
+  };
+  if (body.tenant_id !== undefined) check(body.tenant_id === tenantId, 403, "企业不匹配");
+  switch (route) {
+    case "GET /v1/admin/overview": return overview(tx, url, state);
+    case "GET /v1/admin/audit": {
+      const { offset, limit } = page(url);
+      const logs = await tx.all("SELECT * FROM journal.rh_audit ORDER BY id DESC LIMIT ? OFFSET ?", limit, offset);
+      return { logs, offset, limit };
+    }
+    case "POST /v1/admin/members":
+      check(body.tenant_id === tenantId, 403, "请指定当前企业");
+      return update("member", await member(tx, body), body.subject);
+    case "POST /v1/admin/revoke":
+      check(body.tenant_id === tenantId, 403, "请指定当前企业");
+      return update("revoke", await revoke(tx, body), body.subject ?? body.device_id);
+    case "POST /v1/admin/pair": return access.pair(tx, body);
+    case "POST /v1/admin/role":
+      return update("role", {role:body.role, config:restrictRole(body.role, body.config)}, body.role);
+    case "POST /v1/admin/catalog": {
+      const {skill_id, version, paused} = body;
+      check(typeof paused === "boolean", 400, "请明确是否暂停");
+      check(packs.some(p => p.entry.skill_id === skill_id && p.entry.version === version), 404, "未找到获准的技能版本");
+      return update("catalog", {skill_id, version, paused}, skill_id);
+    }
+    case "POST /v1/admin/quota": {
+      const quota = body.quota_cents;
+      const row = await tx.one("SELECT quota,remaining FROM journal.rh_register WHERE id=1");
+      check(Number.isSafeInteger(quota) && quota >= row.quota - row.remaining && quota <= 1_000_000_000,
+        400, "试用总额度须覆盖已结算及在途预占");
+      await tx.run("UPDATE journal.rh_register SET quota=?,remaining=? WHERE id=1", quota, quota - row.quota + row.remaining);
+      await audit(tx, now(), "admin.quota");
+      return { quota_cents:quota };
+    }
+    case "POST /v1/admin/budget-db-status": {
+      check(typeof body.online === "boolean", 400, "请明确冻结状态");
+      await tx.run("UPDATE journal.rh_register SET online=? WHERE id=1", Number(body.online));
+      await audit(tx, now(), body.online ? "admin.unfreeze" : "admin.freeze");
+      return { ok:true, budget_db_online:body.online };
+    }
+    case "POST /v1/admin/resolve":
+      return resolvePending(tx, body, now());
+    default: check(false, 404, "未找到管理操作");
+  }
+}
