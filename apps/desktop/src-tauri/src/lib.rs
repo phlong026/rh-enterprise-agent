@@ -31,6 +31,7 @@ mod settings;
 mod signoff;
 mod sheet_review;
 mod sidecar;
+mod scheduler;
 mod skills;
 mod source_isolation;
 mod store;
