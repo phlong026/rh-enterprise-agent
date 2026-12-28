@@ -27,6 +27,7 @@ jobs:
       - run: pnpm --filter @rh/desktop build
       - run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs scripts/enterprise-kit/build.test.mjs scripts/probe-local-model/protocol.test.mjs
       - run: python3 -B -m unittest discover -s scripts/check-installed -p 'test_installed.py'
+      - run: python3 -B -m unittest discover -s scripts/macos -p 'test_package_trial.py'
 
   rust:
     name: Windows 宿主、安装与交付物核验
