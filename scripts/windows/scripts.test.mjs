@@ -158,3 +158,11 @@ test("安装验收在应用仍完整时复核运行中工具中断并上传独�
   }
   assert.ok(load("../../.github/workflows/ci.yml").includes("dist/interruption.json"));
 });
+
+test("安装自检在读取成果前核对重复单号、五种异常表格及零发布意图",()=>{
+  const script=load("Test-Trial.ps1");
+  const block=script.slice(script.indexOf("$report.negative_cases"),script.indexOf("$artifacts = Join-Path"));
+  for(const field of ["negative_evidence","publish_intents","can_finalize","net_difference_cents","needs_review","flow_rows","ledger_rows","group_status","3,5","E1:金额:1","E2:币种:3","E3:单据号:2","E4:金额:2","E5:日期:2"]){
+    assert.ok(block.includes(field),field);
+  }
+});

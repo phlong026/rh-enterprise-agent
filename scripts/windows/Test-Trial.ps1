@@ -95,6 +95,28 @@ if ($report.verified -isnot [bool] -or -not $report.verified -or $report.negativ
     @($report.artifacts).Count -ne 3 -or $report.architecture -ne 'x86_64' -or $report.os -ne 'windows') {
     throw '应用验收报告的平台、状态或数量不符。'
 }
+$cases = @($report.negative_evidence)
+if ($cases.Count -ne 6) { throw '验收报告缺少逐项异常证据。' }
+foreach ($evidence in $cases) {
+    if ($evidence.can_finalize -isnot [bool] -or $evidence.can_finalize -or
+        $null -eq $evidence.publish_intents -or $evidence.publish_intents -ne 0) {
+        throw '异常任务不可定稿，也不能产生发布意图。'
+    }
+}
+$duplicate = $cases[0]
+if ($duplicate.case -cne 'B' -or $duplicate.status -cne 'review' -or
+    $duplicate.needs_review -isnot [bool] -or -not $duplicate.needs_review -or
+    $null -ne $duplicate.net_difference_cents -or $duplicate.group_status -cne 'needs_review' -or
+    ($duplicate.flow_rows -join ',') -cne '3,5' -or ($duplicate.ledger_rows -join ',') -cne '3') {
+    throw '重复单号未保留准确来源行，或错误给出了确认净差。'
+}
+$expectedErrors = @('E1:金额:1','E2:币种:3','E3:单据号:2','E4:金额:2','E5:日期:2')
+for ($index = 0; $index -lt $expectedErrors.Count; $index++) {
+    $bad = $cases[$index + 1]
+    if ($bad.status -cne 'failed' -or (@($bad.case,$bad.column,$bad.row) -join ':') -cne $expectedErrors[$index]) {
+        throw '异常表格未能定位到预期行和字段。'
+    }
+}
 $artifacts = Join-Path $proofRoot 'com.ronghe.enterprise-agent\artifacts'
 $expected = @{recon='荣赫试用-A.xlsx'; weekly='荣赫试用-C.pptx'; minutes='荣赫试用-D.docx'}
 foreach ($row in $report.artifacts) {

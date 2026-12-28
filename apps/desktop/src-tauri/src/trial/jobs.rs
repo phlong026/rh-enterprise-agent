@@ -20,6 +20,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 pub(super) mod installed;
+mod negative;
 pub(super) mod preparation;
 mod progress;
 pub(crate) use progress::observe_changes;
@@ -1284,13 +1285,13 @@ pub(super) fn smoke_business(
         println!("TRIAL_SMOKE {report}");
         outcomes.push(report);
     }
-    for bad in ["B", "E1", "E2", "E3", "E4", "E5"] {
+    for bad in negative::CASES {
         let sources = rt
             .sample_files(bad)?
             .into_iter()
             .map(Source::open)
             .collect::<Result<Vec<_>, _>>()?;
-        let j = create(
+        create(
             root,
             rt,
             NewJob {
@@ -1306,16 +1307,13 @@ pub(super) fn smoke_business(
             },
             sources,
         )?;
-        if j.can_finalize
-            || (bad == "B" && j.preview["needs_review"] != true)
-            || (bad != "B" && j.head.status != "failed")
-        {
-            return Err(format!("异常样例 {bad} 错误放行"));
-        }
     }
-    Ok(
-        json!({"artifacts":outcomes,"negative_cases":6,"verified":true,"architecture":std::env::consts::ARCH,"os":std::env::consts::OS}),
-    )
+    let negative_evidence = negative::collect(&open(root)?.conn, rt)?;
+    Ok(json!({
+        "artifacts":outcomes, "negative_cases":negative_evidence.len(),
+        "negative_evidence":negative_evidence, "verified":true,
+        "architecture":std::env::consts::ARCH,"os":std::env::consts::OS
+    }))
 }
 
 fn photos(root: &Path, id: &str, revision: u32, sha: &str) -> Result<Vec<String>, String> {

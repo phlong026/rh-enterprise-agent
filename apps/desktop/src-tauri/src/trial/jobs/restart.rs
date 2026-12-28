@@ -102,7 +102,7 @@ pub(in crate::trial) fn verify(
     let rows = report["artifacts"].as_array().ok_or(BAD)?;
     if rows.len() != 3
         || report["verified"] != true
-        || report["negative_cases"] != 6
+        || report["negative_cases"] != negative::CASES.len()
         || report["architecture"] != std::env::consts::ARCH
         || report["os"] != std::env::consts::OS
     {
@@ -113,6 +113,10 @@ pub(in crate::trial) fn verify(
     let artifacts = root.join("artifacts");
     ordinary(&artifacts, true)?;
     let db = history(&root)?;
+    let negative = negative::collect(&db, rt).map_err(|_| BAD)?;
+    if report["negative_evidence"] != Value::Array(negative) {
+        return Err(BAD.into());
+    }
     let count: i64 = db
         .query_row("SELECT COUNT(*) FROM recovery_intents", [], |row| {
             row.get(0)

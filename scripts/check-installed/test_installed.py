@@ -78,6 +78,13 @@ class InstalledTests(unittest.TestCase):
         self.out.mkdir(parents=True)
         self.report = {"os": "macos", "architecture": "aarch64", "verified": True,
                        "negative_cases": 6, "artifacts": []}
+        self.report["negative_evidence"] = [
+            dict(case="B", status="review", can_finalize=False, publish_intents=0, needs_review=True,
+                 net_difference_cents=None, group_status="needs_review", flow_rows=[3, 5], ledger_rows=[3]),
+            *(dict(case=f"E{i}", status="failed", can_finalize=False, publish_intents=0, column=column, row=row)
+              for i, (column, row) in enumerate([("金额", 1), ("币种", 3), ("单据号", 2),
+                                                  ("金额", 2), ("日期", 2)], start=1)),
+        ]
         for i, (kind, name) in enumerate(qa.FILES.items()):
             file = self.out / name
             simple_archive(file, kind)
@@ -113,6 +120,42 @@ class InstalledTests(unittest.TestCase):
         changed["artifacts"][2]["receipt"] = changed["artifacts"][0]["receipt"]
         with self.assertRaises(qa.Failure):
             self.check(changed)
+
+    def test_both_platforms_require_each_negative_case_not_only_the_total(self):
+        for platform, arch in (("macos", "aarch64"), ("windows", "x86_64")):
+            report = dict(self.report, os=platform, architecture=arch)
+            for evidence in [report["negative_evidence"], None, [], report["negative_evidence"][:-1],
+                             [report["negative_evidence"][0]] * 6, report["negative_evidence"][::-1]]:
+                with self.subTest(platform=platform, evidence=evidence):
+                    altered = dict(report, negative_evidence=evidence)
+                    if evidence is None:
+                        del altered["negative_evidence"]
+                    (self.proof / "report.json").write_text(json.dumps(altered), encoding="utf8")
+                    if evidence is report["negative_evidence"]:
+                        self.assertEqual(set(qa.verify_report(self.proof, platform, arch)), set(qa.FILES))
+                    else:
+                        with self.assertRaises(qa.Failure):
+                            qa.verify_report(self.proof, platform, arch)
+
+    def test_negative_evidence_rejects_wrong_fields_types_and_unredacted_values(self):
+        for i, key, value in [
+            (0, "status", "failed"), (0, "needs_review", 1), (0, "net_difference_cents", 0),
+            (0, "flow_rows", [5, 3]), (0, "ledger_rows", [3.0]), (0, "group_status", "matched"),
+            (1, "row", True), (1, "column", "币种"), (2, "row", 2), (3, "column", "金额"),
+            (4, "row", 1), (5, "row", 3), (5, "status", "review"), (3, "error", "不应归档"),
+        ] + [(i, field, wrong) for i in range(6) for field, wrong in [
+            ("publish_intents", False), ("publish_intents", 1), ("can_finalize", True), ("can_finalize", 0),
+        ]]:
+            changed = copy.deepcopy(self.report)
+            changed["negative_evidence"][i][key] = value
+            with self.subTest(i=i, key=key, value=value), self.assertRaises(qa.Failure):
+                self.check(changed)
+        changed = copy.deepcopy(self.report)
+        del changed["negative_evidence"][0]["net_difference_cents"]
+        with self.assertRaises(qa.Failure):
+            self.check(changed)
+        with self.assertRaises(qa.Failure):
+            self.check(dict(self.report, negative_cases=6.0))
 
     def test_fails_if_hash_matches_wrong_document_or_invalid_xml(self):
         for row in self.report["artifacts"]:

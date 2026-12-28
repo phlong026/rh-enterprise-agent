@@ -218,12 +218,33 @@ def verify_batch(row):
             "审核清单不完整或未确认")
 
 
+def verify_negative_cases(report):
+    """按合成资料说明逐项复算验收条件，禁止归档原始错误或业务字段。"""
+    expected = [
+        {"case": "B", "status": "review", "can_finalize": False, "publish_intents": 0,
+         "needs_review": True, "net_difference_cents": None, "group_status": "needs_review",
+         "flow_rows": [3, 5], "ledger_rows": [3]},
+    ]
+    for case, column, row in (("E1", "金额", 1), ("E2", "币种", 3), ("E3", "单据号", 2),
+                              ("E4", "金额", 2), ("E5", "日期", 2)):
+        expected.append({"case": case, "status": "failed", "can_finalize": False,
+                         "publish_intents": 0, "column": column, "row": row})
+    count, actual = report.get("negative_cases"), report.get("negative_evidence")
+    require(type(count) is int and isinstance(actual, list) and count == len(actual) == len(expected),
+            "异常样例数量或逐项证据缺失")
+    for evidence, reference in zip(actual, expected):
+        # Python 原生相等判断把 True、1 和 1.0 视为相同，验收要求 JSON 类型也相同。
+        require(json.dumps(evidence, sort_keys=True) == json.dumps(reference, sort_keys=True),
+                f"异常样例 {reference['case']} 的状态、来源行、列名或发布记录不符")
+
+
 def verify_report(proof, platform, arch, workflow=False, bindings=None):
     report = read_object(checked_file(proof, "report.json"))
     rows = report.get("artifacts")
     require(report.get("verified") is True and report.get("os") == platform
-            and report.get("architecture") == arch and report.get("negative_cases") == 6
+            and report.get("architecture") == arch
             and isinstance(rows, list) and len(rows) == len(FILES), "自检平台、状态或样例数量不符")
+    verify_negative_cases(report)
     results, receipts = {}, set()
     for row in rows:
         require(isinstance(row, dict), "成果记录无效")
@@ -310,7 +331,9 @@ def restart_snapshot(proof):
 def check_restart(command, work, env, first, proof):
     before = restart_snapshot(proof)
     require(before["report.json"][0] == first["report_sha256"], "首轮报告摘要已变动")
-    receipts = restart_receipts(read_object(proof / "report.json"))
+    report = read_object(proof / "report.json")
+    verify_negative_cases(report)
+    receipts = restart_receipts(report)
     arg = "--trial-recheck=" + str(first["pid"])
     require(supervisor.is_recheck(arg) and proof == Path(env["TMPDIR"]) / ("Ronghe-Trial-Check-" + str(first["pid"])),
             "重启目录与首次启动不匹配")
