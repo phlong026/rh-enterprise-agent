@@ -244,6 +244,7 @@ pub fn import(
             "同名不同摘要的版本已存在: {skill_id}；请先停用旧版或更换版本号"
         )));
     }
+    fs::create_dir_all(skills_root).map_err(|e| PackError::Reject(format!("安装目录创建失败: {e}")))?;
     fs::rename(&staged, &install_dir).map_err(|e| PackError::Reject(format!("安装失败: {e}")))?;
 
     // 失败回滚：删除已安装目录（暂存已不存在）
@@ -273,7 +274,7 @@ pub fn import(
         version: plan.version,
         digest: plan.digest,
         state: "installed".into(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -296,8 +297,10 @@ mod tests {
 
     fn setup_env() -> (tempfile::TempDir, Store, PathBuf, PathBuf) {
         let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("skills");
+        let staging = root.path().join("tmp-staging");
         let store = Store::open(root.path(), "local", "default").unwrap();
-        (root, store, root.path().join("skills"), root.path().join("tmp-staging"))
+        (root, store, skills, staging)
     }
 
     #[test]
@@ -327,7 +330,7 @@ mod tests {
     #[test]
     fn ac11b_越界路径链接膨胀缺模板逐个拒绝且目录外零写入() {
         let (_root, store, skills, staging) = setup_env();
-        let before = fs::read_dir(&skills).unwrap().count();
+        let before = fs::read_dir(&skills).map(|d| d.count()).unwrap_or(0);
 
         // 越界路径
         for evil in ["../escape.xlsx", "/abs/path", "a/../../b", "C:\\temp\\x"] {
@@ -345,7 +348,8 @@ mod tests {
         assert!(import(&store, &skills, &staging, &no_md, MAX_TEMPLATE_BYTES).is_err());
 
         // 全部拒绝后：目录外零写入（skills 目录仍为空、无残留暂存）
-        assert_eq!(fs::read_dir(&skills).unwrap().count(), before);
+        let after = fs::read_dir(&skills).map(|d| d.count()).unwrap_or(0);
+        assert_eq!(after, before);
         assert!(!staging.exists() || fs::read_dir(&staging).unwrap().count() == 0);
     }
 

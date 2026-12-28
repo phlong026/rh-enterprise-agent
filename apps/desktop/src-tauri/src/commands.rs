@@ -393,6 +393,61 @@ pub fn sign_out(app: tauri::AppHandle) -> Result<crate::settings::UsageSettings,
     crate::settings::sign_out(&store)
 }
 
+// ---- 技能包离线导入（R11 / T11）----
+
+/// 导入请求条目（JSON 反序列化）：path + kind("file"/"link") + content_b64。
+#[derive(serde::Deserialize)]
+pub struct PackEntryDto {
+    pub path: String,
+    pub kind: String,
+    #[serde(default)]
+    pub content_b64: String,
+    #[serde(default)]
+    pub link_target: String,
+}
+
+fn parse_entries(dtos: Vec<PackEntryDto>) -> Result<Vec<crate::skillpack::PackEntry>, String> {
+    use base64::Engine;
+    let engine = base64::engine::general_purpose::STANDARD;
+    dtos.into_iter()
+        .map(|d| {
+            let kind = match d.kind.as_str() {
+                "file" => {
+                    let bytes = engine
+                        .decode(d.content_b64.as_bytes())
+                        .map_err(|e| format!("base64 解码失败（{}）: {e}", d.path))?;
+                    crate::skillpack::EntryKind::File(bytes)
+                }
+                "link" => crate::skillpack::EntryKind::Link(d.link_target),
+                other => return Err(format!("未知条目类型: {other}")),
+            };
+            Ok(crate::skillpack::PackEntry { path: d.path, kind })
+        })
+        .collect()
+}
+
+/// 离线导入技能包：整包校验-暂存-原子安装（AC11A/B、V2-02）。拒绝原因原文返回。
+#[tauri::command]
+pub fn import_skill_pack(
+    app: tauri::AppHandle,
+    entries: Vec<PackEntryDto>,
+) -> Result<crate::skillpack::ImportReceipt, String> {
+    use tauri::Manager;
+    let parsed = parse_entries(entries)?;
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    let store = crate::store::Store::open(&root.join("db"), LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    crate::skillpack::import(
+        &store,
+        &root.join("skills"),
+        &root.join("tmp").join("skillpack-staging"),
+        &parsed,
+        crate::skillpack::MAX_TEMPLATE_BYTES,
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
