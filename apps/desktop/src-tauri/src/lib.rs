@@ -1,0 +1,41 @@
+mod paths;
+
+use serde::Serialize;
+use tauri::Manager;
+
+/// 工作区信息：前端设置与自检展示使用（R10 的数据来源之一）。
+#[derive(Serialize)]
+pub struct WorkspaceInfo {
+    pub identifier: &'static str,
+    pub data_root: String,
+    pub subdirs: Vec<&'static str>,
+}
+
+/// 返回本产品数据根与目录布局；目录在首次调用时创建。
+#[tauri::command]
+fn workspace_info(app: tauri::AppHandle) -> Result<WorkspaceInfo, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    paths::assert_isolated(&root)?;
+    Ok(WorkspaceInfo {
+        identifier: paths::IDENTIFIER,
+        data_root: root.display().to_string(),
+        subdirs: paths::SUBDIRS.to_vec(),
+    })
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            // 冷启动即建立独立数据根；隔离自检失败则拒绝启动（AC01B）。
+            let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+            let root = paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+            paths::assert_isolated(&root)?;
+            eprintln!("[workspace] 数据根: {}", root.display());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![workspace_info])
+        .run(tauri::generate_context!())
+        .expect("荣赫企业 Agent 启动失败");
+}

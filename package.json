@@ -1,0 +1,10 @@
+{
+  "name": "rh-enterprise-agent",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "test": "pnpm -r run test",
+    "desktop:dev": "pnpm --filter @rh/desktop tauri dev",
+    "desktop:build": "pnpm --filter @rh/desktop tauri build"
+  }
+}

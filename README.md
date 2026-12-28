@@ -40,11 +40,14 @@
 ## 开发
 
 ```bash
-pnpm install        # 前端依赖
-pnpm test           # 前端测试（Vitest）
-cargo test          # Rust 宿主测试（src-tauri/）
-pnpm tauri dev      # 本机运行桌面端
-pnpm tauri build    # 构建安装包
+pnpm install      # 安装前端依赖（工作区根目录执行）
+pnpm test         # 全部前端测试（Vitest）
+
+# Rust 宿主测试（apps/desktop/src-tauri/）
+cd apps/desktop/src-tauri && cargo test
+
+pnpm desktop:dev      # 本机运行桌面端
+pnpm desktop:build    # 构建安装包
 ```
 
 ## 验收口径
