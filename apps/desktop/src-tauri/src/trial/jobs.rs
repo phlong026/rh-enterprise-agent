@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
+pub(super) mod installed;
 pub(super) mod restart;
 #[cfg(test)]
 mod tests;

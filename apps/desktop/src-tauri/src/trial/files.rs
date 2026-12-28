@@ -106,7 +106,7 @@ fn local_file(path: &Path) -> bool {
             .is_some_and(|n| !n.contains(['/', '\\', ':']) && !n.chars().any(char::is_control))
 }
 
-fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+pub(super) fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     if !local_file(path) {
         return Err(UNSUPPORTED.into());
     }

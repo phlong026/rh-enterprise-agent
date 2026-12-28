@@ -96,3 +96,11 @@ test("安装版在独立测试端点核对六次协议请求，随包 Node 驱�
   assert.ok(script.includes("ui-loopback-fixture.json"));
   assert.ok(load("../../.github/workflows/ci.yml").includes("dist/ui-loopback-fixture.json"));
 });
+
+test("卸载前让真实安装副本与配套 ZIP 联验，将配对和撤权证据单列",()=>{
+ const code=load("Test-Trial.ps1");
+ const marker=code.indexOf("enterprise-kit\\verify-installed.mjs");
+ assert.ok(marker>0&&marker<code.indexOf("Invoke-TrialCommand $uninstall"));
+ for(const name of ["Ronghe-Enterprise-Kit.zip","installed-enterprise.json","$enterpriseQA $kit $app $enterpriseReport"])assert.ok(code.includes(name),name);
+ assert.ok(load("../../.github/workflows/ci.yml").includes("dist/installed-enterprise.json"));
+});

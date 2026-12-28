@@ -598,7 +598,11 @@ pub async fn enter_offline_workspace(scope: String) -> Result<Identity, String> 
 
 #[tauri::command]
 pub async fn import_revocation(scope: String, media: String) -> Result<u64, String> {
-    super::blocking(move || lease::apply(&scope, &media)).await
+    super::blocking(move || apply_media(&scope, &media)).await
+}
+
+pub(super) fn apply_media(scope: &str, media: &str) -> Result<u64, String> {
+    lease::apply(scope, media)
 }
 
 pub(in crate::trial) use lease::kit;

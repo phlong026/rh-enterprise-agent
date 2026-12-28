@@ -124,6 +124,11 @@ if ($env:GITHUB_ACTIONS -eq 'true') {
     $evidence = Join-Path $output 'offline-audit'
     & python -B $qa $dest --require-workflow --out $evidence
     if ($LASTEXITCODE -ne 0) { throw '已安装程序在无全局 Node、缺件或两次冷启动验收中失败。' }
+    $enterpriseQA = Join-Path $PSScriptRoot '..\enterprise-kit\verify-installed.mjs'
+    $kit = Join-Path $output 'Ronghe-Enterprise-Kit.zip'
+    $enterpriseReport = Join-Path $output 'installed-enterprise.json'
+    & (Join-Path $dest 'runtime\node.exe') $enterpriseQA $kit $app $enterpriseReport
+    if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($enterpriseReport)) { throw '安装客户端与企业包未完成配对、离线介质及撤权联验。' }
 }
 
 # 模拟安装后修改的文件、用户自行添加的文件。两者均须留在原地。

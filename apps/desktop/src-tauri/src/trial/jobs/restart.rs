@@ -33,7 +33,7 @@ pub(super) fn summary(job: &Job, file: &str, kind: &str) -> Result<Value, String
 }
 
 // 构造路径时只使用宿主固定的名称或严格的数值 PID，不接受报告或数据库中的路径。
-fn ordinary(path: &Path, directory: bool) -> Result<(), String> {
+pub(super) fn ordinary(path: &Path, directory: bool) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|_| BAD)?;
     #[cfg(windows)]
     {
