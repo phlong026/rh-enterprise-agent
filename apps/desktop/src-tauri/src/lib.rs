@@ -1,4 +1,5 @@
 mod commands;
+mod egress;
 mod gateway;
 mod grant;
 mod index;
