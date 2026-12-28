@@ -65,3 +65,12 @@ test("Windows 缺少 WebView2 时在安装前说明原因，不下载组件",()=
  const common=load("Trial-Common.ps1");
  for(const part of ["F3017226-FE2A-4295-8BDF-00C3A9A7E4C5","HKEY_CURRENT_USER","HKEY_LOCAL_MACHINE","WOW6432Node","0.0.0.0","'pv'"])assert.ok(common.includes(part));
 });
+
+test("Windows 菜单用未包装的绝对路径写入 COM，回读中文和空格目录",()=>{
+  const installer=load("Install-Trial.ps1");
+  assert.ok(installer.includes("$link.TargetPath = [IO.Path]::Combine("));
+  assert.ok(installer.includes("$link.WorkingDirectory = [string]$target"));
+  assert.ok(!installer.includes("$link.TargetPath = Join-Path"));
+  const check=load("Test-Trial.ps1");
+  assert.ok(check.includes("荣赫 试用")&&check.includes("$menuItem.TargetPath -ne $app"));
+});

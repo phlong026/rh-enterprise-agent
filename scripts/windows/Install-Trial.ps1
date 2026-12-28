@@ -52,11 +52,12 @@ try {
     $manifestCopied = $true
     if ((Get-TrialHash $manifestDest) -ne $manifestHash) { throw '安装清单在复制时已变动。' }
     if (-not $NoShortcut) {
-        $linkSource = Join-Path $target ([guid]::NewGuid().ToString('N') + '.lnk')
+        $linkSource = [IO.Path]::Combine([string]$target, [guid]::NewGuid().ToString('N') + '.lnk')
         $shell = New-Object -ComObject WScript.Shell
         $link = $shell.CreateShortcut($linkSource)
-        $link.TargetPath = Join-Path $target 'enterprise-agent.exe'
-        $link.WorkingDirectory = $target
+        # WScript 的属性需要原生字符串。避免把 Join-Path 管道的 PSObject 传入 COM。
+        $link.TargetPath = [IO.Path]::Combine([string]$target, 'enterprise-agent.exe')
+        $link.WorkingDirectory = [string]$target
         $link.Description = '荣赫企业 Agent 试用版'
         $link.Save()
         try {
