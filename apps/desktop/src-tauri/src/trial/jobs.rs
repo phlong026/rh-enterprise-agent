@@ -104,9 +104,16 @@ pub struct Job {
     pub steps: Vec<Step>,
     pub receipt: Option<Publication>,
     pub inference: Option<Inference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning: Option<Planning>,
     pub approved_fields: Option<Value>,
     #[serde(default)]
     pub batch: Option<workflow::Batch>,
+}
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Planning {
+    pub kind: String,
+    pub tokens: Option<u64>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Record {
@@ -431,6 +438,7 @@ fn run(
     job.error.clear();
     job.approved_fields = None;
     job.inference = None;
+    job.planning = None;
     job.batch = None;
     if r.sources.is_empty() || (job.skill.is_none() && port.is_none()) {
         persist(

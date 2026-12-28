@@ -1,5 +1,5 @@
 // 只在 --trial-ui-smoke 的隔离窗口中加载。所有操作通过产品控件执行，
-// 自检不接收路径、企业凭据、外部文本或模型地址。
+// 自检不接收路径、企业凭据、外部文本或模型地址。--trial-ui-model 只测固定的本机端口。
 import {invoke} from "@tauri-apps/api/core";
 
 const byId=(id:string)=>document.querySelector<HTMLElement>('[data-testid="'+id+'"]');
@@ -38,6 +38,16 @@ export async function verifyDesktop(){
   try{
     await waitFor(()=>byId("task-input"));
     if(!document.body.textContent?.includes("有什么工作，交给我。"))throw Error("未显示中文工作台");
+    const useModel=await invoke<boolean>("trial_ui_check",{phase:5})===true;
+    if(useModel){
+      phase=6;
+      await press("账号与设置");
+      const port=await waitFor(()=>document.querySelector<HTMLInputElement>(".settings input[type=number]"));
+      if(port.value!=="18638")throw Error("未使用固定的本机验收端口");
+      await press("保存模型端口");
+      await waitFor(()=>document.body.textContent?.includes("当前端口 18638"));
+      await test("nav-home");
+    }
     const jobs=[["weekly","项目周报",3],["recon","收款对账",2],["minutes","会议纪要",1]] as const;
     for(const [index,[kind,label,count]] of jobs.entries()){
       const base=(index+1)*100;
@@ -61,6 +71,12 @@ export async function verifyDesktop(){
       await click(()=>Array.from(document.querySelectorAll<HTMLButtonElement>(".sample-menu > button"))
         .find(b=>b.querySelector("span")?.textContent===label));
       await waitFor(()=>document.querySelectorAll(".file-chip").length===count);
+      if(useModel){
+        const toggle=await waitFor(()=>button("本机模型"));
+        if(toggle.getAttribute("aria-pressed")!=="false")throw Error("意外启用了模型");
+        await press("本机模型");
+        await waitFor(()=>toggle.getAttribute("aria-pressed")==="true");
+      }
       phase=base+5;
       await finish(1000+phase);
       await test("send-task");
@@ -70,7 +86,7 @@ export async function verifyDesktop(){
         if(byId("task-error")){phase=base+20;throw Error("任务提交失败");}
         if(document.querySelector(".task-page [role=alert]")){phase=base+21;throw Error("任务处理失败");}
         return null;
-      },30000);
+      },useModel?95000:30000);
       if(preview.querySelector(".op-empty"))throw Error("没有结构化预览");
       phase=base+6;
       if(kind==="weekly"){
@@ -88,6 +104,17 @@ export async function verifyDesktop(){
       }else if(kind==="recon"){
         await waitFor(()=>preview.querySelector('[aria-label="差异明细"]'));
       }else if(preview.querySelectorAll(".op-action").length!==2)throw Error("行动项数量不同");
+      if(useModel){
+        phase=base+30;
+        await press("生成复核建议");
+        await waitFor(()=>document.querySelector(".model-review .row strong"));
+        await press("确认发送以上数字");
+        phase=base+31;
+        await waitFor(()=>{
+          if(document.querySelector(".model-review .warning,.task-page [role=alert]"))throw Error("模型复核未完成");
+          return document.querySelector(".model-review .advice")?.textContent?.trim();
+        },95000);
+      }
       phase=base+7;
       if(button("另存为")||button("保存到本机成果目录"))throw Error("清单未确认时允许另存");
       const boxes=await waitFor(()=>{
@@ -110,6 +137,16 @@ export async function verifyDesktop(){
       await press("核对成果");
       await waitFor(()=>document.body.textContent?.includes("成果与原回执匹配。"));
       await test("nav-home");
+    }
+    phase=390;
+    await waitFor(()=>document.querySelectorAll(".rail-recent button").length===3);
+    for(let index=0;index<3;index++){
+      await click(()=>document.querySelectorAll<HTMLButtonElement>(".rail-recent button")[index]);
+      await waitFor(()=>document.querySelector(".receipt h2")?.textContent==="成果已另存");
+      await press("核对成果");
+      await waitFor(()=>document.body.textContent?.includes("成果与原回执匹配。"));
+      await test("nav-home");
+      await waitFor(()=>byId("task-input"));
     }
     phase=400;
     await finish(1000+phase);

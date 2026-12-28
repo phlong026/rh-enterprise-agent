@@ -397,6 +397,10 @@ pub(super) fn execute_checked(
         for item in &r.sources {
             item.read()?;
         }
+        r.job.planning = Some(Planning {
+            kind,
+            tokens: response.tokens,
+        });
         r.step(format!(
             "本机模型按文件类型规划，已校验提案（{}）",
             response

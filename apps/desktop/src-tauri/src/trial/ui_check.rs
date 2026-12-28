@@ -8,6 +8,17 @@ use std::collections::BTreeSet;
 mod tests {
     use super::*;
     #[test]
+    fn real_ui_model_requires_exact_opt_in_and_two_recorded_calls() {
+        assert!(requested(Some("--trial-ui-model")));
+        assert!(!requested(Some("--trial-ui-model=9090")));
+        assert!(!model_mode(Some("--trial-ui-smoke")));
+        assert!(!model_mode(Some("--trial-smoke-model")));
+        assert!(model_mode(Some("--trial-ui-model")));
+        let job = jobs::Job::default();
+        assert!(model_evidence(&job, "recon", true).is_err());
+        assert_eq!(model_evidence(&job, "recon", false).unwrap(), Value::Null);
+    }
+    #[test]
     fn failed_check_records_only_public_categories_and_step_counts() {
         let tmp = tempfile::tempdir().unwrap();
         let root = paths::ensure_data_layout(tmp.path()).unwrap();
@@ -24,7 +35,11 @@ mod tests {
 }
 
 pub(super) fn requested(arg: Option<&str>) -> bool {
-    arg == Some("--trial-ui-smoke")
+    arg == Some("--trial-ui-smoke") || model_mode(arg)
+}
+
+fn model_mode(arg: Option<&str>) -> bool {
+    arg == Some("--trial-ui-model")
 }
 
 pub(crate) fn enabled() -> bool {
@@ -71,7 +86,34 @@ fn failure(root: &Path, phase: u16) -> Value {
     json!({"verified":false,"stopped_at":phase,"jobs":diagnose().ok()})
 }
 
+fn model_evidence(job: &jobs::Job, kind: &str, required: bool) -> Result<Value, String> {
+    let missing = "模型规划、复核或批准字段与本次任务不符";
+    if !required && job.inference.is_none() && job.planning.is_none() {
+        return Ok(Value::Null);
+    }
+    let plan = job.planning.as_ref().ok_or(missing)?;
+    let review = job.inference.as_ref().ok_or(missing)?;
+    if !required
+        || plan.kind != kind
+        || review.status != "settled"
+        || review.route != "local"
+        || review.output.trim().is_empty()
+        || review.revision != job.head.revision
+        || review.cost_cents != Some(0)
+        || review.model != "default_model"
+        || review.fields != model::summary(kind, &job.preview)?
+        || Some(&review.fields) != job.approved_fields.as_ref()
+    {
+        return Err(missing.into());
+    }
+    Ok(
+        json!({"planning":plan,"review":{"route":"local","fields":review.fields,"tokens":review.tokens,
+         "request_id":review.request_id,"status":review.status}}),
+    )
+}
+
 pub(super) fn proof(root: &Path) -> Result<Value, String> {
+    let with_model = model_mode(std::env::args().nth(1).as_deref());
     let store = jobs::open(root)?;
     let rows = jobs::list(&store)?;
     let bad = "界面验收未产生三种完整成果";
@@ -85,7 +127,8 @@ pub(super) fn proof(root: &Path) -> Result<Value, String> {
             return Err(bad.into());
         }
         let job = jobs::check_publication(root, &row.id)?;
-        let skill = job.skill.ok_or(bad)?;
+        let skill = job.skill.as_ref().ok_or(bad)?;
+        let model = model_evidence(&job, &skill.kind, with_model)?;
         let batch = job.batch.ok_or(bad)?;
         let receipt = job.receipt.ok_or(bad)?;
         let expected = match skill.kind.as_str() {
@@ -110,18 +153,17 @@ pub(super) fn proof(root: &Path) -> Result<Value, String> {
             || batch.completed.len() != expected
             || batch.checklist.len() != 2
             || !kinds.insert(skill.kind.clone())
-            || job.inference.is_some()
             || receipt.receipt_id.is_empty()
             || Path::new(&receipt.target).parent() != Some(root.join("artifacts").as_path())
         {
             return Err(bad.into());
         }
-        results.push(json!({"kind":skill.kind,"format":job.extension,"workflow_steps":expected,
+        results.push(json!({"kind":skill.kind,"format":job.extension,"workflow_steps":expected,"model":model,
             "checklist":2,"receipt":receipt.receipt_id,"sha256":job.sha256,"version":skill.version}));
     }
     Ok(
         json!({"verified":true,"os":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "source":"packaged_webview","model_calls":0,"artifacts":results}),
+        "source":"packaged_webview","model_calls":results.iter().filter(|v|!v["model"].is_null()).count()*2,"artifacts":results}),
     )
 }
 
@@ -132,6 +174,9 @@ pub async fn trial_ui_check(app: tauri::AppHandle, phase: u16) -> Result<bool, S
     }
     if phase == 0 {
         return Ok(true);
+    }
+    if phase == 5 {
+        return Ok(model_mode(std::env::args().nth(1).as_deref()));
     }
     if (1100..=1410).contains(&phase) {
         eprintln!("UI check step {}", phase - 1000);
