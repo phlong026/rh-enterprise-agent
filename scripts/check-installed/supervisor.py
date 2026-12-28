@@ -76,8 +76,12 @@ def job_count(read_counts, flag, exit_code, grace=2):
     restart = is_recheck(flag)
     # The job starts at the suspended GUI program. Reopening and native skill checks have no child.
     valid_count = total == 1 if restart or is_skill_check(flag) else total >= (2 if exit_code == 0 else 1)
+    if flag == "--trial-interruption":
+        valid_count = total == 2
     if active or not valid_count:
         mode = "skill" if is_skill_check(flag) else ("recheck" if restart else "smoke")
+        if flag == "--trial-interruption":
+            mode = "interruption"
         raise RuntimeError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
     return total
 
@@ -85,7 +89,8 @@ def job_count(read_counts, flag, exit_code, grace=2):
 def windows_command(argv):
     if (len(argv) != 2 or PureWindowsPath(argv[0]).name != "enterprise-agent.exe"
             or not PureWindowsPath(argv[0]).is_absolute()
-            or (argv[1] != "--trial-smoke" and not is_recheck(argv[1]) and not is_skill_check(argv[1]))):
+            or (argv[1] not in ("--trial-smoke", "--trial-interruption")
+                and not is_recheck(argv[1]) and not is_skill_check(argv[1]))):
         raise ValueError("验收命令不匹配")
     return subprocess.list2cmdline(argv)
 

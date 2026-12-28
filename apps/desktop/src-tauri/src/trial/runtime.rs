@@ -1,4 +1,5 @@
 //! 应用只启动随包运行时。调试和测试构建可复用工作区已有的 Node。
+pub(super) mod interruption;
 use super::session;
 use crate::{
     crypto::random_token,

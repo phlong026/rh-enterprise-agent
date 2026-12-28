@@ -147,3 +147,14 @@ test("实装双任务中断须独占测试端口，完成后保留独立报告",
   assert.ok(ci.includes("scripts/probe-local-model/overlap.test.mjs"));
   assert.ok(ci.includes("dist/ui-overlap-fixture.json"));
 });
+
+test("安装验收在应用仍完整时复核运行中工具中断并上传独立报告",()=>{
+  const script=load("Test-Trial.ps1");
+  const start=script.indexOf("check-installed\\interruption.py");
+  const end=script.indexOf("check-installed\\check_installed.py");
+  assert.ok(start>script.indexOf("ui-overlap-fixture.json")&&end>start);
+  for(const mark of ["interruption.json","python -B","$app $interruptProof","$LASTEXITCODE -ne 0","[IO.File]::Exists($interruptProof)"]){
+    assert.ok(script.slice(start,end).includes(mark),mark);
+  }
+  assert.ok(load("../../.github/workflows/ci.yml").includes("dist/interruption.json"));
+});

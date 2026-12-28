@@ -111,6 +111,7 @@ jobs:
             dist/ui-report.json
             dist/ui-loopback-fixture.json
             dist/ui-overlap-fixture.json
+            dist/interruption.json
             dist/installed-enterprise.json
             dist/skill-lifecycle.json
             dist/offline-audit/audit.json

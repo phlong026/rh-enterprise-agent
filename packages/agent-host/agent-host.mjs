@@ -18,6 +18,9 @@ const TOOL_ALLOWLIST = {
 const MAX_LIST = 100;
 
 const state = { role: null, workdir: null };
+// 安装验收只允许一条固定的合成调用。普通会话不会进入这个分支。
+const interruption = process.argv.length === 3 && process.argv[2] === "--trial-interruption";
+let waitingForInterrupt = false;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -88,6 +91,12 @@ const TOOLS = {
     const info = await stat(target);
     if (!info.isFile()) throw new Error("not_a_file");
     const text = await readFile(target, "utf8");
+    if (interruption) {
+      // 已实际读取文件，尚未解析表头或交付结果。若宿主未按期中断，子进程自行失败。
+      send({ id: "ac02b", type: "tool.event", seq: 1,
+        event: { state: "started", tool: "inspect_table_header", bytes: info.size } });
+      await new Promise(() => setTimeout(() => process.exit(3), 15000));
+    }
     const firstLine = text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "";
     const headers = firstLine ? firstLine.split(",").map((s) => s.trim()) : [];
     return { name: path.basename(target), headers, byteSize: info.size };
@@ -106,7 +115,7 @@ async function handle(msg) {
         process.exit(2);
       }
       state.role = msg.role;
-      state.workdir = path.resolve(msg.workdir ?? process.cwd());
+      state.workdir = interruption ? process.cwd() : path.resolve(msg.workdir ?? process.cwd());
       send({
         v: PROTOCOL_VERSION,
         type: "helloAck",
@@ -124,6 +133,14 @@ async function handle(msg) {
       if (!TOOL_ALLOWLIST[state.role].includes(msg.tool)) {
         send({ id: msg.id, type: "tool.result", ok: false, error: "tool_not_permitted_for_role" });
         return;
+      }
+      if (interruption) {
+        if (waitingForInterrupt || msg.id !== "ac02b" || msg.tool !== "inspect_table_header"
+            || msg.args?.path !== "A_流水.csv" || Object.keys(msg.args).length !== 1) {
+          send({ id: msg.id, type: "tool.result", ok: false, error: "invalid_interruption_case" });
+          return;
+        }
+        waitingForInterrupt = true;
       }
       try {
         const result = await TOOLS[msg.tool](msg.args ?? {});
@@ -154,7 +171,7 @@ function main() {
     }
     handle(msg).catch((err) => send({ type: "error", message: String(err) }));
   });
-  rl.on("close", () => process.exit(0));
+  rl.on("close", () => { if (!waitingForInterrupt) process.exit(0); });
 }
 
 // 直接运行时走 stdio 主循环；被导入时（测试）仅暴露实现

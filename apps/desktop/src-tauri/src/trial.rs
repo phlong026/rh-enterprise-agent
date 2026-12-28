@@ -137,10 +137,14 @@ fn smoke_at(dest: &Path, rt: &runtime::Runtime, port: Option<u16>) -> Result<(),
 
 pub(crate) fn installer_check() -> Option<Result<(), String>> {
     let arg = std::env::args().nth(1)?;
+    let interruption = arg == "--trial-interruption";
+    if arg.starts_with("--trial-interruption") && (!interruption || std::env::args_os().len() != 2) {
+        return Some(Err("中断验收仅接受固定开关".into()));
+    }
     let restart = arg.starts_with("--trial-recheck");
     let managed = jobs::installed::requested(&arg);
     let skills = arg == "--trial-skill-check" || arg.starts_with("--trial-skill-recheck=");
-    let port = if restart || managed || skills {
+    let port = if restart || managed || skills || interruption {
         None
     } else {
         smoke_mode(&arg)?
@@ -153,6 +157,9 @@ pub(crate) fn installer_check() -> Option<Result<(), String>> {
         #[cfg(not(target_os = "macos"))]
         let resources = dir.to_path_buf();
         let rt = runtime::Runtime::bundled(&resources)?;
+        if interruption {
+            return runtime::interruption::run(&rt);
+        }
         if skills {
             return crate::skill_runtime::lifecycle::run(&arg, |kind| rt.sample_skill(kind));
         }
