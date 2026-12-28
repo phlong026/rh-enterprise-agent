@@ -19,6 +19,7 @@ mod sidecar;
 mod skills;
 mod source_isolation;
 mod store;
+mod table;
 mod task_state;
 mod upgrade;
 
