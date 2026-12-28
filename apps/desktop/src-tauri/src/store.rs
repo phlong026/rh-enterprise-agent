@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 /// 当前程序支持的 schema 版本；降低版本号的迁移不支持（不可逆）。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// 标识约束：租户/用户只允许字母数字下划线连字符，防止路径穿越与跨库引用。
 fn valid_id(id: &str) -> bool {
@@ -94,6 +94,24 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_tasks_subject ON tasks (tenant, subject, updated_at);
 "#;
 
+/// v2：本地技能登记（T08）。状态与生效回执持久化，重启保持（AC08A）。
+const SCHEMA_V2: &str = r#"
+CREATE TABLE IF NOT EXISTS skills (
+  skill_id TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  name TEXT NOT NULL,
+  source TEXT NOT NULL,
+  version TEXT NOT NULL,
+  digest TEXT NOT NULL,
+  state TEXT NOT NULL,
+  mandatory INTEGER NOT NULL DEFAULT 0,
+  activation_request TEXT,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, subject, skill_id)
+);
+"#;
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -134,6 +152,7 @@ fn open_connection(
     if !path.exists() {
         let conn = Connection::open(path).map_err(StoreError::from)?;
         conn.execute_batch(SCHEMA_V1).map_err(StoreError::from)?;
+        conn.execute_batch(SCHEMA_V2).map_err(StoreError::from)?;
         set_schema_version(&conn, SCHEMA_VERSION)?;
         return Ok(conn);
     }
@@ -168,6 +187,7 @@ fn open_connection(
             let next = v + 1;
             conn.execute_batch(match next {
                 1 => SCHEMA_V1,
+                2 => SCHEMA_V2,
                 other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
             })
             .map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
@@ -356,6 +376,103 @@ impl Store {
             .map_err(StoreError::from)?;
         Ok(rows)
     }
+
+    // ---- 本地技能登记（T08）----
+
+    /// 写入或更新技能登记（同 tenant+subject+skill_id 覆盖）。
+    pub fn upsert_skill(&self, skill: &SkillRow) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO skills (skill_id, tenant, subject, name, source, version, digest, state, mandatory, activation_request, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(tenant, subject, skill_id) DO UPDATE SET
+                   name = excluded.name, source = excluded.source, version = excluded.version,
+                   digest = excluded.digest, state = excluded.state, mandatory = excluded.mandatory,
+                   activation_request = excluded.activation_request, updated_at = excluded.updated_at",
+                rusqlite::params![
+                    skill.skill_id,
+                    self.tenant,
+                    self.subject,
+                    skill.name,
+                    skill.source,
+                    skill.version,
+                    skill.digest,
+                    skill.state,
+                    skill.mandatory as i64,
+                    skill.activation_request,
+                    now_ms()
+                ],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    pub fn list_skills(&self) -> Result<Vec<SkillRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT skill_id, name, source, version, digest, state, mandatory, activation_request
+                 FROM skills WHERE tenant = ?1 AND subject = ?2 ORDER BY source, name",
+            )
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+                Ok(SkillRow {
+                    skill_id: r.get(0)?,
+                    name: r.get(1)?,
+                    source: r.get(2)?,
+                    version: r.get(3)?,
+                    digest: r.get(4)?,
+                    state: r.get(5)?,
+                    mandatory: r.get::<_, i64>(6)? != 0,
+                    activation_request: r.get(7)?,
+                })
+            })
+            .map_err(StoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)?;
+        Ok(rows)
+    }
+
+    /// 更新技能状态与生效回执请求号（状态持久化，重启保持）。
+    pub fn set_skill_state(
+        &self,
+        skill_id: &str,
+        state: &str,
+        activation_request: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE skills SET state = ?3, activation_request = ?4, updated_at = ?5
+                 WHERE tenant = ?1 AND subject = ?2 AND skill_id = ?6",
+                rusqlite::params![
+                    self.tenant,
+                    self.subject,
+                    state,
+                    activation_request,
+                    now_ms(),
+                    skill_id
+                ],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+}
+
+/// 本地技能登记行。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SkillRow {
+    pub skill_id: String,
+    pub name: String,
+    /// builtin / enterprise / personal
+    pub source: String,
+    pub version: String,
+    pub digest: String,
+    /// installed / pending_activation / usable / quarantined / disabled
+    pub state: String,
+    /// 企业强制：不可停用（AC08B）
+    pub mandatory: bool,
+    pub activation_request: Option<String>,
 }
 
 #[cfg(test)]
@@ -512,5 +629,51 @@ mod tests {
         }
         let err = Store::open(root.path(), "acme", "fred").unwrap_err();
         assert!(matches!(err, StoreError::TooNew { found: 99 }), "实际: {err}");
+    }
+
+    #[test]
+    fn v1_库迁移到_v2_保留任务数据且技能表可用() {
+        let root = tempfile::tempdir().unwrap();
+        let path = db_path(root.path(), "acme", "gina").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            // 构造 v1 库并写入一条任务
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO tasks (task_id, tenant, subject, title, status, created_at, updated_at)
+                 VALUES ('t-1', 'acme', 'gina', '旧任务', 'created', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(root.path(), "acme", "gina").unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        // 旧任务数据保留
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        // v2 技能表立即可用且状态持久
+        store
+            .upsert_skill(&SkillRow {
+                skill_id: "s-weekly".into(),
+                name: "项目周报".into(),
+                source: "builtin".into(),
+                version: "1.0.0".into(),
+                digest: "d1".into(),
+                state: "usable".into(),
+                mandatory: false,
+                activation_request: None,
+            })
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(root.path(), "acme", "gina").unwrap();
+        let skills = reopened.list_skills().unwrap();
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].state, "usable");
     }
 }
