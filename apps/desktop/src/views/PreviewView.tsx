@@ -1,5 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState} from "react";
 import {Icon} from "../components/Icon";
+import TaskProgress,{activeProgress,displayPhase} from "../components/TaskProgress";
 import {Attachments,OfficeFields} from "../components/InputCard";
 import {blankDraft,blankOptions,byteText,combined,descFor,pickFiles,phases,timeText,type Attachment,type Draft,type Job,type Ticket,type TrialApi} from "../lib/trial";
 import {inProject,type TrialSkill} from "../lib/skillRuntime";
@@ -8,7 +9,7 @@ import RevisionDiff from "./RevisionDiff";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
 type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;revalidate?:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
-type Operation="current"|"history"|"revise"|"stop";
+type Operation="current"|"history"|"revise"|"stop"|"model"|"query";
 const generating="正在生成草稿";
 const labels:Record<string,string>={action_count:"行动项数",diff_cents:"净差（分）",actual_pct:"实际完成率（%）",plan_pct:"计划完成率（%）"};
 const editable=(j:Job):Draft=>({...blankDraft(),title:j.head.title,options:j.options,skill_id:j.skill?.skill_id??""});
@@ -84,7 +85,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  }
  const review=j.inference;
  const pending=review?.status==="pending"||review?.status==="needs_review";
- const locked=terminal(j)||pending;
+ const phase=displayPhase(h);
+ const inferring=h.status==="review"&&phase==="preparing";
+ const progress=!old&&!j.unavailable?activeProgress(h):undefined;
+ const locked=terminal(j)||pending||inferring;
  const complete=!j.batch||(!j.batch.rejected&&j.batch.completed.length===j.batch.actions.length);
  const reviewable=!j.unavailable&&!old&&!edit&&!locked&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
  const approve=reviewable&&(!j.batch?.checklist.length||j.batch.confirmed);
@@ -143,14 +147,18 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    return latest.current.head.generation===h.generation&&draftKey(latest.current)===binding;
  }
  async function run(name:string,work:(live:()=>boolean)=>Promise<Job|void>,kind:Operation="current"){
-   if(running.current&&!(kind==="stop"&&interrupt&&running.current.kind==="revise"))return;
+   if(running.current){
+     const stopBatch=kind==="stop"&&interrupt&&running.current.kind==="revise";
+     const checkPending=kind==="query"&&pending&&running.current.kind==="model";
+     if(!stopBatch&&!checkPending)return;
+   }
    const request={kind,id:h.id,binding,stopScope};
    const live=()=>running.current===request;
    running.current=request;setBusy(name);setError("");setNotice("");setStopRequest(null);
    try{
      const next=await work(live);
      if(!live()||!next||next.head.id!==h.id||next.head.generation<latest.current.head.generation)return;
-     if(kind==="current"&&draftKey(next)!==binding&&!(next.unavailable&&next.sha256===j.sha256&&next.head.revision===j.head.revision))throw Error("返回结果与当前草稿不符，请重新核对。");
+     if((kind==="current"||kind==="model"||kind==="query")&&draftKey(next)!==binding&&!(next.unavailable&&next.sha256===j.sha256&&next.head.revision===j.head.revision))throw Error("返回结果与当前草稿不符，请重新核对。");
      update(next);setTicket(null);setConsent(false);setOld(null);
      setEdit(needsEdit(next));setDraft(editable(next));refresh();
    }catch(e){
@@ -213,12 +221,22 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    if(live()&&sameDraft())setDraft({...draft,files:combined(draft.files,files)});
  });
  const showOriginal=()=>{setOld(null);setEdit(false);setDraft(editable(j));setTicket(null);setStopRequest(null);};
+ const controls=<>
+   {h.status==="preparing"&&<button className="link-btn" onClick={refresh}>刷新进度</button>}
+   {!locked&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={requestStop}>{stop?"确认停止并保留历史":"停止任务"}</button>}
+   {stop&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={()=>setStopRequest(null)}>继续保留</button>}
+ </>;
+ const checkModel=pending&&!offline&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"),"query")} disabled={!!busy&&running.current?.kind!=="model"}>{managed?"查询原请求":"停止等待本机模型"}</button>;
  return <div className="task-page page-width">
-   <header className="task-heading"><div><h1>{h.title}</h1><p>{h.project||"未归档"}　·　{timeText(h.updated_at)}</p></div><span className={"phase "+h.status}>{phases[h.status]}</span></header>
+   <header className="task-heading"><div><h1>{h.title}</h1><p>{h.project||"未归档"}　·　{timeText(h.updated_at)}</p></div><span className={"phase "+phase}>{phases[phase]}</span></header>
    <section className="task-source">
     <div className="row">{version.head.files.map((f,i)=><span key={i} className="source-file" title={f.name}><Icon name="file" size={15}/><span>{f.name}</span></span>)}</div>
     {version.skill&&<div className="row"><Icon name="skills" size={16}/><strong>{version.skill.name}</strong><small>v{version.skill.version}</small></div>}
     {version.steps.length>0&&<p className="latest"><Icon name={version.head.status==="failed"?"info":"check"} size={16}/>{version.steps[version.steps.length-1].label}</p>}
+    {progress&&<div className="task-running" role="group" aria-label="任务进度" data-testid="task-progress">
+      <TaskProgress progress={progress}/>
+      <div className="progress-actions">{inferring?checkModel:controls}</div>
+    </div>}
     <Steps job={version}/>
    </section>
    {(error||version.error)&&<div className="form-error alert-box" role="alert">{error||version.error}</div>}
@@ -265,17 +283,17 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
      <h2><Icon name="model"/>{managed?"企业模型复核":"本机模型复核"}</h2>
      {review&&<>
        {review.output&&<p className="advice">{review.output}</p>}{review.error&&<p className="warning">{review.error}</p>}
-       <small>{review.status==="settled"?"已结算":pending?"待核对":"未完成"}{review.tokens!==null?" · "+review.tokens+" tokens":""}{review.cost_cents!==null?(managed?" · "+review.cost_cents+" 试用积分":" · 本机执行"):""}</small>
+       <small>{review.status==="settled"?"已结算":inferring?"复核中":pending?"待核对":"未完成"}{review.tokens!==null?" · "+review.tokens+" tokens":""}{review.cost_cents!==null?(managed?" · "+review.cost_cents+" 试用积分":" · 本机执行"):""}</small>
        <details><summary>请求记录</summary><div className="facts"><span>请求号</span><code>{review.request_id}</code>
          <span>模型标识</span><code>{review.model||"旧版本未记录"}</code></div></details>
-       {pending&&!offline&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"))} disabled={!!busy}>{managed?"查询原请求":"停止等待本机模型"}</button>}
+       {!(inferring&&progress)&&checkModel}
      </>}
      {offline&&<p>离线期间暂停模型复核和查单。重新配对后可继续查询原请求。</p>}
      {!offline&&reviewable&&(!review||["failed","cancelled"].includes(review.status))&&<>
        <p>只发送下列数字，建议单独展示，不写入成果。</p>
        <div className="row">{Object.entries(j.approved_fields??{}).map(([field,value])=><strong key={field}>{labels[field]} {value}</strong>)}</div>
        {managed||port?<><p>{managed?"企业试用网关 · 按测试积分结算":"本机 127.0.0.1:"+port}</p>
-        <button className={consent?"dark-btn":"soft-btn"} disabled={!!busy} onClick={()=>consent?run("模型复核中",()=>api.review(j,port)):setConsent(true)}>{consent?"确认发送以上数字":"生成复核建议"}</button>
+        <button className={consent?"dark-btn":"soft-btn"} disabled={!!busy} onClick={()=>consent?run("模型复核中",()=>api.review(j,port),"model"):setConsent(true)}>{consent?"确认发送以上数字":"生成复核建议"}</button>
         {consent&&<button className="soft-btn" onClick={()=>setConsent(false)}>取消</button>}</>:<button className="link-btn" onClick={onSettings}>设置本机模型<Icon name="right" size={14}/></button>}
      </>}
    </section>}
@@ -286,11 +304,9 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
      <div className="row"><button className="soft-btn" disabled={!!busy} onClick={()=>run("复查中",async live=>{const next=await api.action(h,"check_output");if(live()&&sameDraft()&&next.head.id===h.id)setNotice("成果与原回执匹配。");return next;})}>核对成果</button>
      {h.status==="done"&&<button className="dark-btn" disabled={!!busy} onClick={()=>run("正在定位",async()=>{await api.action(h,"reveal");})}>显示文件位置</button>}</div>
    </section>}
-   {!old&&<div className="task-foot">
+   {!old&&(!progress||busy)&&<div className="task-foot">
     {busy&&<span role="status">{busy}…</span>}
-    {h.status==="preparing"&&<button className="link-btn" onClick={refresh}>刷新进度</button>}
-    {!locked&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={requestStop}>{stop?"确认停止并保留历史":"停止任务"}</button>}
-    {stop&&<button className="link-btn" disabled={!!busy&&!interrupt} onClick={()=>setStopRequest(null)}>继续保留</button>}
+    {!progress&&controls}
    </div>}
    {ticket&&validTicket&&<Approval ticket={ticket} j={j} busy={!!busy} confirm={confirm} close={()=>setTicket(null)}/>}
  </div>;

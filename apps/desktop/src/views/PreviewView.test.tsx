@@ -1,7 +1,7 @@
 import {it,expect,vi} from "vitest";
 import {useState} from "react";
 import {invoke} from "@tauri-apps/api/core";
-import {act,fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {act,fireEvent,render,screen,waitFor,within} from "@testing-library/react";
 import {blankOptions,trial,type Job} from "../lib/trial";
 import PreviewView from "./PreviewView";
 vi.mock("@tauri-apps/api/core",()=>({invoke:vi.fn()}));
@@ -232,6 +232,60 @@ it("未完成、已阻止和已取消批次保留回执，检查项只读",()=>{
  expect(screen.getByText("receipt-read")).toBeTruthy();expect(firstItem().disabled).toBe(true);
  expect(screen.queryByRole("button",{name:"停止任务"})).toBeNull();assertSaveBlocked();
 });
+it("AC07 主面板显示真实动作和回执步数，可在进度旁停止，不隐藏原批次记录",async()=>{
+ const running:Job={...processing,head:{...processing.head,
+   progress:{phase:"executing",label:"正在复核会议行动项",completed:1,total:2}}};
+ const {api,replace,update}=setup(running);
+ const panel=screen.getByTestId("task-progress");
+ expect(panel.textContent).toContain("正在复核会议行动项");
+ expect(panel.textContent).toContain("1 / 2 步");
+ expect(screen.getByText("receipt-read")).toBeTruthy();
+ const progress=within(panel).getByRole("progressbar") as HTMLProgressElement;
+ expect(progress.value).toBe(1);expect(progress.max).toBe(2);
+ fireEvent.click(within(panel).getByRole("button",{name:"停止任务"}));
+ expect(api.action).not.toHaveBeenCalled();
+ const cancelled:Job={...running,head:{...running.head,generation:8,status:"cancelled"}};
+ api.action.mockResolvedValueOnce(cancelled);
+ fireEvent.click(within(panel).getByRole("button",{name:"确认停止并保留历史"}));
+ await waitFor(()=>expect(update).toHaveBeenCalledWith(cancelled));
+ expect(api.action).toHaveBeenCalledWith(running.head,"cancel");
+ replace(cancelled);
+ expect(screen.queryByTestId("task-progress")).toBeNull();
+ expect(screen.getByText("receipt-read")).toBeTruthy();
+ assertSaveBlocked();
+});
+it("AC07 模型待回执按处理中展示，不伪造进度或提供草稿定稿和重复执行",()=>{
+ const running:Job={...j,head:{...j.head,progress:{phase:"inference",label:"等待模型返回复核意见",completed:0,total:0}},
+   inference:{request_id:"recheck",status:"pending",route:"local",model:"本机",fields:{},output:"",error:"",tokens:null,cost_cents:null,revision:2}};
+ const {replace}=setup(running,8080);
+ expect(screen.getByText("处理中")).toBeTruthy();
+ const panel=screen.getByTestId("task-progress");
+ expect(panel.textContent).toContain("等待模型返回复核意见");
+ expect(panel.textContent).not.toContain("0 / 0");
+ expect(panel.textContent).not.toContain("%");
+ expect(within(panel).queryByRole("progressbar")).toBeNull();
+ expect(screen.getByRole("button",{name:"停止等待本机模型"})).toBeTruthy();
+ expect(screen.queryByRole("button",{name:"停止任务"})).toBeNull();
+ expect(screen.queryByText("生成复核建议")).toBeNull();
+ assertSaveBlocked();
+ replace({...running,inference:null});
+ expect(screen.queryByRole("button",{name:"修改草稿"})).toBeNull();
+ assertSaveBlocked();
+ replace(j);
+ expect(screen.getByText("待确认")).toBeTruthy();
+ expect(screen.queryByTestId("task-progress")).toBeNull();
+});
+it("AC07 无计划时只显示当前动作，查看历史版本时不混入新一批进度",async()=>{
+ const running:Job={...processing,batch:null,head:{...processing.head,
+  progress:{phase:"checking",label:"核对本次材料",completed:0,total:0}}};
+ setup(running);
+ expect(screen.getByTestId("task-progress").textContent).toContain("核对本次材料");
+ expect(screen.queryByRole("progressbar")).toBeNull();
+ fireEvent.change(screen.getByLabelText("草稿版本"),{target:{value:"1"}});
+ await screen.findByText(/历史版本只读/);
+ expect(screen.queryByTestId("task-progress")).toBeNull();
+ expect(screen.queryByRole("button",{name:"停止任务"})).toBeNull();
+});
 it("停止确认沿用同批的逐步更新，提交最新版本，换批须重新确认",async()=>{
  const {api,replace,update}=setup({...processing,batch:null,head:{...processing.head,generation:1}});
  fireEvent.click(screen.getByRole("button",{name:"停止任务"}));
@@ -419,4 +473,27 @@ it("改换项目后清除已越出适用范围的技能，切回时仍需明确�
  expect(selector.value).toBe("");
  fireEvent.change(selector,{target:{value:scoped.skill_id}});
  expect(generate.disabled).toBe(false);
+});
+
+it("AC07A 同一窗口发起复核后可以停止等待，不接收已经停止的迟到建议",async()=>{
+ const {api,replace,update}=setup(j,18638);
+ let finish!:(value:Job)=>void;
+ api.review.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+ fireEvent.click(screen.getByRole("button",{name:"生成复核建议"}));
+ fireEvent.click(screen.getByRole("button",{name:"确认发送以上数字"}));
+ expect(api.review).toHaveBeenCalledTimes(1);
+ const review={request_id:"review-one",status:"pending" as const,route:"local" as const,model:"本机",fields:{},output:"",error:"",tokens:null,cost_cents:null,revision:2};
+ const pending:Job={...j,head:{...j.head,generation:5,progress:{phase:"inference",label:"等待模型返回",completed:0,total:0}},inference:review};
+ replace(pending);
+ const stop=screen.getByRole("button",{name:"停止等待本机模型"}) as HTMLButtonElement;
+ expect(stop.disabled).toBe(false);
+ const stopped:Job={...j,head:{...j.head,generation:6},inference:{...review,status:"cancelled"}};
+ api.action.mockResolvedValueOnce(stopped);
+ fireEvent.click(stop);
+ await waitFor(()=>expect(update).toHaveBeenCalledWith(stopped));
+ expect(api.action).toHaveBeenCalledWith(pending.head,"check_model");
+ replace(stopped);
+ await act(async()=>{finish({...stopped,inference:{...review,status:"settled",output:"迟到的建议"}});});
+ expect(update).toHaveBeenCalledTimes(1);
+ expect(screen.queryByText("迟到的建议")).toBeNull();
 });

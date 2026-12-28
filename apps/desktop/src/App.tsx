@@ -39,9 +39,12 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  const [dropped,setDropped]=useState<Attachment[]>([]);
  const [over,setOver]=useState(false);
  const live=useRef(true),navigation=useRef(0),historySeq=useRef(0),skillSeq=useRef(0),single=useRef(false);
+ const accepting=useRef<{id:string;accept:()=>void}|null>(null);
  const scroll=useRef<HTMLElement>(null);
  const positions=useRef<Partial<Record<ViewId,number>>>({});
  const draftRef=useRef(draft),viewRef=useRef(view);
+ const openedId=useRef<string|undefined>(undefined);
+ useLayoutEffect(()=>{openedId.current=view==="job"?job?.head.id:undefined;},[view,job?.head.id]);
  const catalog=useRef(skills);
  useLayoutEffect(()=>{catalog.current=skills;},[skills]);
  const change=(d:Draft)=>{draftRef.current=d;setDraft(d);setMessage("");};
@@ -55,7 +58,17 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
    const n=++historySeq.current;setLoading(true);
    try{
      const data=await api.history();
-     if(live.current&&n===historySeq.current){setRows(data);setHistoryError("");}
+     if(live.current&&n===historySeq.current){
+       setRows(previous=>{
+         // 只保留这次仍获准读取的任务。同一任务不回退到较早的进度。
+         const known=new Map(previous.map(h=>[h.id,h]));
+         return data.map(h=>{
+           const old=known.get(h.id);
+           return old&&old.generation>h.generation?old:h;
+         });
+       });
+       setHistoryError("");
+     }
    }catch(e){
      if(live.current&&n===historySeq.current){setHistoryError(String(e));setRows([]);if(identity){setSkills([]);setJob(null);setError("企业授权需要复核。请在账号与设置中重新配对。");}}
    }finally{if(live.current&&n===historySeq.current)setLoading(false);}
@@ -67,6 +80,19 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
     const timer=identity?setInterval(focus,60000):undefined;
     return()=>{live.current=false;navigation.current++;window.removeEventListener("focus",focus);clearInterval(timer);};
  },[loadSkills,refresh,identity]);
+ useEffect(()=>{
+   let active=true, timer:ReturnType<typeof setTimeout>|undefined;
+   // 通知只使列表失效。工作区和最新代次仍由历史读取校验，紧邻的步骤合并刷新。
+   const unlisten=listen("trial-history-changed",()=>{
+     if(!active||timer!==undefined)return;
+     timer=setTimeout(()=>{timer=undefined;if(active)void refresh();},65);
+   }).catch(()=>{if(active)setHistoryError("实时通知暂不可用，可手动刷新今日任务。");});
+   return()=>{active=false;clearTimeout(timer);void unlisten.then(fn=>fn?.()).catch(()=>{});};
+ },[refresh]);
+ useEffect(()=>{
+   const pending=accepting.current;
+   if(pending&&rows.some(h=>h.id===pending.id&&h.status==="preparing"))pending.accept();
+ },[rows]);
  function navigate(v:ViewId){
    positions.current[viewRef.current]=scroll.current?.scrollTop??0;
    navigation.current++;viewRef.current=v;setView(v);setError("");setDropped([]);
@@ -106,7 +132,8 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
    if(!job||view!=="job")return;
    const id=job.head.id;
    const next=rows.find(r=>r.id===id);
-   if(next&&next.generation>job.head.generation)reread(id);
+   if(next&&(next.generation>job.head.generation||
+     next.generation===job.head.generation&&next.progress?.phase!==job.head.progress?.phase))reread(id);
    const poll=job.head.status==="preparing"||job.inference?.status==="pending";
    const timer=poll?setInterval(()=>{reread(id);void refresh();},1800):undefined;
    return()=>clearInterval(timer);
@@ -163,20 +190,44 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
    const id=newId();
    const payload=withSkill({...d,title},skill);
    setSubmitBusy(true);single.current=true;setMessage("");
+   // 一旦从历史读到这次创建已落库，便可查看、停止或继续提交第二单。
+   // 旧单的异步返回不得再次释放新单的锁或跳转到先前页面。
+   let released=false;
    const timer=setTimeout(()=>{if(live.current)void refresh();},500);
-   try{
-      const result=await api.create(id,payload,port);
-      if(!live.current)return;
-      void refresh();
+   const release=()=>{
+      released=true;accepting.current=null;
+      clearTimeout(timer);single.current=false;
+      if(live.current)setSubmitBusy(false);
+   };
+   const accept=(result?:Job)=>{
+      if(released||!live.current)return;
+      release();
       if(draftRef.current===d){
         change(blankDraft());
-        if(n===navigation.current){setJob(result);navigate("job");}
+        if(n===navigation.current){
+          if(result){setJob(result);navigate("job");}
+          else openJob(id);
+        }
       }else{
         const latest=draftRef.current;
         change({...latest,files:latest.files.filter(f=>!d.files.some(old=>old.id===f.id))});
       }
-   }catch(e){if(live.current)setMessage(String(e));}
-   finally{clearTimeout(timer);single.current=false;if(live.current)setSubmitBusy(false);}
+   };
+   accepting.current={id,accept};
+   try{
+      const result=await api.create(id,payload,port);
+      if(!live.current)return;
+      void refresh();
+      accept(result);
+   }catch(e){
+      if(live.current){
+        if(released){
+          void refresh();
+          if(openedId.current===id)setError("已记录的任务未能返回结果，请从今日任务核对。");
+        }
+        else setMessage(String(e));
+      }
+   }finally{if(!released)release();}
  }
  function onNew(project:string,skillId?:string){
     const d=draftRef.current;

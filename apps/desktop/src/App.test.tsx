@@ -1,6 +1,7 @@
 // 使用与打包桌面相同的 IPC 名称验证工作台，不用样本任务支撑正常界面。
 import {beforeEach, describe, it, expect,vi} from "vitest";
-import {fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {act,fireEvent,render,screen,waitFor} from "@testing-library/react";
+import {listen} from "@tauri-apps/api/event";
 import {invoke} from "@tauri-apps/api/core";
 import App from "./App";
 
@@ -263,4 +264,104 @@ it("个人区重新聚焦时检测已完成的离线登记导入并清除旧草�
  fireEvent.focus(window);
  expect(await screen.findByText("离线 · isotest")).toBeTruthy();
  expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("");
+});
+
+function historyChanged(){
+  const subscribed=vi.mocked(listen).mock.calls.filter(c=>c[0]==="trial-history-changed").pop();
+  expect(subscribed,"未订阅宿主已提交的进度").toBeDefined();
+  subscribed![1]({event:"trial-history-changed",id:1,payload:null});
+}
+function submitted(i:number){
+  return (calls("trial_create")[i][1] as {request:{id:string;title:string}}).request;
+}
+function preparing(id:string,title:string,generation=1){
+  return {...head,id,title,generation,status:"preparing",progress:{phase:"executing",label:"核对本轮材料",completed:generation-1,total:7}};
+}
+
+it("AC07A 第一单有落库进度后可继续提交，迟到的完成不能解锁第二单或抢回页面",async()=>{
+  const original=vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation((async(cmd:string,a?:any)=>{
+    if(cmd==="trial_job")return {...job,head:rows.find(row=>row.id===a.id)};
+    return original(cmd,a);
+  }) as typeof invoke);
+  let finishFirst!:(value:unknown)=>void,finishSecond!:(value:unknown)=>void;
+  send.mockReturnValueOnce(new Promise(resolve=>{finishFirst=resolve;}))
+    .mockReturnValueOnce(new Promise(resolve=>{finishSecond=resolve;}));
+  const input=await openHome();
+  change(input,"第一项对账");submit();
+  await waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
+  const a=submitted(0);
+  const before=calls("trial_history").length;
+  rows=[preparing(a.id,a.title)];
+  for(let n=0;n<12;n++)historyChanged();
+  expect((await screen.findByTestId("task-receipt")).textContent).toBe(a.id);
+  expect(calls("trial_history")).toHaveLength(before+1);
+  fireEvent.click(screen.getByTestId("nav-home"));
+  const next=await screen.findByTestId("task-input") as HTMLTextAreaElement;
+  expect(next.value).toBe("");
+  change(next,"第二项汇总");submit();
+  await waitFor(()=>expect(send).toHaveBeenCalledTimes(2));
+  const b=submitted(1);
+  expect(b.id).not.toBe(a.id);
+  const doneA={...head,id:a.id,title:a.title,status:"review",generation:9,revision:1};
+  rows=[doneA];
+  await act(async()=>{finishFirst({...job,head:doneA});});
+  expect(next.value).toBe(b.title);
+  expect((screen.getByTestId("send-task") as HTMLButtonElement).disabled).toBe(true);
+  submit();expect(send).toHaveBeenCalledTimes(2);
+  rows=[preparing(b.id,b.title,2),doneA];historyChanged();
+  expect((await screen.findByTestId("task-receipt")).textContent).toBe(b.id);
+  fireEvent.click(screen.getByRole("button",{name:"今日任务"}));
+  expect(screen.getByTestId("board-confirm").textContent).toContain(a.title);
+  expect(screen.getByTestId("board-working").textContent).toContain(b.title);
+  expect(screen.getByTestId("board-done").textContent).not.toContain(a.title);
+  const doneB={...doneA,id:b.id,title:b.title};
+  rows=[doneB,doneA];
+  await act(async()=>{finishSecond({...job,head:doneB});});
+  await waitFor(()=>expect(screen.getByTestId("board-confirm").textContent).toContain(b.title));
+  expect(screen.getByTestId("task-receipt").textContent).toBe(b.id);
+  expect(calls("trial_create")).toHaveLength(2);
+});
+
+it("AC07B 切换项目列表后已接收的旧任务不跳转，旧通知不能让任务进度倒退",async()=>{
+  let finish!:(v:unknown)=>void;
+  send.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+  const input=await openHome();
+  change(input,"正在执行的任务");submit();
+  await waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
+  const a=submitted(0);
+  fireEvent.click(screen.getByTestId("nav-projects"));
+  rows=[preparing(a.id,a.title,5)];historyChanged();
+  fireEvent.click(screen.getByRole("button",{name:"今日任务"}));
+  await waitFor(()=>expect(screen.getByTestId("board-working").textContent).toContain("4 / 7 步"));
+  const prev=calls("trial_history").length;
+  rows=[preparing(a.id,a.title,2)];historyChanged();
+  await waitFor(()=>expect(calls("trial_history").length).toBeGreaterThan(prev));
+  expect(screen.getByTestId("board-working").textContent).toContain("4 / 7 步");
+  const done={...head,id:a.id,title:a.title,generation:10,revision:1,status:"review"};
+  rows=[done];
+  await act(async()=>{finish({...job,head:done});});
+  expect(screen.getByTestId("nav-projects").getAttribute("aria-current")).toBe("page");
+  expect(calls("trial_job")).toHaveLength(0);
+});
+
+it("AC07B 已收取的任务返回异常时，仅在仍查看这笔任务时提示，不污染另一张草稿",async()=>{
+  const original=vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation((async(cmd:string,a?:any)=>{
+    if(cmd==="trial_job")return {...job,head:rows.find(row=>row.id===a.id)};
+    return original(cmd,a);
+  }) as typeof invoke);
+  let reject!:(e:unknown)=>void;
+  send.mockReturnValueOnce(new Promise((_,fail)=>{reject=fail;}));
+  change(await openHome(),"保存后另开");submit();
+  await waitFor(()=>expect(send).toHaveBeenCalledTimes(1));
+  const a=submitted(0);
+  rows=[preparing(a.id,a.title)];historyChanged();
+  await screen.findByTestId("task-receipt");
+  fireEvent.click(screen.getByTestId("nav-home"));
+  const draft=screen.getByTestId("task-input") as HTMLTextAreaElement;
+  change(draft,"我在编辑另一条");
+  await act(async()=>reject("旧任务不可用"));
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(draft.value).toBe("我在编辑另一条");
 });
