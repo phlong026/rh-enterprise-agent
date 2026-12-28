@@ -1,4 +1,5 @@
 mod batch;
+mod budget;
 mod commands;
 mod deck_publish;
 mod distribution;
