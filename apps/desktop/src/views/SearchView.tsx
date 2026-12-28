@@ -6,7 +6,7 @@ import "./ProjectSearch.css";
 export type ProjectProps = {
   scope: string;
   onOpen: (id: string) => void;
-  onNew: (project: string, skillId?: string) => void;
+  onNew: (project: string, skillId?: string, preference?: import("../lib/trial").FormatPreference) => void;
 };
 
 export type Project = { name: string; tasks: number; updated_at: number };

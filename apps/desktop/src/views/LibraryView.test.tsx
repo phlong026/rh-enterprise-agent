@@ -95,7 +95,7 @@ it("用偏好新建前复核有效性，过期和已删除的偏好不再执行"
   call.mockResolvedValueOnce(prefs).mockResolvedValueOnce({ ...prefs, applied_skill: "builtin-weekly" }).mockResolvedValueOnce(empty);
   render(<LibraryView project="甲项目" onUse={onUse} />);
   fireEvent.click(await screen.findByRole("button", { name: "按偏好新建" }));
-  await waitFor(() => expect(onUse).toHaveBeenCalledWith("builtin-weekly"));
+  await waitFor(() => expect(onUse).toHaveBeenCalledWith("builtin-weekly", { project: "甲项目", revision: "revision-1" }));
   fireEvent.click(screen.getByRole("button", { name: "按偏好新建" }));
   await waitFor(() => expect(screen.queryByRole("button", { name: "按偏好新建" })).toBeNull());
   expect(onUse).toHaveBeenCalledTimes(1);
@@ -183,6 +183,6 @@ it("只开放记忆时按岗位保存格式，在宿主确认技能前绝不回�
   await screen.findByText(/请先同步并启用/);
   expect(onUse).not.toHaveBeenCalled();
   fireEvent.click(use);
-  await waitFor(() => expect(onUse).toHaveBeenCalledWith("s-minutes"));
+  await waitFor(() => expect(onUse).toHaveBeenCalledWith("s-minutes", { project: "甲项目", revision: "revision-1" }));
   expect(call).toHaveBeenLastCalledWith("list_project_library", { scope: "staff-1", project: "甲项目", query: "", useRevision: "revision-1" });
 });

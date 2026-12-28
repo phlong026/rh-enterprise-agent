@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import type { FormatPreference } from "../lib/trial";
 import "./LibraryView.css";
 
-type Props = { project: string; workspace?: string; onUse?: (skillId: string) => void };
+type Props = { project: string; workspace?: string; onUse?: (skillId: string, preference: FormatPreference) => void };
 type Source = { doc_id: string; title: string; bytes: number; version: string };
 type Hit = Pick<Source, "doc_id" | "title" | "version"> & { snippet: string; citation: string };
 type Scope = "project" | "personal";
@@ -95,7 +96,7 @@ function Panel({ project, workspace = "local", onUse }: Props) {
           setStatus("原偏好已失效或发生变化，请重新确认。");
         } else if (result.applied_skill !== (workspace === "local" ? "builtin-" : "s-") + chosen.kind) {
           setStatus(workspace === "local" ? "请先启用对应的内置技能。" : "请先同步并启用获准的企业技能。");
-        } else onUse?.(result.applied_skill);
+        } else onUse?.(result.applied_skill, { project, revision: applied.revision });
       }
     } catch (err) {
       if (!active.current || token !== request.current) return;

@@ -2,7 +2,7 @@ import {useState,useEffect,useLayoutEffect,useCallback,useMemo,useRef} from "rea
 import {listen} from "@tauri-apps/api/event";
 import Sidebar,{type ViewId} from "./components/Sidebar";
 import {Icon} from "./components/Icon";
-import {selectSkill,withSkill} from "./lib/skillSelection";
+import {invalidatePreference,preferenceMessage,selectSkill,withSkill} from "./lib/skillSelection";
 import TodayBoard from "./components/TodayBoard";
 import HomeView,{PaperWaves} from "./views/HomeView";
 import SkillsView from "./views/SkillsView";
@@ -11,7 +11,7 @@ import ProjectsView from "./views/ProjectsView";
 import ScheduleView from "./views/ScheduleView";
 import PreviewView from "./views/PreviewView";
 import SettingsView from "./views/SettingsView";
-import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type Header,type Identity,type Job} from "./lib/trial";
+import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type FormatPreference,type Header,type Identity,type Job} from "./lib/trial";
 import {inProject,listTrialSkills,matchTrialSkills,type TrialSkill} from "./lib/skillRuntime";
 
 const modelKey="rh-trial-loopback-port";
@@ -47,7 +47,31 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  useLayoutEffect(()=>{openedId.current=view==="job"?job?.head.id:undefined;},[view,job?.head.id]);
  const catalog=useRef(skills);
  useLayoutEffect(()=>{catalog.current=skills;},[skills]);
- const change=(d:Draft)=>{draftRef.current=d;setDraft(d);setMessage("");};
+ const change=useCallback((d:Draft)=>{draftRef.current=d;setDraft(d);setMessage("");},[]);
+ const checkPreference=useCallback(async(expected:FormatPreference,current:()=>boolean)=>{
+   let warning=preferenceMessage;
+   try{
+     const ok=await api.checkPreference(expected,draftRef.current.skill_id);
+     if(ok)return current();
+   }catch(e){warning="无法核验项目偏好，请重新选择技能。"+String(e);}
+   if(current()){
+     change(invalidatePreference(draftRef.current));
+     setMessage(warning);
+   }
+   return false;
+ },[api,change]);
+ useEffect(()=>{
+   const expected=draft.preference;
+   if(view!=="home"||!expected)return;
+   let request=0;
+   const recheck=()=>{
+     const token=++request;
+     void checkPreference(expected,()=>token===request&&viewRef.current==="home"&&draftRef.current.preference===expected);
+   };
+   recheck();
+   window.addEventListener("focus",recheck);
+   return()=>{request++;window.removeEventListener("focus",recheck);};
+ },[view,draft.preference,checkPreference]);
  const active=useMemo(()=>skills.filter(s=>s.state==="active"),[skills]);
  const loadSkills=useCallback(async()=>{
     const n=++skillSeq.current;
@@ -167,14 +191,18 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
    const d=draftRef.current;
    const n=navigation.current;
    let choice=selectSkill(skills,d);
-   if(choice.needsMatch){
+   if(choice.needsMatch||(d.preference&&choice.skill)){
      single.current=true;setSubmitBusy(true);setMessage("");
      const valid=()=>live.current&&n===navigation.current&&d===draftRef.current;
      try{
-       const match=await matchTrialSkills(d.title,d.options.project.trim());
-       if(!valid())return;
+       if(d.preference){
+         if(!await checkPreference(d.preference,valid)||!valid())return;
+       }else{
+         const match=await matchTrialSkills(d.title,d.options.project.trim());
+         if(!valid())return;
+         choice=selectSkill(skills,d,match);
+       }
        if(catalog.current!==skills){setMessage("技能列表已更新，请重新确认后提交。");return;}
-       choice=selectSkill(skills,d,match);
      }catch(e){if(valid())setMessage(String(e));return;}
      finally{single.current=false;if(live.current)setSubmitBusy(false);}
    }
@@ -188,7 +216,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
      setMessage("PDF 当前只保留文件信息，无法从中提取办公内容。请使用表格、普通文档或现场图片。");return;
    }
    const id=newId();
-   const payload=withSkill({...d,title},skill);
+   const payload=withSkill({...d,title},skill,d.preference);
    setSubmitBusy(true);single.current=true;setMessage("");
    // 一旦从历史读到这次创建已落库，便可查看、停止或继续提交第二单。
    // 旧单的异步返回不得再次释放新单的锁或跳转到先前页面。
@@ -225,16 +253,26 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
           void refresh();
           if(openedId.current===id)setError("已记录的任务未能返回结果，请从今日任务核对。");
         }
-        else setMessage(String(e));
+        else{
+          setMessage(String(e));
+          // 复核与宿主领取文件之间也可能发生删除，不能靠解析错误文案判断。
+          const expected=d.preference;
+          if(expected&&draftRef.current.preference===expected){
+            void checkPreference(expected,()=>live.current&&viewRef.current==="home"&&draftRef.current.preference===expected);
+          }
+        }
       }
    }finally{if(!released)release();}
  }
- function onNew(project:string,skillId?:string){
+ function onNew(project:string,skillId?:string,preference?:FormatPreference){
     const d=draftRef.current;
     const keep=active.some(s=>s.skill_id===d.skill_id&&inProject(s,project));
     const selected=skillId?active.find(s=>s.skill_id===skillId&&inProject(s,project)):undefined;
     if(skillId&&!selected){setError("该技能已变化，请重新选择来源和版本。");return;}
-    const next=skillId||!keep?withSkill(d,selected):d;
+    let next=d;
+    if(skillId)next=withSkill(d,selected,preference);
+    else if(d.preference&&(d.preference.project!==project||!keep))next=invalidatePreference(d);
+    else if(!keep&&!d.preference_invalid)next=withSkill(d,undefined);
     change({...next,options:{...d.options,project}});navigate("home");
  }
  function changePort(p:number|null){

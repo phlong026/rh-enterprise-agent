@@ -12,6 +12,7 @@ fn req(skill: &str) -> NewJob {
         skill_id: format!("builtin-{skill}"),
         skill_pin: None,
         skill_digest: None,
+        preference: None,
         files: vec![],
         options: OfficeOptions::default(),
         model_port: None,
@@ -626,12 +627,13 @@ fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
 mod egress;
 mod inspection;
 mod live_model;
+#[path = "../../library/managed_tests.rs"]
+mod managed_library;
 mod offline;
 mod outage;
+mod preference;
 mod preflight;
 mod preview;
 mod progress;
 mod project;
 mod selection;
-#[path = "../../library/managed_tests.rs"]
-mod managed_library;

@@ -37,6 +37,13 @@ const LIMIT: usize = 200;
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
+pub(super) struct FormatChoice {
+    project: String,
+    revision: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct NewJob {
     pub(super) id: String,
     pub(super) title: String,
@@ -45,6 +52,8 @@ pub struct NewJob {
     pub(super) skill_pin: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) skill_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preference: Option<FormatChoice>,
     pub(super) files: Vec<String>,
     pub(super) options: OfficeOptions,
     pub(super) model_port: Option<u16>,
@@ -431,6 +440,18 @@ fn create_new(
         job.skill = Some(skill);
     } else if bound {
         return Err(CHANGED.into());
+    }
+    if let Some(choice) = &request.preference {
+        const RESELECT: &str = "项目或偏好已变化，请重新选择技能。";
+        if choice.project != request.options.project.trim() || choice.revision.len() != 64 {
+            return Err(RESELECT.into());
+        }
+        let project = crate::library::Workspace::bind(root, &scope, &choice.project)?;
+        project.verify_choice(
+            &store,
+            &choice.revision,
+            job.skill.as_ref().ok_or(RESELECT)?,
+        )?;
     }
     // 在确认所选版本后才消耗一次性材料，换版被拦时员工可以重新选择并继续提交。
     let sources = match prepared {
@@ -1137,6 +1158,7 @@ pub(super) fn smoke_business(
                 skill_id,
                 skill_pin: Some(personal.activation_id.clone()),
                 skill_digest: Some(personal.digest.clone()),
+                preference: None,
                 files: vec![],
                 options,
                 model_port: port,
@@ -1220,6 +1242,7 @@ pub(super) fn smoke_business(
                 skill_id: "builtin-recon".into(),
                 skill_pin: None,
                 skill_digest: None,
+                preference: None,
                 files: vec![],
                 options: Default::default(),
                 model_port: None,

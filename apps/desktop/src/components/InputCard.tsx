@@ -1,6 +1,6 @@
 import {useEffect,useLayoutEffect,useMemo,useRef,useState,type KeyboardEvent} from "react";
 import {inProject,matchTrialSkills,type TrialSkill,type SkillKind,type TrialSkillMatch} from "../lib/skillRuntime";
-import {currentScores,selectSkill,visibleSkills,withSkill} from "../lib/skillSelection";
+import {currentScores,invalidatePreference,preferenceMessage,selectSkill,visibleSkills,withSkill} from "../lib/skillSelection";
 import {blankDraft,byteText,descFor,titleFor,type Attachment,type Draft,type OfficeOptions,type TrialApi} from "../lib/trial";
 import {Icon} from "./Icon";
 
@@ -115,6 +115,8 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
    setLoading(true);error("");
    try{
      const project=kind==="weekly"?"云栖庭院":"试用样例";
+     if(d.preference_invalid)throw Error(preferenceMessage);
+     if(d.preference&&d.preference.project!==project)throw Error("样例属于其他项目，请先手动选择技能或切换为自动匹配。");
      const visible=visibleSkills(skills,project);
      const candidates=visible.filter(s=>s.kind===kind);
      if(d.skill_id&&!current)throw Error(selection.error??"所选技能未生效，请重新选择。");
@@ -130,7 +132,7 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
      if(latest.current.skills!==skills){
        error("技能列表已更新，请核对版本后重新选择样例。");setMenu(null);return;
      }
-     const draft=withSkill(blankDraft(),skill);
+     const draft=withSkill(blankDraft(),skill,selected?d.preference:undefined);
      draft.files=files;draft.title=titleFor(kind);draft.useModel=d.useModel;
      draft.options.project=project;
      if(kind==="weekly")Object.assign(draft.options,{project:"云栖庭院",period:"2026 年第 52 周",previous_pct:60,planned_pct:79,next_week:"完成庭院铺装，复核装饰工程质量"});
@@ -154,14 +156,15 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
        const next={...d,options};
        const moved=d.skill_id&&options.project.trim()!==d.options.project.trim();
        const clear=moved&&!skills.some(s=>s.skill_id===d.skill_id&&s.state==="active"&&inProject(s,options.project));
-       change(clear?withSkill(next,undefined):next);
+       change(moved&&d.preference?invalidatePreference(next):clear?withSkill(next,undefined):next);
      }}/>}
      <div className="toolbar">
        <button className="icon-btn" title="更多选项" aria-label="更多选项" aria-expanded={menu==="options"} onClick={()=>show("options")}><Icon name="plus" size={20}/></button>
        <button type="button" data-testid="pick-files" disabled={busy||loading} onClick={()=>{setMenu(null);pick();}}><Icon name="projects"/>本机文件</button>
        <span className="bar"/>
-       <button className="tool-skill" data-testid="task-skill" onClick={()=>show("skills")} aria-expanded={menu==="skills"} title={selection.error}>
+       <button className="tool-skill" data-testid="task-skill" onClick={()=>show("skills")} aria-expanded={menu==="skills"} title={selection.error??(d.preference?"按项目偏好选用 · "+d.preference.project:undefined)}>
          <Icon name="skills"/><span>{current?.name??selection.displayName??"本地技能"}</span>
+         {d.preference&&current&&<small>按偏好</small>}
          {d.skill_id&&d.skill_version&&<small>{selection.error?"原选 ":""}v{d.skill_version}</small>}
          {selection.needsMatch&&<small>待匹配</small>}{selection.error&&<small>请选择</small>}<Icon name="down" size={13}/>
        </button>

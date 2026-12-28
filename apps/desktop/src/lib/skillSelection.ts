@@ -1,5 +1,5 @@
 import {inProject, type TrialSkill, type TrialSkillMatch} from "./skillRuntime";
-import {inferKind, type Draft} from "./trial";
+import {inferKind, type Draft, type FormatPreference} from "./trial";
 
 type Selection = {
   skill?: TrialSkill;
@@ -24,14 +24,22 @@ export function skillPin(skill: TrialSkill): string | undefined {
 }
 
 /** 仅在主动选用、填入样例或提交已核对的匹配结果时调用，刷新目录不能改写草稿。 */
-export function withSkill(d: Draft, skill: TrialSkill | undefined): Draft {
+export function withSkill(d: Draft, skill: TrialSkill | undefined, preference?: FormatPreference): Draft {
   return {
     ...d,
+    preference: skill ? preference : undefined,
+    preference_invalid: undefined,
     skill_id: skill?.skill_id ?? "",
     skill_pin: skill && skillPin(skill),
     skill_version: skill?.version,
     skill_digest: skill?.digest,
   };
+}
+
+export const preferenceMessage = "项目或偏好已变化，请重新选择技能。";
+export function invalidatePreference(d: Draft): Draft {
+  // 保留用户材料和描述。在用户明确选择之前，禁止从描述或附件重新推断同一技能。
+  return {...withSkill(d, undefined), preference_invalid: true};
 }
 
 type Candidate = TrialSkillMatch["candidates"][number];
@@ -63,6 +71,9 @@ function namedSkills(skills: readonly TrialSkill[], title: string) {
 }
 
 export function selectSkill(skills: readonly TrialSkill[], d: Draft, match?: TrialSkillMatch): Selection {
+  if (d.preference_invalid || (d.preference && (!d.skill_id || d.preference.project !== d.options.project.trim()))) {
+    return {error: preferenceMessage, displayName: "偏好已失效"};
+  }
   const visible = visibleSkills(skills, d.options.project);
   if (d.skill_id) {
     const skill = visible.find(s => s.skill_id === d.skill_id);

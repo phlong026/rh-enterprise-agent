@@ -52,6 +52,7 @@ fn publish_child(id: &str) {
         skill_id: format!("builtin-{kind}"),
         skill_pin: None,
         skill_digest: None,
+        preference: None,
         files: vec![],
         options,
         model_port: None,

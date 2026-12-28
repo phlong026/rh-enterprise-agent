@@ -166,8 +166,15 @@ pub async fn list_project_library(
     project: String,
     query: String,
     use_revision: Option<String>,
+    preference_only: Option<bool>,
 ) -> Result<Snapshot, String> {
     work(app, scope, project, move |w| {
+        if preference_only == Some(true) {
+            if !query.is_empty() {
+                return Err(CHANGED.into());
+            }
+            return w.check_choice(use_revision.as_deref().ok_or(CHANGED)?);
+        }
         w.list(&query, use_revision.as_deref())
     })
     .await
@@ -559,17 +566,38 @@ impl Workspace<'_> {
             })
         })?;
         if let Some(revision) = use_revision {
-            self.apply(&db, &mut snapshot, revision)?;
+            snapshot.applied_skill = self.resolve_choice(&db, &snapshot.memories, revision)?;
         }
         Ok(snapshot)
     }
 
-    fn apply(&self, db: &Store, snapshot: &mut Snapshot, expected: &str) -> Result<(), String> {
+    // 首页恢复与提交前只需复核格式，不能顺带打开项目资料或返回备注正文。
+    fn check_choice(&self, expected: &str) -> Result<Snapshot, String> {
         self.access.require_memory()?;
-        let matching =
-            |m: &Preference| m.effective && m.row.key == "format" && m.revision == expected;
-        let Some(format) = snapshot.memories.iter().find(|m| matching(m)) else {
-            return Ok(());
+        let db = self.open()?;
+        let rows = preferences(&db, self.project)?;
+        Ok(Snapshot {
+            project: self.project.into(),
+            access: self.access.clone(),
+            applied_skill: self.resolve_choice(&db, &rows, expected)?,
+            memories: vec![],
+            sources: vec![],
+            hits: vec![],
+            invalidated: 0,
+        })
+    }
+
+    fn format_target(
+        &self,
+        memories: &[Preference],
+        expected: &str,
+    ) -> Result<Option<(String, &'static str)>, String> {
+        self.access.require_memory()?;
+        let Some(format) = memories
+            .iter()
+            .find(|m| m.effective && m.row.key == "format" && m.revision == expected)
+        else {
+            return Ok(None);
         };
         let value = format.row.value.as_str();
         if !self.access.formats.contains(&value) {
@@ -584,21 +612,45 @@ impl Workspace<'_> {
         } else {
             "builtin-"
         };
-        let skill_id = format!("{prefix}{kind}");
+        Ok(Some((format!("{prefix}{kind}"), *kind)))
+    }
+
+    // 领取业务文件前再次使用当前工作区、有效偏好和已经核实的技能。调用方不能用
+    // 同名技能或另一项目的版本代替选择，也不能借此重新激活已经撤销的技能。
+    pub(crate) fn verify_choice(
+        &self,
+        db: &Store,
+        expected: &str,
+        skill: &crate::skill_runtime::ResolvedSkill,
+    ) -> Result<(), String> {
+        self.guarded(|| {
+            let rows = preferences(db, self.project)?;
+            let (id, kind) = self.format_target(&rows, expected)?.ok_or(CHANGED)?;
+            if skill.skill_id != id
+                || skill.kind != kind
+                || (!skill.project.is_empty() && skill.project != self.project)
+            {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn resolve_choice(
+        &self,
+        db: &Store,
+        memories: &[Preference],
+        expected: &str,
+    ) -> Result<Option<String>, String> {
+        let Some((skill_id, _)) = self.format_target(memories, expected)? else {
+            return Ok(None);
+        };
         // 只解析获准且已生效的同源版本，受管偏好不能回退到个人或内置技能。
         let skill = crate::skill_runtime::resolve(self.root, &skill_id)
             .map_err(|reason| format!("请先核对技能的同步和生效状态。{reason}"))?;
-        if skill.kind != *kind || (!skill.project.is_empty() && skill.project != self.project) {
-            return Err(CHANGED.into());
-        }
         // 核对技能期间另一窗口可能已删除、覆盖偏好或超过有效期。
-        self.guarded(|| {
-            if !preferences(db, self.project)?.iter().any(matching) {
-                return Err(CHANGED.into());
-            }
-            snapshot.applied_skill = Some(skill_id);
-            Ok(())
-        })
+        self.verify_choice(db, expected, &skill)?;
+        Ok(Some(skill_id))
     }
 }
 
@@ -634,6 +686,28 @@ mod tests {
             days: Some(7),
             expected: None,
         }
+    }
+
+    #[test]
+    fn draft_recheck_never_reads_project_index_or_returns_notes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = Workspace::bind(tmp.path(), "local", "甲").unwrap();
+        let saved = w.save(&memory("project", "docx")).unwrap();
+        let revision = &saved.memories[0].revision;
+        let mut note = memory("personal", "仅测试用的私人说明");
+        note.key = "note".into();
+        w.save(&note).unwrap();
+        let db = w.open().unwrap();
+        db.set_meta(&meta_key("甲"), "broken-index").unwrap();
+        assert!(w.list("", None).is_err());
+        let checked = w.check_choice(revision).unwrap();
+        assert_eq!(checked.applied_skill.as_deref(), Some("builtin-minutes"));
+        assert!(
+            checked.sources.is_empty() && checked.hits.is_empty() && checked.memories.is_empty()
+        );
+        assert_eq!(checked.invalidated, 0);
+        assert!(w.check_choice("old").unwrap().applied_skill.is_none());
+        assert!(w.list("", None).is_err());
     }
 
     #[test]

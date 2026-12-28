@@ -96,7 +96,15 @@ fn managed_library_and_preference_roundtrip() {
     assert_eq!(from_pref["applied_skill"], "s-minutes");
     let mut request = req("minutes");
     request.skill_id = from_pref["applied_skill"].as_str().unwrap().into();
+    request.skill_pin = Some(actual.activation_id.clone());
+    request.skill_digest = Some(actual.digest.clone());
+    request.preference = Some(FormatChoice {
+        project: project.into(),
+        revision: revision.into(),
+    });
     request.options.project = project.into();
+    let mut later = request.clone();
+    later.id = random_token("task").unwrap();
     let job = create(&a, &rt, request, sample(&rt, "D")).unwrap();
     assert!(job.can_finalize, "{}", job.error);
     assert_eq!(
@@ -176,6 +184,7 @@ fn managed_library_and_preference_roundtrip() {
     assert_eq!(found["memories"], json!([]));
     assert!(docs.list("", Some(revision)).is_err() && docs.forget(id, revision).is_err());
     assert!(docs.save(&format).is_err());
+    assert!(create(&a3, &rt, later.clone(), sample(&rt, "D")).is_err());
     session::sign_out().unwrap();
 
     configure(&both);
@@ -183,6 +192,7 @@ fn managed_library_and_preference_roundtrip() {
     let restored = Workspace::bind(&a4, &scope4, project).unwrap();
     restored.forget(id, revision).unwrap();
     assert!(json!(restored.list("", Some(revision)).unwrap())["applied_skill"].is_null());
+    assert!(create(&a4, &rt, later, sample(&rt, "D")).is_err());
     let hit = &found["hits"][0];
     let cleaned = json!(
         restored

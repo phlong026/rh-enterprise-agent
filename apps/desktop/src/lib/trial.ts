@@ -24,7 +24,8 @@ export type Job={
   approved_fields:Record<string,number>|null;batch?:WorkflowBatch|null;
 };
 export type Ticket={id:string;task_id:string;generation:number;revision:number;sha256:string;target:string;bytes:number;expires_at:number};
-export type Draft={title:string;skill_pin?:string;skill_version?:string;skill_digest?:string;skill_id:string;files:Attachment[];options:OfficeOptions;useModel:boolean};
+export type FormatPreference={project:string;revision:string};
+export type Draft={title:string;skill_pin?:string;skill_version?:string;skill_digest?:string;skill_id:string;preference?:FormatPreference;preference_invalid?:boolean;files:Attachment[];options:OfficeOptions;useModel:boolean};
 export const blankOptions=():OfficeOptions=>({project:"",title:"",period:"",previous_pct:null,planned_pct:null,next_week:"",page_notes:[],page_titles:[]});
 export const blankDraft=():Draft=>({title:"",skill_id:"",options:blankOptions(),files:[],useModel:false});
 export const timeText=(timestamp:number)=>new Date(timestamp).toLocaleString("zh-CN",{month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false});
@@ -60,7 +61,11 @@ export function trial(scope:string) {
     history:()=>call<Header[]>("trial_history"),
     job:(id:string,revision?:number)=>call<Job>("trial_job",{id,revision:revision??null}),
     sample:(example:string)=>call<Attachment[]>("sample_attachments",{example}),
-    create:(id:string,d:Draft,port:number|null)=>call<Job>("trial_create",{request:{id,title:d.title.trim(),skill_id:d.skill_id,skill_pin:d.skill_pin,skill_digest:d.skill_digest,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
+    checkPreference:async(p:FormatPreference,skillId:string)=>{
+      const row=await call<{project:string;applied_skill:string|null}>("list_project_library",{project:p.project,query:"",useRevision:p.revision,preferenceOnly:true});
+      return row.project===p.project&&row.applied_skill===skillId;
+    },
+    create:(id:string,d:Draft,port:number|null)=>call<Job>("trial_create",{request:{id,title:d.title.trim(),skill_id:d.skill_id,skill_pin:d.skill_pin,skill_digest:d.skill_digest,preference:d.preference,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
     revise:(h:Header,d:Draft,port:number|null)=>call<Job>("trial_revise",{request:{id:h.id,generation:h.generation,skill_id:d.skill_id,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
     photos:(j:Job)=>call<string[]>("trial_photos",{id:j.head.id,revision:j.head.revision,sha:j.sha256}),
     action:(h:Header,action:"check_output"|"reveal"|"cancel"|"check_model"|"acknowledge")=>call<Job>("trial_action",{id:h.id,generation:h.generation,action}),

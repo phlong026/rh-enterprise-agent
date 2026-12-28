@@ -34,7 +34,7 @@ it("项目页从真实目录进入原任务，按项目新建并传入偏好", a
   fireEvent.click(screen.getByRole("button", { name: "新建任务" }));
   expect(props.onNew).toHaveBeenCalledWith("云栖庭院");
   fireEvent.click(await screen.findByRole("button", { name: "按偏好新建" }));
-  await waitFor(() => expect(props.onNew).toHaveBeenCalledWith("云栖庭院", "builtin-minutes"));
+  await waitFor(() => expect(props.onNew).toHaveBeenCalledWith("云栖庭院", "builtin-minutes", { project: "云栖庭院", revision: "r1" }));
   expect(screen.queryByTestId("probe-office")).toBeNull();
   expect(screen.queryByTestId("export-recon-a")).toBeNull();
 });
@@ -110,7 +110,7 @@ it("企业项目按偏好新建时只采用在本会话复核过的企业技能"
   });
   render(<ProjectsView {...props} scope="staff" />);
   fireEvent.click(await screen.findByRole("button", { name: "按偏好新建" }));
-  await waitFor(() => expect(props.onNew).toHaveBeenCalledWith("云栖庭院", "s-minutes"));
+  await waitFor(() => expect(props.onNew).toHaveBeenCalledWith("云栖庭院", "s-minutes", { project: "云栖庭院", revision: "r1" }));
   expect(call).toHaveBeenCalledWith("list_project_library",
     { scope: "staff", project: "云栖庭院", query: "", useRevision: "r1" });
 });
