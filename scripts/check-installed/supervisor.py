@@ -64,6 +64,22 @@ def _macos(argv, cwd, env, timeout):
                 "stderr": errors.read(4096).decode("utf8", errors="replace")}
 
 
+def job_count(read_counts, flag, exit_code, grace=2):
+    """Allow the job's active count to settle after the worker exits, never its total."""
+    deadline = time.monotonic() + grace
+    total, active = read_counts()
+    while active and time.monotonic() < deadline:
+        time.sleep(.02)
+        total, active = read_counts()
+    restart = is_recheck(flag)
+    # Reopening uses only this worker and the app. No Node or other child is expected.
+    valid_count = total == 2 if restart else total >= (3 if exit_code == 0 else 2)
+    if active or not valid_count:
+        mode = "recheck" if restart else "smoke"
+        raise RuntimeError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
+    return total
+
+
 def _windows(argv, cwd, env, timeout):
     """Assign a waiting worker to a fresh Windows Job before allowing the app to start."""
     from ctypes import wintypes as win
@@ -109,14 +125,12 @@ def _windows(argv, cwd, env, timeout):
         if worker.returncode:
             raise RuntimeError("独立作业中的自检启动器失败")
         values = json.loads(output)
-        count = Accounting()
-        query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)  # BasicAccountingInformation
-        # Reopening uses only this worker and the app. No Node or other child is expected.
-        valid_count = count.total == 2 if is_recheck(argv[-1]) else count.total >= (
-            3 if values["exit_code"] == 0 else 2)
-        if count.active or not valid_count:
-            raise RuntimeError("Windows 作业仍有子进程，或未观察到预期的进程")
-        values.update(tree_empty=True, tracker="windows-job-object", processes=count.total)
+        def read_counts():
+            count = Accounting()
+            query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)  # BasicAccountingInformation
+            return count.total, count.active
+        total = job_count(read_counts, argv[-1], values["exit_code"])
+        values.update(tree_empty=True, tracker="windows-job-object", processes=total)
         return values
     except BaseException:
         # The Job is unnamed and contains only the worker and descendants of this run.

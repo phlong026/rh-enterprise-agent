@@ -33,6 +33,19 @@ def simple_archive(target, kind):
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_windows_job_waits_for_accounting_to_settle_and_checks_total(self):
+        stale = iter([(15, 1), (15, 0)])
+        with patch.object(supervisor.time, "sleep") as sleep:
+            self.assertEqual(supervisor.job_count(lambda: next(stale), "--trial-smoke", 0), 15)
+            sleep.assert_called_once()
+        self.assertEqual(supervisor.job_count(lambda: (2, 0), "--trial-recheck=777", 0), 2)
+        self.assertEqual(supervisor.job_count(lambda: (2, 0), "--trial-smoke", 2), 2)
+        for flag, total in [("--trial-smoke", 2), ("--trial-recheck=777", 3)]:
+            with self.assertRaisesRegex(RuntimeError, "total=" + str(total)):
+                supervisor.job_count(lambda: (total, 0), flag, 0)
+        with self.assertRaisesRegex(RuntimeError, "active=1"):
+            supervisor.job_count(lambda: (20, 1), "--trial-smoke", 0, grace=0)
+
     def test_chinese_evidence_log_on_a_redirected_windows_code_page(self):
         result = subprocess.run(
             [sys.executable, "-B", qa.__file__, "--help"],

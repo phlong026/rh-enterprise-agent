@@ -396,6 +396,7 @@ def inspect_install(source, evidence, audit, deny, required):
             else:
                 copy = good
             audit["phase"] = case
+            print("安装副本复验", case, flush=True)
             row = check_launch(copy, base / ("w" + str(index)), evidence, before, case,
                                platform, arch, workflow, bindings, deny, skip, require_restart=required)
             if case == "first":
