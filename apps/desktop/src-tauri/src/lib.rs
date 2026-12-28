@@ -9,6 +9,7 @@ mod migration;
 mod netcheck;
 mod paths;
 mod preview;
+mod publish;
 mod progress;
 mod recon;
 mod recovery;
