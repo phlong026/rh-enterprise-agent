@@ -1,0 +1,24 @@
+# Node
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust
+target/
+**/*.rs.bk
+
+# Tauri
+src-tauri/gen/
+
+# 环境与密钥（本仓库任何提交不得包含真实凭据）
+.env
+.env.*
+*.local
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 测试与覆盖率
+coverage/
+*.lcov
