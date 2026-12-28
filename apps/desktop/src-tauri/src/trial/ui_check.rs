@@ -4,12 +4,71 @@ use super::*;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_check_records_only_public_categories_and_step_counts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = paths::ensure_data_layout(tmp.path()).unwrap();
+        let d = failure(&root, 105);
+        assert_eq!(d["stopped_at"], 105);
+        assert_eq!(d["jobs"], json!([]));
+        assert_eq!(
+            error_category("本机工具启动失败，请检查安装包"),
+            "host_start"
+        );
+        assert_eq!(error_category("/tmp/private 18228222"), "other");
+        assert!(!d.to_string().contains(tmp.path().to_str().unwrap()));
+    }
+}
+
 pub(super) fn requested(arg: Option<&str>) -> bool {
     arg == Some("--trial-ui-smoke")
 }
 
 pub(crate) fn enabled() -> bool {
     requested(std::env::args().nth(1).as_deref())
+}
+
+fn error_category(message: &str) -> &'static str {
+    if message.is_empty() {
+        return "none";
+    }
+    for (prefix, code) in [
+        ("本机工具启动", "host_start"),
+        ("本机工具未正常响应", "host_response"),
+        ("本机工具未正常结束", "host_exit"),
+        ("本机工具校验", "host_check"),
+        ("随包办公运行时", "runtime"),
+        ("任务库", "database"),
+        ("文件", "file"),
+        ("技能", "skill"),
+        ("已停止", "cancelled"),
+        ("当前", "eligibility"),
+    ] {
+        if message.starts_with(prefix) {
+            return code;
+        }
+    }
+    "other"
+}
+
+fn failure(root: &Path, phase: u16) -> Value {
+    let diagnose =
+        || -> Result<Vec<Value>, String> {
+            let store = jobs::open(root)?;
+            jobs::list(&store)?.iter().take(3).map(|head|{
+            let j=jobs::load(&store,&head.id)?.job;
+            let status=match head.status.as_str(){
+                "awaiting"|"preparing"|"review"|"failed"|"done"|"publishing"=>head.status.as_str(),
+                _=>"other",
+            };
+            Ok(json!({"state":status,"completed":j.batch.as_ref().map(|b|b.completed.len()),
+                "preview":!j.preview.is_null(),"reason":error_category(&j.error)}))
+        }).collect()
+        };
+    json!({"verified":false,"stopped_at":phase,"jobs":diagnose().ok()})
 }
 
 pub(super) fn proof(root: &Path) -> Result<Value, String> {
@@ -84,7 +143,7 @@ pub async fn trial_ui_check(app: tauri::AppHandle, phase: u16) -> Result<bool, S
         let report = if phase == 1 {
             proof(&root)?
         } else {
-            json!({"verified":false,"stopped_at":phase})
+            failure(&root, phase)
         };
         let bytes = serde_json::to_vec_pretty(&report).map_err(|_| "界面验收报告未生成")?;
         let dest = root.parent().ok_or("验收目录无效")?.join("ui-report.json");

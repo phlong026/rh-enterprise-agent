@@ -16,6 +16,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalize_packaged_node_paths_before_loading_and_launching() {
+        let root = tempfile::tempdir().unwrap();
+        let proof = root.path().join("荣赫 试用");
+        std::fs::create_dir(&proof).unwrap();
+        let canonical = proof.canonicalize().unwrap();
+        let dir = runtime_dir(&canonical);
+        assert!(dir.is_absolute());
+        assert_eq!(dir, sidecar::normalize_path(canonical).join("runtime"));
+        #[cfg(windows)]
+        assert_eq!(
+            runtime_dir(Path::new(r"\\?\C:\荣赫 试用")),
+            Path::new(r"C:\荣赫 试用\runtime")
+        );
+    }
+
+    #[test]
     fn runtime_check_is_bounded_and_rejects_invalid_or_interrupted_files() {
         use std::io::{self, Read};
         struct Bounded<'a>(&'a [u8]);
@@ -130,9 +146,15 @@ pub(super) struct Runtime {
     samples: PathBuf,
 }
 
+// Windows 打包应用的 Tauri resource_dir 来源于规范化的可执行文件。
+// 使用与调试版本相同的路径格式，确保 Node 把入口脚本当作普通本机路径。
+fn runtime_dir(resources: &Path) -> PathBuf {
+    sidecar::normalize_path(resources.to_owned()).join("runtime")
+}
+
 impl Runtime {
     pub(super) fn bundled(resources: &Path) -> Result<Self, String> {
-        let dir = resources.join("runtime");
+        let dir = runtime_dir(resources);
         let program = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
         let script = dir.join("agent-host.mjs");
         if !program.is_file() || !script.is_file() {

@@ -99,6 +99,7 @@ try {
     if (-not [IO.File]::Exists($uiProof)) { throw ('没有生成界面记录，退出码为 ' + $process.ExitCode) }
     $ui = [IO.File]::ReadAllText($uiProof, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($process.ExitCode -ne 0 -or $ui.verified -isnot [bool] -or -not $ui.verified) {
+        Write-Host ($ui.jobs | ConvertTo-Json -Compress -Depth 3)
         throw ('界面验收未通过，最后阶段为 ' + $ui.stopped_at)
     }
 } finally { $process.Dispose() }

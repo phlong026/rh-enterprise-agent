@@ -6,13 +6,14 @@ const byId=(id:string)=>document.querySelector<HTMLElement>('[data-testid="'+id+
 const button=(label:string)=>Array.from(document.querySelectorAll<HTMLButtonElement>("button"))
   .find(b=>b.textContent?.trim()===label || b.getAttribute("aria-label")===label);
 
-function waitFor<T>(read:()=>T|null|undefined|false):Promise<NonNullable<T>>{
+function waitFor<T>(read:()=>T|null|undefined|false,timeout=12000):Promise<NonNullable<T>>{
   return new Promise((resolve,reject)=>{
     const start=Date.now();
     const check=()=>{
-      const current=read();
+      let current;
+      try{current=read();}catch(error){reject(error);return;}
       if(current)return resolve(current);
-      if(Date.now()-start>=12000)return reject(Error("界面未就绪"));
+      if(Date.now()-start>=timeout)return reject(Error("界面未就绪"));
       window.setTimeout(check,35);
     };
     check();
@@ -63,7 +64,13 @@ export async function verifyDesktop(){
       phase=base+5;
       await finish(1000+phase);
       await test("send-task");
-      const preview=await waitFor(()=>byId("office-preview"));
+      const preview=await waitFor(()=>{
+        const node=byId("office-preview");
+        if(node)return node;
+        if(byId("task-error")){phase=base+20;throw Error("任务提交失败");}
+        if(document.querySelector(".task-page [role=alert]")){phase=base+21;throw Error("任务处理失败");}
+        return null;
+      },30000);
       if(preview.querySelector(".op-empty"))throw Error("没有结构化预览");
       phase=base+6;
       if(kind==="weekly"){

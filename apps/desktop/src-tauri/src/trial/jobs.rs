@@ -110,7 +110,7 @@ pub struct Job {
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Record {
-    job: Job,
+    pub(super) job: Job,
     pub(super) sources: Vec<Source>,
     request_hash: String,
     #[serde(default)]
