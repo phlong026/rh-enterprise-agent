@@ -34,6 +34,31 @@ mod tests {
     }
 
     #[test]
+    fn only_inference_can_pass_explicit_decline_to_signature_verification() {
+        let message = |status: &str, body: &str| {
+            format!(
+                "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        let sample = r#"{"receipt":{"status":"not_accepted","reason":"quota","signature":"test"}}"#;
+        let denied = message("402", sample);
+        assert!(response(denied.as_bytes()).is_err());
+        assert_eq!(
+            parse_response(denied.as_bytes(), true).unwrap()["status"],
+            "not_accepted"
+        );
+        for (code, body) in [
+            ("404", sample),
+            ("503", sample),
+            ("503", r#"{"error":"服务器故障"}"#),
+            ("402", r#"{"receipt":{"status":"settled"}}"#),
+        ] {
+            assert!(parse_response(message(code, body).as_bytes(), true).is_err());
+        }
+    }
+
+    #[test]
     fn loopback_only_builds_fixed_requests() {
         assert!(request(11, "/v1/policy", None, None, 5, || false).is_err());
         assert!(
@@ -79,7 +104,12 @@ fn split_line(bytes: &[u8]) -> Result<(&str, &[u8]), String> {
     ))
 }
 
+#[cfg(test)]
 fn response(raw: &[u8]) -> Result<Value, String> {
+    parse_response(raw, false)
+}
+
+fn parse_response(raw: &[u8], inference: bool) -> Result<Value, String> {
     if raw.len() > LIMIT {
         return Err("本机服务响应过大".into());
     }
@@ -88,8 +118,11 @@ fn response(raw: &[u8]) -> Result<Value, String> {
     if !matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
         return Err(BAD.into());
     }
-    match parts.next() {
+    let code = parts.next();
+    let decline = inference && matches!(code, Some("402" | "503"));
+    match code {
         Some("200" | "201") => {}
+        _ if decline => {}
         Some("401" | "403") => return Err("访问已被拒绝，请核对配对、设备、岗位及授权".into()),
         Some("404") => return Err("未找到对应服务或原始请求".into()),
         Some("409" | "402" | "429") => {
@@ -141,7 +174,21 @@ fn response(raw: &[u8]) -> Result<Value, String> {
         }
         rest = &decoded;
     }
-    serde_json::from_slice(rest).map_err(|_| BAD.into())
+    let mut value: Value = serde_json::from_slice(rest).map_err(|_| BAD)?;
+    if decline {
+        let row = value.get_mut("receipt").ok_or(BAD)?;
+        if row["status"] != "not_accepted"
+            || !matches!(
+                (code, row["reason"].as_str()),
+                (Some("402"), Some("quota")) | (Some("503"), Some("frozen" | "not_configured"))
+            )
+        {
+            return Err(BAD.into());
+        }
+        // 此处只提取未受理凭证，任务层仍须逐项核对内容及配对公钥签名。
+        return Ok(row.take());
+    }
+    Ok(value)
 }
 
 /// 只接受宿主生成的固定 API 路径和小型 JSON，不解析 URL。调用方决定是否获得授权。
@@ -199,7 +246,7 @@ pub(super) fn request(
             return Err(CANCEL.into());
         }
         match tcp.read(&mut buf) {
-            Ok(0) => return response(&result),
+            Ok(0) => return parse_response(&result, data.is_some() && path == "/v1/gateway/infer"),
             Ok(n) if result.len() + n <= LIMIT => result.extend_from_slice(&buf[..n]),
             Ok(_) => return Err("本机服务响应过大".into()),
             Err(e)

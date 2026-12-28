@@ -60,6 +60,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-managed.mjs --default-route
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-managed.mjs --declined
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-managed.mjs --declined-frozen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-managed.mjs --declined-quota
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-managed.mjs --outage
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-managed.mjs --offline

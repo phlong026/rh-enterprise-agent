@@ -1002,6 +1002,21 @@ fn read_inference(i: &mut Inference, response: &Value) -> Result<(), String> {
     Ok(())
 }
 
+fn read_decline(root: &Path, i: &mut Inference, row: &Value) -> Result<(), String> {
+    if i.route != "enterprise"
+        || !i.output.is_empty()
+        || i.cost_cents.is_some()
+        || i.tokens.is_some()
+    {
+        return Err(LOCKED.into());
+    }
+    let reason = session::verified_decline(root, &i.request_id, &i.model, &i.fields, row)?;
+    i.status = "failed".into();
+    i.cost_cents = Some(0);
+    i.error = format!("{reason}。企业网关确认未受理，未调用模型或扣除试用分。");
+    Ok(())
+}
+
 fn review_model(
     root: &Path,
     id: &str,
@@ -1076,8 +1091,13 @@ fn review_model(
             i.cost_cents = Some(0);
         })
     } else {
-        session::infer(root, &request_id, &selected_model, &fields, cancelled)
-            .and_then(|data| read_inference(i, &data))
+        session::infer(root, &request_id, &selected_model, &fields, cancelled).and_then(|data| {
+            if data["status"] == "not_accepted" {
+                read_decline(root, i, &data)
+            } else {
+                read_inference(i, &data)
+            }
+        })
     };
     let step = if let Err(e) = result {
         i.error = e;
@@ -1091,6 +1111,8 @@ fn review_model(
         } else {
             "本机模型暂不可用，原有草稿已保留"
         }
+    } else if i.status == "failed" {
+        "企业已确认未受理，未预占或扣除试用分。可继续修改草稿，未自动重试"
     } else {
         "模型已返回独立建议，未改动草稿"
     };
@@ -1125,7 +1147,13 @@ fn query_or_stop(root: &Path, id: &str, generation: u64) -> Result<Job, String> 
     }
     let label = if i.route == "enterprise" {
         let row = session::query(root, &i.request_id)?;
-        if row["request_id"] == i.request_id
+        if row["status"] == "not_accepted" {
+            if Some(&i.fields) != r.job.approved_fields.as_ref() {
+                return Err(LOCKED.into());
+            }
+            read_decline(root, i, &row)?;
+            "已核验原请求的未受理凭证，未扣除试用分，未重发"
+        } else if row["request_id"] == i.request_id
             && row["model"] == i.model
             && row["status"] == "needs_review"
         {

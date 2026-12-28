@@ -7,6 +7,40 @@ use serde_json::{Value, json};
 mod tests {
     use super::*;
     #[test]
+    fn trial_request_digest_matches_the_gateway_wire_order_and_decimal_percentages() {
+        // 对照企业服务 validateInference 的四种规范化载荷。
+        for (fields, digest) in [
+            (
+                json!({"actual_pct":74.0,"plan_pct":79.0}),
+                "8f60b8b30f426ff2613f045200563392d48129c9dd9c17a6dddf93fbdf10a16f",
+            ),
+            (
+                json!({"plan_pct":79.12,"actual_pct":74.03}),
+                "217f8cccfeaa4dba7fd00075fdeb17abf07f5aee5f87ac16580f248ba1a18bec",
+            ),
+            (
+                json!({"action_count":7}),
+                "31553986296855f1b75e7f1c2cbbae6647f2c837713ecbb512964c78b2d03a52",
+            ),
+            (
+                json!({"diff_cents":-8000}),
+                "3253116be234e939ed1a41029f9c256af3a6b75652ae41ec1cc6b8813c7dde72",
+            ),
+        ] {
+            assert_eq!(
+                approved_digest("intranet-qwen", &fields).as_deref(),
+                Some(digest)
+            );
+        }
+        for fields in [
+            json!({"action_count":7,"note":"额外字段"}),
+            json!({"actual_pct":7.311,"plan_pct":7}),
+            json!({"diff_cents":0.1}),
+        ] {
+            assert_eq!(approved_digest("intranet-qwen", &fields), None);
+        }
+    }
+    #[test]
     fn input_never_contains_raw_notes_or_unverified_amounts() {
         let label = "客户文字不外发";
         let p = json!({"net_difference_cents":-8000,"source":label,"needs_review":false});
@@ -190,6 +224,59 @@ pub(super) fn summary(kind: &str, p: &Value) -> Result<Value, String> {
         }
         _ => Err(UNCONFIRMED.into()),
     }
+}
+
+/// 与企业网关 validateInference 的字段顺序和数值格式一致。只接受桌面实际发出的三类汇总。
+pub(super) fn approved_digest(model: &str, fields: &Value) -> Option<String> {
+    #[derive(Serialize)]
+    struct Payload<'a> {
+        model: &'a str,
+        confidential: bool,
+        summary: Summary,
+    }
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Summary {
+        Progress {
+            plan_pct: serde_json::Number,
+            actual_pct: serde_json::Number,
+        },
+        Recon {
+            diff_cents: i64,
+        },
+        Minutes {
+            action_count: u64,
+        },
+    }
+    let mut summary: Summary = serde_json::from_value(fields.clone()).ok()?;
+    match &mut summary {
+        Summary::Progress {
+            plan_pct,
+            actual_pct,
+        } => {
+            for pct in [plan_pct, actual_pct] {
+                let n = pct.as_f64()?;
+                if !(0.0..=100.0).contains(&n) || (n * 100.0).round() / 100.0 != n {
+                    return None;
+                }
+                if n.fract() == 0.0 {
+                    *pct = (n as u64).into();
+                }
+            }
+        }
+        Summary::Recon { diff_cents } if diff_cents.unsigned_abs() > 100_000_000_000 => {
+            return None;
+        }
+        Summary::Minutes { action_count } if *action_count > 10000 => return None,
+        _ => {}
+    }
+    let body = serde_json::to_vec(&Payload {
+        model,
+        confidential: true,
+        summary,
+    })
+    .ok()?;
+    Some(crate::crypto::sha256_hex(&body))
 }
 
 pub(super) fn advise(

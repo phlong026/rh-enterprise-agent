@@ -65,7 +65,21 @@ node services/enterprise-server/src/server.mjs
 {"request_id":"trial-001","model":"intranet-qwen","confidential":true,"summary_fields":{"plan_pct":79,"actual_pct":74.25}}
 ```
 
-每次预占 100 虚拟分，成功后按试用费率结算，不涉及实际付款。重复请求只返回已有回执，模型原文不落库。请求号复用于其他账号或不同授权摘要时返回 409。超时、断网、重定向和不完整响应进入待核对状态。若返回 202 或连接中断，使用原账号查 `GET /v1/budget/query?request_id=trial-001` 或 `GET /v1/requests/trial-001`，请勿更换请求号重新执行。管理员可冻结新请求并核对原请求摘要、上游证据编号和应结算的虚拟分，未发生执行时确认 0 分。重复提交同一核对结果不会重复计费。
+网关受理后每次预占 100 虚拟分，成功后按试用费率结算，不涉及实际付款。重复请求只返回已有回执，模型原文不落库。请求号复用于其他账号或不同授权摘要时返回 409。超时、断网、重定向和不完整响应进入待核对状态。若返回 202 或连接中断，使用原账号查 `GET /v1/budget/query?request_id=trial-001` 或 `GET /v1/requests/trial-001`，请勿更换请求号重新执行。管理员可冻结新请求并核对原请求摘要、上游证据编号和应结算的虚拟分，未发生执行时确认 0 分。重复提交同一核对结果不会重复计费。
+
+### 核对明确未受理的请求
+
+| 网关状态 | 凭证原因 | 下一步 |
+| --- | --- | --- |
+| 503 | `not_configured` | 管理员配置获准的本机模型 |
+| 503 | `frozen` | 管理员核对后恢复受理 |
+| 402 | `quota` | 管理员核对试用额度 |
+
+网关先检查原请求号。已有预占、待核对或结算记录时，冻结和额度变化不会改写旧账。新请求通过授权和内容检查后，如命中上表条件，网关把未受理凭证记入独立的 `journal.rh_declines`。这类请求没有计费流水，不进入人工核销列表。每个请求号只保留一份凭证，原有 402 拒绝审计仍按请求次数记录。
+
+原响应的 `receipt` 和原号查单结果都可提供签名凭证。桌面使用配对时固定的企业公钥验证 `not_accepted` 状态，核对企业、员工、设备、请求号、模型、批准的汇总摘要及固定原因码，并要求费用、预占、上游调用次数均为零。验签通过后显示未受理，保留本地成果，可继续修改或取消。只有员工主动再次确认才会发起新请求，恢复配置或额度不会重放原号。
+
+普通 HTTP 错误、查单 404、无签名或信息不符的响应均保留待核对状态。升级前没有凭证的未决请求也不会被自动释放。使用同一个企业、员工和设备重新配对后，可点「查询原请求」核查。管理员需要复核缺失的旧记录，不应补造回执。
 
 管理台为同源静态页面，只用当前页内存中的管理员令牌。接口前缀为 `/v1/admin/`。查询使用 `GET overview` 和 `GET audit`，可指定 `limit` 及 `offset`。变更使用 `POST members`、`pair`、`revoke`、`role`、`catalog`、`pilot`、`quota`、`budget-db-status` 和 `resolve`。审计记录只保留时间、事件、状态或关联标识摘要。账号及设备绑定和查单必需的请求标识保存于受保护的业务库。
 
@@ -86,7 +100,15 @@ node services/enterprise-server/src/server.mjs
 
 ## 复验与交接
 
-试投使用[第 3 版迁移](../../services/enterprise-server/deploy/trial-v3.sql)。先停机，独立冷备主库、流水和原企业身份配置，再在隔离副本验证。旧库通过身份核验后，服务在同一事务中添加试投表、升级版本并核对流水。请核对[升级与异常回滚用例](../../services/enterprise-server/test/migration-v3.test.mjs)。版本为 3 却无试投表时拒绝启动。退回旧程序请使用升级前的隔离副本，不能手动降版本、删表或覆盖最新流水。
+试投使用[第 3 版迁移](../../services/enterprise-server/deploy/trial-v3.sql)，未受理凭证使用[第 4 版迁移](../../services/enterprise-server/deploy/trial-v4.sql)。先停机，独立冷备主库、流水和原企业身份配置，再在隔离副本验证。旧库通过身份核验后，服务在同一事务中添加缺少的新表、升级版本并核对流水。已升级的库缺少对应表时拒绝启动。请核对[升级与异常回滚用例](../../services/enterprise-server/test/migration-v3.test.mjs)和[冷备交接说明](../../services/enterprise-server/deploy/HANDOVER.md)。退回旧程序请使用升级前的隔离副本，不能手动降版本、删表或覆盖最新流水。
+
+在仓库根目录分别运行以下命令，使用临时合成账号复验未配置模型、冻结、额度不足三种情形。每次应只提交一次，零上游调用，零试用分。查无记录时保持待核对，找回原号签名凭证后可继续改稿。
+
+```sh
+node scripts/verify-managed.mjs --declined
+node scripts/verify-managed.mjs --declined-frozen
+node scripts/verify-managed.mjs --declined-quota
+```
 
 ```sh
 cd services/enterprise-server

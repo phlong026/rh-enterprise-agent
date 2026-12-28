@@ -83,9 +83,9 @@ async function dispatch(tx, route, url, body, token, state) {
       return pack;
     }
     case "GET /v1/budget/query":
-      return query(tx, url.searchParams.get("request_id"), session.subject);
+      return query(tx, url.searchParams.get("request_id"), session, keypair);
     default:
-      if (route.startsWith("GET /v1/requests/")) return query(tx, route.slice("GET /v1/requests/".length), session.subject);
+      if (route.startsWith("GET /v1/requests/")) return query(tx, route.slice("GET /v1/requests/".length), session, keypair);
       throw new ContractError(404, "未找到该服务");
   }
 }
@@ -113,7 +113,7 @@ export function createEnterpriseServer(options = {}) {
   const ready = db.ready.then(keypair => {
     const packs = skillPackages(keypair);
     const access = createAccess({ mode, tenantId, keypair, adminToken, packs, now });
-    billing = createBilling({ db, mode, access, upstream, now, timeoutMs });
+    billing = createBilling({ db, mode, access, keypair, upstream, now, timeoutMs });
     state = { mode, tenantId, keypair, packs, access, upstream, now };
   });
 
@@ -135,6 +135,11 @@ export function createEnterpriseServer(options = {}) {
       const body = req.method === "POST" ? await readBody(req) : {};
       if (route === "POST /v1/gateway/infer") {
         const data = await billing.infer(token, body);
+        if (data.status === "not_accepted") {
+          const error = {quota:"试用额度不足",frozen:"新请求已冻结，仍可查单",not_configured:"未连接获准的本机模型"}[data.reason];
+          json(res, data.reason === "quota" ? 402 : 503, {error,receipt:data});
+          return;
+        }
         json(res, data.status === "settled" ? 200 : 202, data);
         return;
       }

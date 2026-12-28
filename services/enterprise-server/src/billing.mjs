@@ -1,4 +1,5 @@
-import { check, identifier, validateInference } from "./contract.mjs";
+import { check, ContractError, identifier, validateInference } from "./contract.mjs";
+import { sha256Hex, signEd25519Hex } from "./crypto.mjs";
 import { audit } from "./database.mjs";
 import { fingerprint } from "./access.mjs";
 
@@ -11,10 +12,23 @@ function receipt(row) {
     price_version, usage:usage_data ? JSON.parse(usage_data) : null};
 }
 
-export async function query(tx, id, subject) {
-  const row = await tx.one("SELECT * FROM journal.rh_ledger WHERE request_id=? AND subject=?", identifier(id), subject);
-  check(row, 404, "未找到该请求");
-  return receipt(row);
+const requestHash = id => sha256Hex("rh-decline-id-v1|" + id);
+const actorHash = (s, id) => sha256Hex(["rh-decline-actor-v1",s.tenant_id,s.subject,s.device_id,id].join("|"));
+const decline = (tx,id) => tx.one("SELECT * FROM journal.rh_declines WHERE request_hash=?", requestHash(id));
+
+export async function query(tx, id, session, keypair) {
+  const row = await tx.one("SELECT * FROM journal.rh_ledger WHERE request_id=?", identifier(id));
+  if (row) {
+    check(row.subject === session.subject, 404, "未找到该请求");
+    return receipt(row);
+  }
+  const denied = await decline(tx,id);
+  check(denied && denied.actor_hash === actorHash(session,id), 404, "未找到该请求");
+  const { model, payload_digest, reason } = denied;
+  const canonical = ["rh-model-not-accepted-v1",session.tenant_id,session.subject,session.device_id,
+    id,model,payload_digest,reason,0,0,0].join("|");
+  return { request_id:id, model, payload_digest, status:"not_accepted", reason,
+    cost_cents:0, reserved_cents:0, upstream_calls:0, signature:signEd25519Hex(keypair.privateKey,canonical) };
 }
 
 export async function resolvePending(tx, body, now) {
@@ -33,7 +47,7 @@ export async function resolvePending(tx, body, now) {
   return receipt({ ...row, status:"settled", cost });
 }
 
-export function createBilling({ db, access, mode, upstream, now, timeoutMs }) {
+export function createBilling({ db, access, keypair, mode, upstream, now, timeoutMs }) {
   const running = new Map();
   let calls = 0;
 
@@ -42,16 +56,38 @@ export function createBilling({ db, access, mode, upstream, now, timeoutMs }) {
     check(body.tenant_id === undefined || body.tenant_id === session.tenant_id, 403, "不允许跨企业请求");
     check(body.claimed_tenant === undefined || body.claimed_tenant === session.tenant_id, 403, "不允许跨企业请求");
     const register = await tx.one("SELECT * FROM journal.rh_register WHERE id=1");
-    check(register.online, 503, "新请求已冻结，仍可查单");
-    const request = await validateInference(body, session, mode);
+    let request;
+    try { request = await validateInference(body, session, mode); }
+    catch (error) {
+      // 冻结期间仍兼容旧的 503，但不为无效或未获准请求出具凭证。
+      if (!register.online && error instanceof ContractError) throw new ContractError(503,"新请求已冻结，仍可查单");
+      throw error;
+    }
     const { request_id, model, payload_digest } = request;
     const prior = await tx.one("SELECT * FROM journal.rh_ledger WHERE request_id=?", request_id);
     if (prior) {
       check(prior.subject === session.subject && prior.payload_digest === payload_digest, 409, "请求号已用于其他请求");
       return { request, prior };
     }
-    check(upstream, 503, "未连接获准的本机模型");
-    check(register.remaining >= price.reserve, 402, "试用额度不足");
+    // 同一个串行写事务内先查在途和已结算记录。未受理的原号即使解除冻结也不重用。
+    const denied = await decline(tx,request_id);
+    if (denied) {
+      check(denied.actor_hash === actorHash(session,request_id) && denied.payload_digest === payload_digest,
+        409, "请求号已用于其他请求");
+    }
+    const reason = denied?.reason ?? (!register.online ? "frozen" : !upstream ? "not_configured"
+      : register.remaining < price.reserve ? "quota" : null);
+    if (reason) {
+      const time = now();
+      if (!denied) {
+        await tx.run("INSERT INTO journal.rh_declines (request_hash,actor_hash,model,payload_digest,reason,ts) VALUES (?,?,?,?,?,?)",
+          requestHash(request_id),actorHash(session,request_id),model,payload_digest,reason,time);
+        await audit(tx,time,"gateway.not_accepted",fingerprint(request_id));
+      }
+      // 未受理凭证按请求号保存一次，原有 402 拒绝审计仍按每次请求计数。
+      if (reason === "quota") await audit(tx,time,"request.denied","402");
+      return { request, refused:true };
+    }
     await tx.run("UPDATE journal.rh_register SET remaining=remaining-? WHERE id=1", price.reserve);
     await tx.run("INSERT INTO journal.rh_ledger (request_id,subject,model,payload_digest,status,reserve,price_version,ts) VALUES (?,?,?,?,'reserved',?,?,?)",
       request_id, session.subject, model, payload_digest, price.reserve, price.price_version, now());
@@ -86,21 +122,22 @@ export function createBilling({ db, access, mode, upstream, now, timeoutMs }) {
   }
 
   async function infer(token, body) {
-    const { request, prior } = await db.run(tx => reserve(tx, token, body));
+    const { request, prior, refused } = await db.run(tx => reserve(tx, token, body));
     const id = request.request_id;
     let result;
-    if (!prior) {
+    if (!refused && !prior) {
       const task = run(request).finally(() => running.delete(id));
       running.set(id, task);
       result = await task;
-    } else if (prior.status === "reserved") {
+    } else if (prior?.status === "reserved") {
       // 同号并发只等待已提交的请求，不发第二个上游调用。
       await running.get(id);
     }
     return db.run(async tx => {
       // 在途撤权仍须先对账，禁止将模型输出返回已失权的设备。
       const session = await access.authorize(tx, token);
-      const row = await query(tx, id, session.subject);
+      const row = await query(tx, id, session, keypair);
+      if (refused) return row;
       return { ...row, reused:Boolean(prior), result:result ?? null };
     });
   }
