@@ -22,12 +22,12 @@ jobs:
       - run: pnpm -r run test
 
   rust:
-    name: Rust 宿主测试（${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: Rust 宿主测试（Windows）
+    # 口径（R1 确认单）：Windows 侧由 GitHub Actions 构建与测试出证据；
+    # macOS 侧由开发机（macOS arm64）本机实测为主证据。
+    # 当前 GitHub 托管 macOS runner 排队时间长且不稳定（15–30+ 分钟），
+    # 为不阻塞逐项交付，CI Rust 矩阵仅保留 Windows；macOS 本机全量测试在每次提交前执行。
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
