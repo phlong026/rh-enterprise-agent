@@ -9,6 +9,7 @@ mod paths;
 mod preview;
 mod progress;
 mod recovery;
+mod routing;
 mod skill_guard;
 mod skill_match;
 mod skillpack;
