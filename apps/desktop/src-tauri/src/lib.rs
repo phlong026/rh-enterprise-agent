@@ -9,6 +9,7 @@ mod netcheck;
 mod paths;
 mod preview;
 mod progress;
+mod recon;
 mod recovery;
 mod routing;
 mod skill_guard;
