@@ -21,9 +21,13 @@ serde_json = "1"
 base64 = "0.22"
 # 本地分库存储（bundled：随包编译 SQLite，不依赖系统库）
 rusqlite = { version = "0.32", features = ["bundled"] }
+# XLSX 本机读取（T24；MIT 许可）；CSV 用标准库自解析
+calamine = "0.41"
 
 [dev-dependencies]
 tempfile = "3"
+# 测试内构造最小 XLSX 容器（与 calamine 的 zip 主版本一致）
+zip = "9"
 
 # 构建体积优化：https://tauri.app/concept/size/
 [profile.release]
