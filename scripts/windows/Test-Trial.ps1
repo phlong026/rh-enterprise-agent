@@ -142,6 +142,10 @@ if ($env:GITHUB_ACTIONS -eq 'true') {
     $evidence = Join-Path $output 'offline-audit'
     & python -B $qa $dest --require-workflow --out $evidence
     if ($LASTEXITCODE -ne 0) { throw '已安装程序在无全局 Node、缺件或两次冷启动验收中失败。' }
+    $skillQA = Join-Path $PSScriptRoot '..\check-installed\skill_lifecycle.py'
+    $skillReport = Join-Path $output 'skill-lifecycle.json'
+    & python -B $skillQA $app $skillReport
+    if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($skillReport)) { throw '安装副本未能完成个人技能升级和回退复验。' }
     $enterpriseQA = Join-Path $PSScriptRoot '..\enterprise-kit\verify-installed.mjs'
     $kit = Join-Path $output 'Ronghe-Enterprise-Kit.zip'
     $enterpriseReport = Join-Path $output 'installed-enterprise.json'

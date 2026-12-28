@@ -7,6 +7,7 @@ use std::path::Path;
 mod inspection;
 #[cfg(test)]
 pub(crate) mod inspection_tests;
+pub(crate) mod lifecycle;
 mod managed;
 mod package;
 #[cfg(test)]

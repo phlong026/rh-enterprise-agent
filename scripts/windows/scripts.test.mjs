@@ -105,6 +105,15 @@ test("卸载前让真实安装副本与配套 ZIP 联验，将配对和撤权证
  assert.ok(load("../../.github/workflows/ci.yml").includes("dist/installed-enterprise.json"));
 });
 
+test("卸载前在安装副本中跨进程复验技能升级和回退，并保留独立记录",()=>{
+  const code=load("Test-Trial.ps1"), ci=load("../../.github/workflows/ci.yml");
+  const marker=code.indexOf("check-installed\\skill_lifecycle.py");
+  assert.ok(marker>0&&marker<code.indexOf("Invoke-TrialUninstall $dest"));
+  for(const part of ["skill-lifecycle.json","$skillQA $app $skillReport","Exists($skillReport)"])assert.ok(code.includes(part),part);
+  assert.ok(ci.includes("dist/skill-lifecycle.json"));
+  assert.ok(ci.includes("scripts/check-installed -p 'test_*.py'"));
+});
+
 test("卸载从安装目录外直接启动 PowerShell，避免删除仍在解释的批处理文件",()=>{
   const common=load("Trial-Common.ps1"), install=load("Install-Trial.ps1"), uninstall=load("Uninstall-Trial.ps1");
   assert.ok(!common.includes("Uninstall.cmd"));

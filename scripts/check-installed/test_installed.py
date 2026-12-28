@@ -33,6 +33,17 @@ def simple_archive(target, kind):
 
 
 class ConsoleTests(unittest.TestCase):
+    def test_installed_skill_checks_are_native_only_and_allow_one_pid(self):
+        app = r"C:\Program Files\enterprise-agent.exe"
+        for arg in ("--trial-skill-check", "--trial-skill-recheck=71"):
+            self.assertEqual(supervisor.windows_command([app, arg]), f'"{app}" {arg}')
+            self.assertEqual(supervisor.job_count(lambda: (1, 0), arg, 0), 1)
+            with self.assertRaises(RuntimeError):
+                supervisor.job_count(lambda: (2, 0), arg, 0)
+        for suffix in ("", "0", "00", "01", "-7", "../1", "+3", "３", "4294967296"):
+            with self.assertRaises(ValueError):
+                supervisor.windows_command([app, "--trial-skill-recheck=" + suffix])
+
     def test_windows_job_waits_for_accounting_to_settle_and_checks_total(self):
         stale = iter([(15, 1), (15, 0)])
         with patch.object(supervisor.time, "sleep") as sleep:

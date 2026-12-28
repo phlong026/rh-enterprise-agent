@@ -9,11 +9,14 @@ import tempfile
 import time
 
 
-def is_recheck(arg):
-    prefix = "--trial-recheck="
+def is_recheck(arg, prefix="--trial-recheck="):
     suffix = arg[len(prefix):]
     return (arg.startswith(prefix) and 1 <= len(suffix) <= 10 and suffix.isascii() and
             suffix.isdecimal() and suffix[0] != "0" and int(suffix) <= 0xffffffff)
+
+
+def is_skill_check(arg):
+    return arg == "--trial-skill-check" or is_recheck(arg, "--trial-skill-recheck=")
 
 
 def run(argv, cwd, env, timeout=180):
@@ -71,10 +74,10 @@ def job_count(read_counts, flag, exit_code, grace=2):
         time.sleep(.02)
         total, active = read_counts()
     restart = is_recheck(flag)
-    # The job starts at the suspended GUI program itself. Read-only reopening cannot spawn a child.
-    valid_count = total == 1 if restart else total >= (2 if exit_code == 0 else 1)
+    # The job starts at the suspended GUI program. Reopening and native skill checks have no child.
+    valid_count = total == 1 if restart or is_skill_check(flag) else total >= (2 if exit_code == 0 else 1)
     if active or not valid_count:
-        mode = "recheck" if restart else "smoke"
+        mode = "skill" if is_skill_check(flag) else ("recheck" if restart else "smoke")
         raise RuntimeError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
     return total
 
@@ -82,7 +85,7 @@ def job_count(read_counts, flag, exit_code, grace=2):
 def windows_command(argv):
     if (len(argv) != 2 or PureWindowsPath(argv[0]).name != "enterprise-agent.exe"
             or not PureWindowsPath(argv[0]).is_absolute()
-            or (argv[1] != "--trial-smoke" and not is_recheck(argv[1]))):
+            or (argv[1] != "--trial-smoke" and not is_recheck(argv[1]) and not is_skill_check(argv[1]))):
         raise ValueError("验收命令不匹配")
     return subprocess.list2cmdline(argv)
 
