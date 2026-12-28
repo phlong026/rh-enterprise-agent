@@ -4,6 +4,7 @@ import {Attachments,OfficeFields} from "../components/InputCard";
 import {blankDraft,blankOptions,byteText,combined,descFor,pickFiles,phases,timeText,type Attachment,type Draft,type Job,type Ticket,type TrialApi} from "../lib/trial";
 import {inProject,type TrialSkill} from "../lib/skillRuntime";
 import OfficePreview from "./OfficePreview";
+import RevisionDiff from "./RevisionDiff";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
 type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;revalidate?:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
@@ -220,6 +221,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
        {approve&&<button className="dark-btn" disabled={!!busy} onClick={()=>prepare(false)}><Icon name="check" size={15}/>另存为</button>}
     </div>}
    {old&&<p className="warning">历史版本只读，请返回当前任务后修改或另存。</p>}
+   {old&&<RevisionDiff current={j} previous={old}/>}
    {version.warnings.map((w,n)=><p className="warning" key={n}>{w}</p>)}
    {!version.unavailable&&version.preview!==null&&version.skill&&<OfficePreview kind={version.skill.kind} preview={version.preview} revision={version.head.revision} page={page} onPageChange={setPage} photos={photos}/>}
    {version.batch&&<WorkflowChecklist key={JSON.stringify([draftKey(version),!!old,edit])} batch={version.batch}

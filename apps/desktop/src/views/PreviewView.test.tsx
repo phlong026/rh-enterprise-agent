@@ -34,6 +34,11 @@ it("AC09B 旧版本仅供查看，不能另存",async()=>{
  expect(await screen.findByText(/历史版本只读/)).toBeTruthy();
  expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
  expect(api.job).toHaveBeenCalledWith("existing",1);
+ const diff=screen.getByTestId("revision-diff") as HTMLDetailsElement;
+ expect(diff.open).toBe(false);
+ expect(diff.textContent).toContain("V1 → V2");
+ fireEvent.click(screen.getByRole("button",{name:"返回当前任务"}));
+ expect(screen.queryByTestId("revision-diff")).toBeNull();
 });
 it("AC09B 迟到的旧确认随新版本清空",async()=>{
  const {replace}=setup();fireEvent.click(screen.getByRole("button",{name:"另存为"}));
