@@ -7,6 +7,7 @@ import { readFile, writeFile, mkdtemp, rm, readdir, appendFile, access } from "n
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { DatabaseSync } from "node:sqlite";
 
 if (!process.argv[2]) throw Error("请提供待验收的配套包 ZIP。");
 const archive = resolve(process.argv[2]);
@@ -60,6 +61,7 @@ async function start(overrides={}, shouldOpen=true) {
     assert.ok(!shouldOpen,"配套包未提供回环服务");
   } catch (error) { await stop(); throw error; }
   await stop();
+  return logs;
 }
 
 async function call(server, path, payload, bearer=admin, expected=200) {
@@ -131,14 +133,34 @@ try {
 
   const names=await readdir(root,{recursive:true});
   assert.ok(!names.some(name=>/\.db|\.sqlite|\.env|\.pem/.test(name)),"运行数据写入配套包目录");
-  assert.ok((await readdir(home,{recursive:true})).some(name=>name.endsWith(".journal.db")));
+  const journals=(await readdir(home,{recursive:true})).filter(name=>name.endsWith(".journal.db"));
+  assert.equal(journals.length,1);
+  const journal=join(home,journals[0]);
+  const withJournal=work=>{
+    const db=new DatabaseSync(journal);
+    try { work(db); } finally { db.close(); }
+  };
+  withJournal(db=>db.exec("ALTER TABLE rh_audit RENAME TO qa_prior_audit"));
+  const reason=await start({},false);
+  assert.ok(reason.includes("审计记录") && reason.includes("完整快照"),"缺少审计记录时未给出恢复提示");
+  for (const text of [home,grant.tenant_id,"qa_prior_audit","rh_audit","SELECT "]) {
+    assert.ok(!reason.includes(text),"启动失败时输出了内部信息");
+  }
+  withJournal(db=>{
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM sqlite_schema WHERE name='rh_audit'").get().n,0);
+    db.exec("ALTER TABLE qa_prior_audit RENAME TO rh_audit");
+  });
+  const recovered=await start();
+  try { assert.equal((await call(recovered,"/v1/admin/overview")).users,1); }
+  finally { await recovered.stop(); }
+  report.incomplete_journal_refused=true;
   await appendFile(join(root,"apps","admin-web","app.js"),"\n// QA changed\n");
   await start({},false);
   report.integrity_rejected=true;
   report.graceful_stop=true;
   report.verified=true;
   await writeFile(join(destination,"enterprise-kit-report.json"),JSON.stringify(report,null,2)+"\n",{flag:"wx"});
-  console.log("独立配套包解压、管理台、空库配对、重启身份保留、过期拒绝、完整性和停机检查通过。");
+  console.log("独立配套包解压、管理台、空库配对、重启身份保留、过期拒绝、缺表拒绝与恢复、完整性和停机检查通过。");
 } finally {
   // 仅清理本次演练创建的随机临时工作区，不读取用户主目录或已有数据库。
   await rm(work,{recursive:true,force:true});

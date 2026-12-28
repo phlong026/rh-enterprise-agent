@@ -19,7 +19,11 @@ function bind(sql, args) {
   return out;
 }
 
-const unavailable = () => new Error("PostgreSQL 通道中断。服务已冻结，请检查连接和独立流水后重启。");
+export class PostgresChannelError extends Error {
+  constructor() {
+    super("PostgreSQL 通道中断。服务已冻结，请检查连接和独立流水后重启。");
+  }
+}
 
 export function connectPostgres({ service, testContainer, testDatabase }) {
   const env = { PATH: process.env.PATH, PGCLIENTENCODING: "UTF8", PGCONNECT_TIMEOUT: "5" };
@@ -44,7 +48,7 @@ export function connectPostgres({ service, testContainer, testDatabase }) {
   let broken = false;
   const fail = () => {
     broken = true;
-    waiting?.reject(unavailable());
+    waiting?.reject(new PostgresChannelError());
     waiting = null;
   };
   child.on("error",fail);
@@ -63,7 +67,7 @@ export function connectPostgres({ service, testContainer, testDatabase }) {
   });
 
   function send(sql) {
-    if (broken || waiting) return Promise.reject(unavailable());
+    if (broken || waiting) return Promise.reject(new PostgresChannelError());
     const end = "rh-" + randomUUID();
     const timer = setTimeout(() => { fail(); child.kill(); }, 10_000);
     return new Promise((resolve, reject) => {
@@ -87,6 +91,11 @@ export function connectPostgres({ service, testContainer, testDatabase }) {
     },
     commit:()=>send("COMMIT"),
     rollback:()=>send("ROLLBACK"),
+    columns:()=>all(`SELECT table_schema AS area,table_name AS name,column_name AS field
+      FROM information_schema.columns JOIN information_schema.tables
+        USING (table_catalog,table_schema,table_name)
+      WHERE table_schema IN ('public','journal') AND table_type='BASE TABLE'
+      ORDER BY table_schema,table_name,ordinal_position`),
     run:(sql,...args)=>send(bind(sql,args)),
     all,
     one:async (sql,...args)=>(await all(sql,...args))[0],

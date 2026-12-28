@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { once } from "node:events";
 import { SigningError } from "./signing.mjs";
+import { StorageError } from "./database.mjs";
+import { PostgresChannelError } from "./postgres.mjs";
 import { createEnterpriseServer } from "./app.mjs";
 
 const env = process.env;
@@ -33,6 +35,7 @@ try {
   process.once("SIGINT", stop);
 } catch (error) {
   process.exitCode = 1;
-  console.error(error instanceof SigningError ? error.message : "企业服务启动失败。请核对模式、租户、管理员凭证、数据库与独立流水、签名及本机模型配置。");
+  const known = error instanceof SigningError || error instanceof StorageError || error instanceof PostgresChannelError;
+  console.error(known ? error.message : "企业服务启动失败。请核对模式、租户、管理员凭证、数据库与独立流水、签名及本机模型配置。");
   if (ctx) await ctx.close();
 }

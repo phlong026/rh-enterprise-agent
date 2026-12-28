@@ -97,6 +97,7 @@ async function start() {
   await checkPackage();
   const {createEnterpriseServer}=await import("./services/enterprise-server/src/app.mjs");
   const {SigningError}=await import("./services/enterprise-server/src/signing.mjs");
+  const {StorageError}=await import("./services/enterprise-server/src/database.mjs");
   const storage=await localStore(base,tenantId);
   let ctx;
   try {
@@ -114,7 +115,7 @@ async function start() {
     await once(ctx.server,"listening");
   } catch (error) {
     if (ctx) await ctx.close();
-    if (error instanceof SigningError) throw new StartupError(error.message);
+    if (error instanceof SigningError || error instanceof StorageError) throw new StartupError(error.message);
     if (error?.code==="EADDRINUSE") throw new StartupError("端口已被占用，请检查是否已启动本机服务。");
     throw error;
   }

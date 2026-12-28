@@ -2,15 +2,65 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { randomToken } from "./crypto.mjs";
 import { connectPostgres } from "./postgres.mjs";
 
-const ddl = ["trial-v1.sql","trial-v2.sql"].flatMap(name =>
+const [baseDDL,signerDDL] = ["trial-v1.sql","trial-v2.sql"].map(name =>
   readFileSync(new URL("../deploy/" + name, import.meta.url), "utf8")
     .split(";").map(statement => statement.trim()).filter(Boolean));
 const targetDDL = readFileSync(new URL("../deploy/trial-v3.sql",import.meta.url),"utf8").trim().replace(/;$/, "");
 const declinesDDL = readFileSync(new URL("../deploy/trial-v4.sql",import.meta.url),"utf8").trim().replace(/;$/, "");
-const stateFailure = () => new Error("恢复流水不一致，冻结服务。请核对实例、版本、撤权及额度快照。");
+// 启动入口只展示本模块内的固定诊断，不传递数据库原始文本。
+export class StorageError extends Error {}
+const stateFailure = () => new StorageError("恢复流水不一致，冻结服务。请核对实例、版本、撤权及额度快照。");
+
+// 与 trial-v1…v4 的物理列顺序一致。按位置插入的表不能静默接受调序的列。
+const required = [
+  [1,"rh_profile","id tenant instance seq revision","企业标识"],
+  [1,"rh_users","subject department role active","成员"],
+  [1,"rh_devices","device_id subject active","设备"],
+  [1,"rh_catalog","skill_id version paused","技能目录"],
+  [1,"rh_roles","role config","岗位策略"],
+  [1,"journal.rh_register","id tenant instance seq quota remaining online","流水登记"],
+  [1,"journal.rh_changes","seq kind data ts","策略变更"],
+  [1,"journal.rh_ledger","request_id subject model payload_digest status reserve cost price_version usage_data evidence ts","计费流水"],
+  [1,"journal.rh_audit","id ts event ref","审计记录"],
+  [2,"rh_signer_pin","id instance public_key","签名绑定"],
+  [2,"journal.rh_signer","id instance public_key encrypted_key","签名记录"],
+  [3,"rh_skill_targets","subject device_id skill_id version","试投"],
+  [4,"journal.rh_declines","request_hash actor_hash model payload_digest reason ts","未受理记录"],
+];
+
+async function readLayout(tx) {
+  const result = new Map();
+  for (const {area,name,field} of await tx.columns()) {
+    const key = area === "journal" ? "journal." + name : name;
+    if (!result.has(key)) result.set(key, []);
+    result.get(key).push(field);
+  }
+  return result;
+}
+
+function requireLayout(layout, revision) {
+  for (const [since,name,expected,label] of required) {
+    if ((since <= revision || layout.has(name)) && !isDeepStrictEqual(layout.get(name),expected.split(" "))) {
+      throw new StorageError(label + "结构缺失或版本不符。服务未启动，请核对库版本并恢复完整快照和独立流水。");
+    }
+  }
+}
+
+// 独立流水可能比主库新。一次明确拒收与一次审计在同一事务中使用相同的时点。
+// 按时点汇总，避免把同毫秒发生的多次拒收合并为一次，不需要原始请求号。
+async function checkDeclines(tx, layout) {
+  const mismatch = layout.has("journal.rh_declines")
+    ? await tx.one(`SELECT 1 AS mismatch FROM (
+        SELECT ts,1 AS delta FROM journal.rh_declines
+        UNION ALL SELECT ts,-1 AS delta FROM journal.rh_audit WHERE event='gateway.not_accepted'
+      ) events GROUP BY ts HAVING SUM(delta)<>0 LIMIT 1`)
+    : await tx.one("SELECT 1 AS mismatch FROM journal.rh_audit WHERE event='gateway.not_accepted' LIMIT 1");
+  if (mismatch) throw new StorageError("未受理记录与审计流水不一致。服务未启动，请恢复完整快照和独立流水。");
+}
 
 function connectSqlite(filename) {
   const memory = filename === ":memory:";
@@ -40,6 +90,10 @@ function connectSqlite(filename) {
       commit: () => db.exec("COMMIT"),
       rollback: () => db.exec("ROLLBACK"),
       close: () => db.close(),
+      columns: () => db.prepare(`SELECT s.schema AS area, s.name, c.name AS field
+        FROM pragma_table_list() s JOIN pragma_table_info(s.name,s.schema) c
+        WHERE s.schema IN ('main','journal') AND s.type='table'
+        ORDER BY s.schema,s.name,c.cid`).all(),
       run: (sql, ...args) => db.prepare(sql).run(...args),
       all: (sql, ...args) => db.prepare(sql).all(...args),
       one: (sql, ...args) => db.prepare(sql).get(...args),
@@ -101,22 +155,18 @@ async function prepareSchema(tx, revision) {
     await tx.run(targetDDL);
     await tx.run("UPDATE rh_profile SET revision=3 WHERE id=1");
   }
-  try { await tx.all("SELECT subject,device_id,skill_id,version FROM rh_skill_targets LIMIT 0"); }
-  catch { throw new Error("试投数据表缺失或版本不符，请恢复完整快照和独立流水。"); }
   if (revision < 4) {
     await tx.run(declinesDDL);
     await tx.run("UPDATE rh_profile SET revision=4 WHERE id=1");
+    // 旧主库可能搭配更新的流水，提交前再次核对迁移后的整组表。
+    requireLayout(await readLayout(tx),4);
   }
-  try { await tx.all("SELECT request_hash,actor_hash,model,payload_digest,reason,ts FROM journal.rh_declines LIMIT 0"); }
-  catch { throw new Error("未受理记录缺失或版本不符，请恢复完整快照和独立流水。"); }
 }
 
 async function initialize(tx, options) {
-  if (tx.name === "postgresql") await tx.run("CREATE SCHEMA IF NOT EXISTS journal");
-  for (const stmt of ddl) await tx.run(stmt);
-  const profile = await tx.one("SELECT * FROM rh_profile WHERE id=1");
-  const ledger = await tx.one("SELECT * FROM journal.rh_register WHERE id=1");
-  if (!profile && !ledger && !tx.exists) {
+  if (!tx.exists) {
+    if (tx.name === "postgresql") await tx.run("CREATE SCHEMA IF NOT EXISTS journal");
+    for (const stmt of [...baseDDL,...signerDDL]) await tx.run(stmt);
     const id = randomToken("instance");
     const quota = options.initialBudgetCents ?? 50_000;
     if (!Number.isSafeInteger(quota) || quota < 0 || quota > 1_000_000_000) throw new Error("试用额度无效");
@@ -130,11 +180,21 @@ async function initialize(tx, options) {
     await prepareSchema(tx,0);
     return keypair;
   }
+  // 必须先读目录，旧库缺表不能用空表替代。直接查询不存在的表还会令 psql 结束会话。
+  const layout = await readLayout(tx);
+  requireLayout(layout,1);
+  const profile = await tx.one("SELECT * FROM rh_profile WHERE id=1");
+  const ledger = await tx.one("SELECT * FROM journal.rh_register WHERE id=1");
   if (!profile || !ledger || ![1,2,3,4].includes(profile.revision) || profile.tenant !== options.tenantId ||
       profile.instance !== ledger.instance || ledger.tenant !== profile.tenant || profile.seq > ledger.seq) {
     throw stateFailure();
   }
+  requireLayout(layout,profile.revision);
+  if (profile.revision === 1) {
+    for (const stmt of signerDDL) await tx.run(stmt);
+  }
   const keypair = await options.loadSigning(tx,profile.instance,profile.revision);
+  await checkDeclines(tx,layout);
   await prepareSchema(tx,profile.revision);
   const totals = await tx.one("SELECT COALESCE(SUM(COALESCE(cost,reserve)),0) AS spent FROM journal.rh_ledger");
   const changes = await tx.one("SELECT COUNT(*) AS total, COALESCE(MAX(seq),1) AS latest FROM journal.rh_changes");

@@ -49,6 +49,17 @@ async function stop() {
   await current.close();
   current = null;
 }
+async function startupRefused(db, expected) {
+  const app=createEnterpriseServer(options(db));
+  try {
+    await app.ready.then(
+      ()=>assert.fail("不完整的专用库不应启动"),
+      error=>assert.ok(error.message===expected,"启动诊断与预期不符")
+    );
+    assert.equal(app.server.listening,false);
+    assert.equal(app.getUpstreamCalls(),0);
+  } finally { await app.close(); }
+}
 async function call(route, body, bearer=token, expected=200) {
   const response=await fetch(base+route,{
     method:body ? "POST" : "GET",headers:{authorization:"Bearer "+bearer,"content-type":"application/json"},
@@ -99,6 +110,8 @@ try {
   assert.ok(ready,"临时 PostgreSQL 未就绪");
   const pgVersion=Number(psql("rh_test","SHOW server_version_num;").trim());
   assert.equal(Math.floor(pgVersion/10000),16);
+  // 此时恢复库还未创建。连接失败不能误报为缺表。
+  await startupRefused("rh_restored","PostgreSQL 通道中断。服务已冻结，请检查连接和独立流水后重启。");
   await start("rh_test");
   const pinned=current.publicKeyHex;
   const second=createEnterpriseServer(options("rh_test"));
@@ -125,6 +138,12 @@ try {
   assert.equal((await call("/gateway/infer",uncertain,bearer,202)).reused,true);
   assert.equal(calls,2);
   await call("/admin/budget-db-status",{online:false});
+  const refusal={...payload,request_id:"qa-frozen"};
+  await call("/gateway/infer",refusal,bearer,503);
+  const refused=await call("/requests/"+refusal.request_id,undefined,bearer);
+  assert.equal(refused.status,"not_accepted");
+  assert.equal(refused.reason,"frozen");
+  assert.equal(calls,2);
   const original=await readOrders(bearer);
   assert.equal(original.pending.status,"needs_review");
   assert.equal(original.pending.cost_cents,null);
@@ -141,10 +160,20 @@ try {
   psql("rh_test","CREATE DATABASE rh_restored TEMPLATE template0;");
   psql("rh_restored",primary);
   psql("rh_restored",journal);
+  // v4 只新增流水表。先模拟取回 v3 主库，但漏还了已有拒收凭证的 v4 流水表。
+  psql("rh_restored","UPDATE rh_profile SET revision=3; ALTER TABLE journal.rh_declines RENAME TO qa_saved;");
+  const mismatch="未受理记录与审计流水不一致。服务未启动，请恢复完整快照和独立流水。";
+  await startupRefused("rh_restored",mismatch);
+  assert.equal(psql("rh_restored","SELECT revision,to_regclass('journal.rh_declines') IS NULL FROM rh_profile;").trim(),"3|t");
+  psql("rh_restored","CREATE TABLE journal.rh_declines (LIKE journal.qa_saved INCLUDING ALL);");
+  await startupRefused("rh_restored",mismatch);
+  assert.equal(psql("rh_restored","SELECT revision,(SELECT COUNT(*) FROM journal.rh_declines) FROM rh_profile;").trim(),"3|0");
+  psql("rh_restored","ALTER TABLE journal.rh_declines RENAME TO qa_empty; ALTER TABLE journal.qa_saved RENAME TO rh_declines;");
   await start("rh_restored");
   assert.equal(current.publicKeyHex,pinned);
   // 恢复后先查两笔原单，全程不解冻、不重提模型请求。
   const renewed=await login();
+  assert.deepEqual(await call("/requests/"+refusal.request_id,undefined,renewed),refused);
   const restored=await readOrders(renewed);
   assert.deepEqual(restored,original);
   const revokedStatus=await call("/admin/pair",other,token,403);
@@ -189,6 +218,30 @@ try {
     restored_pilot_targets:overview.pilot_targets.length,restored_offline_version:entry.version,
     before_restore:before,after_restore:totals(overview),after_duplicate_resolution:first,
     resolution_audit_count:events.filter(row=>row.event==="admin.resolve").length};
+  await stop();
+  // 仅改名本次临时恢复副本中的对象。拒绝后不能出现同名空表，恢复原名方可重启。
+  const missingTables=[
+    ["journal.rh_declines","未受理记录"],["rh_roles","岗位策略"],
+    ["rh_catalog","技能目录"],["journal.rh_audit","审计记录"],["rh_skill_targets","试投"],
+  ];
+  for (const [table,label] of missingTables) {
+    const saved=table.startsWith("journal.")?"journal.qa_previous":"qa_previous";
+    psql("rh_restored","ALTER TABLE "+table+" RENAME TO qa_previous;");
+    await startupRefused("rh_restored",label+"结构缺失或版本不符。服务未启动，请核对库版本并恢复完整快照和独立流水。");
+    assert.equal(psql("rh_restored","SELECT to_regclass('"+table+"') IS NULL;").trim(),"t");
+    psql("rh_restored","ALTER TABLE "+saved+" RENAME TO "+table.split(".").at(-1)+";");
+  }
+  psql("rh_restored","ALTER TABLE journal.rh_declines RENAME COLUMN reason TO qa_private_field;");
+  await startupRefused("rh_restored","未受理记录结构缺失或版本不符。服务未启动，请核对库版本并恢复完整快照和独立流水。");
+  psql("rh_restored","ALTER TABLE journal.rh_declines RENAME COLUMN qa_private_field TO reason;");
+  await start("rh_restored");
+  assert.equal(current.publicKeyHex,pinned);
+  assert.deepEqual(totals(await call("/admin/overview")),first);
+  assert.deepEqual(await readOrders(await login()),final);
+  assert.equal(calls,2);
+  evidence.schema_check={missing_tables:missingTables.length,missing_columns:1,missing_database_distinguished:true,
+    old_primary_missing_declines_blocked:true,old_primary_empty_declines_blocked:true,decline_preserved:true,
+    no_empty_tables_created:true,restart_and_receipts_verified:true};
 } finally {
   try { await stop(); }
   finally { docker(["stop","--time","5",id]); }

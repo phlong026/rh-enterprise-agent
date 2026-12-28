@@ -94,7 +94,7 @@ test("AC30B v3 冷备升级与回退演练，恢复旧主库保留独立拒收�
     assert.equal(upgraded.prepare("SELECT skill_id FROM rh_skill_targets").get().skill_id,"s-minutes");
     assert.deepEqual({...upgraded.prepare("SELECT seq,remaining,online FROM journal.rh_register").get()},{seq:2,remaining:49900,online:0});
     assert.equal(upgraded.prepare("SELECT cost FROM journal.rh_ledger WHERE request_id='order'").get().cost,100);
-    upgraded.prepare("INSERT INTO journal.rh_declines VALUES(?,?,?,?,?,?)").run("1".repeat(64),"2".repeat(64),"local-llama","3".repeat(64),"frozen",1);
+    addDecline(upgraded,1,1);
   }finally{upgraded.close();}
   await copyFile(database+".v3",database);
   await migrate();
@@ -104,4 +104,47 @@ test("AC30B v3 冷备升级与回退演练，恢复旧主库保留独立拒收�
     restored.exec("DROP TABLE journal.rh_declines");
   }finally{restored.close();}
   await assert.rejects(migrate,/未受理/);
+});
+
+function addDecline(db,id,time) {
+  // 真实服务在同一事务内各写一行。并发拒收的时间戳允许相同。
+  db.exec("BEGIN");
+  db.prepare("INSERT INTO journal.rh_declines VALUES(?,?,?,?,?,?)").run(
+    String(id).repeat(64),"2".repeat(64),"local-llama","3".repeat(64),"frozen",time);
+  db.prepare("INSERT INTO journal.rh_audit VALUES(?,?,?,?)").run(id,time,"gateway.not_accepted","qa-"+id);
+  db.exec("COMMIT");
+}
+
+for (const [label,damage] of [
+  ["丢表","ALTER TABLE journal.rh_declines RENAME TO qa_saved"],
+  ["空表","DELETE FROM journal.rh_declines"],
+  ["部分丢失","DELETE FROM journal.rh_declines WHERE request_hash LIKE '1%'"],
+  ["时点不符","UPDATE journal.rh_declines SET ts=2 WHERE request_hash LIKE '1%'"],
+  ["丢审计","DELETE FROM journal.rh_audit WHERE event='gateway.not_accepted'"],
+]) test("T36 v3 主库配新流水，拒收记录"+label+"时停止升级并保留现场",async t=>{
+  const {open,migrate,database}=await legacy(t);
+  const base=open();
+  try {
+    base.exec(await readFile(new URL("../deploy/trial-v3.sql",import.meta.url),"utf8"));
+    base.exec("UPDATE rh_profile SET revision=3");
+  } finally {base.close();}
+  await copyFile(database,database+".v3");
+  await migrate();
+  const newer=open();
+  try {
+    addDecline(newer,1,1);
+    addDecline(newer,2,1);
+  } finally {newer.close();}
+  await migrate();
+  await copyFile(database+".v3",database);
+  const damaged=open();
+  try { damaged.exec(damage); } finally {damaged.close();}
+  await assert.rejects(migrate,/未受理记录/);
+  const after=open();
+  try {
+    assert.equal(after.prepare("SELECT revision FROM rh_profile").get().revision,3);
+    const tables=after.prepare("SELECT count(*) AS n FROM journal.sqlite_schema WHERE name='rh_declines'").get().n;
+    assert.equal(tables,label==="丢表"?0:1);
+    assert.equal(after.prepare("SELECT remaining FROM journal.rh_register").get().remaining,49_900);
+  } finally {after.close();}
 });
