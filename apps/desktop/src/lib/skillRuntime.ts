@@ -67,6 +67,15 @@ export interface SkillInspection {
   duplicate: boolean;
 }
 
+export type FolderInspection = SkillInspection & { ticket: string | null };
+
+// 文件夹始终由宿主选择和复核。WebView 仅持有本次确认凭据，不接收原件路径。
+export const inspectTrialSkillFolder = (scope: string) =>
+  invoke<FolderInspection | null>("inspect_trial_skill_folder", { scope });
+export const installTrialSkillFolder = (scope: string, ticket: string, digest: string) =>
+  invoke<TrialSkill[]>("install_trial_skill_folder", { scope, ticket, digest });
+export const openTrialSkillRoot = (scope: string) => invoke<void>("open_trial_skill_root", { scope });
+
 // 永远不接收本机路径，也不在 WebView 解包或执行声明。
 export function readSkillFile(file: File): Promise<SkillUpload> {
   if (file.size === 0 || file.size > 16 * 1024 * 1024) {

@@ -182,7 +182,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
+       {view==="skills"&&<SkillsView scope={scope} onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
        {view==="timers"&&<ScheduleView managed={!!identity} scope={scope} offline={!!identity?.offline}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}

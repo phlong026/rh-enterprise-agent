@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+mod folder;
 mod inspection;
 #[cfg(test)]
 pub(crate) mod inspection_tests;
@@ -129,6 +130,29 @@ pub async fn list_trial_skills(app: tauri::AppHandle) -> Result<Vec<TrialSkill>,
 }
 
 #[tauri::command]
+pub async fn inspect_trial_skill_folder(
+    app: tauri::AppHandle,
+    scope: String,
+) -> Result<Option<folder::Review>, String> {
+    on_worker(app, move |root| folder::pick(root, &scope)).await
+}
+
+#[tauri::command]
+pub async fn install_trial_skill_folder(
+    app: tauri::AppHandle,
+    scope: String,
+    ticket: String,
+    digest: String,
+) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, move |root| folder::confirm(root, &scope, &ticket, &digest)).await
+}
+
+#[tauri::command]
+pub async fn open_trial_skill_root(app: tauri::AppHandle, scope: String) -> Result<(), String> {
+    on_worker(app, move |root| folder::reveal(root, &scope)).await
+}
+
+#[tauri::command]
 pub async fn inspect_trial_skill(
     app: tauri::AppHandle,
     filename: String,
@@ -250,8 +274,18 @@ fn install(
     bytes: &[u8],
     digest: &str,
 ) -> Result<Vec<TrialSkill>, String> {
-    let mut db = Catalog::open(root)?;
-    let mut row = inspection::candidate("personal", filename, bytes, db.policy.as_ref())?;
+    let db = Catalog::open(root)?;
+    let row = inspection::candidate("personal", filename, bytes, db.policy.as_ref())?;
+    install_checked(root, db, row, bytes, digest)
+}
+
+fn install_checked(
+    root: &Path,
+    mut db: Catalog,
+    mut row: TrialSkill,
+    bytes: &[u8],
+    digest: &str,
+) -> Result<Vec<TrialSkill>, String> {
     if row.skill.digest != digest {
         return Err("文件与预检摘要不符，请重新选择文件".into());
     }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
+  inspectTrialSkillFolder, installTrialSkillFolder, openTrialSkillRoot, type FolderInspection,
   listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, scanHealth, syncEnterpriseSkills,
   type ScanHealth,
   type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
@@ -11,6 +12,7 @@ type Props = {
   onUse?: (skillId: string) => void;
   onChange?: (rows: TrialSkill[]) => void;
   managed?: boolean;
+  scope?: string;
   offline?: boolean;
   isolated?: Record<string, string>;
 };
@@ -18,7 +20,7 @@ type InventoryLine = { filename: string; verdict: string; detail: string };
 type Review = {
   item: TrialSkill;
   current: TrialSkill | undefined;
-  upload?: SkillUpload;
+  upload?: SkillUpload | { ticket: string | null };
   duplicate?: boolean;
   rollback?: boolean;
 };
@@ -193,10 +195,12 @@ export default function SkillsView(props: Props) {
     </section>;
   }
   // 切换工作区时清除所选文件、样例和待确认的操作。
-  return <SkillCatalog key={JSON.stringify([props.managed, props.offline, props.isolated])} {...props} />;
+  return <SkillCatalog key={JSON.stringify([props.scope, props.managed, props.offline, props.isolated])} {...props} />;
 }
 
-function SkillCatalog({ onUse, onChange, managed = false, offline = false, isolated }: Props) {
+function SkillCatalog({ onUse, onChange, managed = false, offline = false, isolated, scope }: Props) {
+  const folderScope = managed ? scope && scope !== "local" ? scope : undefined : "local";
+  const [showImport, setShowImport] = useState(false);
   const [showExamples, setShowExamples] = useState(false);
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
@@ -263,14 +267,17 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
     });
   }
 
-  function select(read: () => Promise<SkillUpload>) {
+  function select(read: () => Promise<SkillUpload | FolderInspection | null>) {
     void perform(async () => {
       const request = generation.current;
       setReview(null);
-      const upload = await read();
+      setShowImport(false);
+      const picked = await read();
+      if (!picked || request !== generation.current) return;
+      const { item, current_version, duplicate } = "ticket" in picked ? picked : await inspectTrialSkill(picked);
       if (request !== generation.current) return;
-      const { item, current_version, duplicate } = await inspectTrialSkill(upload);
-      if (request !== generation.current) return;
+      if ("ticket" in picked && !duplicate && !picked.ticket) throw new Error("预检已失效，请重新选择技能文件夹");
+      const upload = "ticket" in picked ? { ticket: picked.ticket } : picked;
       setShowExamples(false);
       const current = rows.find((r) => r.skill_id === item.skill_id && r.version === current_version);
       setReview({ item, upload, current, duplicate });
@@ -305,7 +312,11 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       const upload = r.upload;
       setQuery("");
       setTab("personal");
-      mutate(() => installTrialSkill(upload, r.item.digest), r.item.state === "quarantined"
+      mutate(() => {
+        if ("filename" in upload) return installTrialSkill(upload, r.item.digest);
+        if (!folderScope || !upload.ticket) throw new Error("请重新选择技能文件夹");
+        return installTrialSkillFolder(folderScope, upload.ticket, r.item.digest);
+      }, r.item.state === "quarantined"
         ? "已保存到我的技能。请核对状态并重新核验。" : "已安装到我的技能。申请生效后才能选用。");
     } else {
       mutate(() => activateTrialSkill(r.item, r.rollback), "已生效，当前使用 v" + r.item.version);
@@ -337,14 +348,28 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
           e.currentTarget.value = "";
           if (file) select(() => readSkillFile(file));
         }} />
-      <button className="skill-primary" disabled={busy} onClick={() => input.current?.click()}>
+      <button className="skill-primary" disabled={busy} aria-expanded={showImport} aria-controls="skill-import"
+        onClick={() => { setShowImport((open) => !open); setShowExamples(false); setReview(null); }}>
         <Glyph icon="add" />从本地导入
       </button></>}
     </header>
+    {!isolated && <section className="skill-samples" id="skill-import" aria-label="选择导入方式" hidden={!showImport}>
+      <p>选择一个技能，先核对来源、许可和资源。请勿选择业务资料目录。</p>
+      <ul>
+        {folderScope && <li><button type="button" disabled={busy} aria-label="选择技能文件夹"
+          onClick={() => select(() => inspectTrialSkillFolder(folderScope))}>
+          <strong>选择技能文件夹</strong><span>根目录应包含 SKILL.md，连同声明的资源一起核对</span>
+        </button></li>}
+        <li><button type="button" disabled={busy} aria-label="选择 ZIP 或 SKILL.md"
+          onClick={() => { setShowImport(false); input.current?.click(); }}>
+          <strong>选择技能文件</strong><span>ZIP 或独立的 SKILL.md，最大 16 MiB</span>
+        </button></li>
+      </ul>
+    </section>}
     {isolated ? <p className="skill-status">隔离介质 · 仅显示本次授权核验通过的企业技能。申请生效后才可选用。</p> : <div className="skill-tabs">
       {(["enterprise", "personal"] as const).map((id) => <button key={id}
         data-testid={"tab-" + id} aria-pressed={tab === id} disabled={busy}
-        onClick={() => { setTab(id); setShowExamples(false); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
+        onClick={() => { setTab(id); setShowImport(false); setShowExamples(false); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
         {id === "enterprise" ? "企业技能" : "我的技能"}
       </button>)}
       {managed && !offline && tab === "enterprise" && <button className="skill-sync" disabled={busy}
@@ -361,7 +386,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
     {!managed && tab === "personal" && <section className="skill-samples">
       <button type="button" data-testid="bundled-skills" className="skill-samples-toggle"
         disabled={busy} aria-expanded={showExamples} aria-controls="skill-examples"
-        onClick={() => setShowExamples((open) => !open)}>
+        onClick={() => { setShowImport(false); setShowExamples((open) => !open); }}>
         <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"
           strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>
         试用随包技能
@@ -390,6 +415,8 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
         ? review.item.reason || "暂时只能隔离待审，不能启用。" : "重新核验通过后才能生效，若失败将继续隔离。"
         : review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
       <Meta row={review.item} before={review.current} />
+      {review.upload && "ticket" in review.upload && !review.duplicate &&
+        <p>将在确认时重新核对原文件夹。请在 10 分钟内确认，期间请勿移动或修改文件。</p>}
       <p>只运行列出的本机动作和获准步骤，不执行脚本或访问外网。</p>
       <div className="skill-review-actions">
         <button disabled={busy} onClick={() => setReview(null)}>{review.duplicate ? "关闭" : "取消"}</button>
@@ -405,11 +432,18 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
         onUse={onUse} onReview={setReview} mutate={mutate} />)}
       {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
         ? "当前分组没有匹配的技能" : isolated ? "没有与介质授权匹配的企业技能，请联系管理员核对。" : tab === "personal"
-          ? managed ? "还没有个人技能。可从本地导入 ZIP 或独立的 SKILL.md。"
-            : "还没有个人技能。可试用随包技能，也可从本地导入 ZIP 或独立的 SKILL.md。"
+          ? managed ? "还没有个人技能。可从本地导入技能包。"
+            : "还没有个人技能。可试用随包技能，也可从本地导入文件夹、ZIP 或独立的 SKILL.md。"
           : "当前没有可见技能，可从本地导入。"}</li>}
     </ul>
-    {tab === "personal" && <section className="skill-inventory">
+    {tab === "personal" && !isolated && <section className="skill-inventory">
+      {!managed && <div>
+        <button disabled={busy} onClick={() => void perform(async () => {
+          await openTrialSkillRoot("local");
+          setNotice("已请求打开我的技能目录。手动放入的文件不会自动生效。");
+        })}>打开技能目录</button>
+        <p>只打开本机已安装的个人技能目录。请通过“从本地导入”安装或升级。</p>
+      </div>}
       <input type="file" hidden multiple ref={inventoryInput} accept=".md,.zip" data-testid="skill-inventory-files"
         onChange={(e) => {
           const files = Array.from(e.currentTarget.files ?? []);

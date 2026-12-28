@@ -26,8 +26,84 @@ const disabled: TrialSkill = {
 const catalog = [active, mandatory, personal, disabled];
 const personalTab = () => fireEvent.click(screen.getByTestId("tab-personal"));
 
+async function chooseFolder() {
+  fireEvent.click(await screen.findByRole("button", { name: "从本地导入" }));
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "选择技能文件夹" })); });
+}
+
 beforeEach(() => {
   call.mockReset().mockResolvedValue(catalog);
+});
+
+it("文件夹只交给技能选择器，显示版本和资源，确认仅传凭据、摘要和工作区", async () => {
+  const incoming = { ...personal, version: "2.0.0", digest: "v2", files: [["SKILL.md", 12], ["templates/封面.txt", 30]] };
+  call.mockImplementation(async cmd => {
+    if (cmd === "inspect_trial_skill_folder") return { item: incoming, ticket: "once", current_version: "1.0.0", duplicate: false };
+    if (cmd === "install_trial_skill_folder") return [incoming];
+    return [personal];
+  });
+  render(<SkillsView />);
+  await chooseFolder();
+  const review = await screen.findByTestId("skill-review");
+  expect(review.textContent).toContain("v1.0.0 → v2.0.0");
+  expect(review.textContent).toContain("templates/封面.txt");
+  expect(review.textContent).toContain("内部自用");
+  expect(call).toHaveBeenCalledWith("inspect_trial_skill_folder", { scope: "local" });
+  expect(call.mock.calls.map(([cmd]) => cmd)).toEqual(["list_trial_skills", "inspect_trial_skill_folder"]);
+  fireEvent.click(within(review).getByRole("button", { name: "确认安装" }));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("install_trial_skill_folder", { scope: "local", ticket: "once", digest: "v2" }));
+  expect(await screen.findByTestId("activate-personal-work")).toBeTruthy();
+  expect(call.mock.calls.some(([cmd]) => cmd.includes("business") || cmd.startsWith("activate_"))).toBe(false);
+});
+
+it("取消文件夹选择、重复版本、预检失败和取消安装均不自动写入", async () => {
+  const decisions = [null, { item: personal, current_version: null, duplicate: true, ticket: null },
+    { item: personal, current_version: null, duplicate: false, ticket: "cancel" }];
+  call.mockImplementation(async cmd => {
+    if (cmd !== "inspect_trial_skill_folder") return [personal];
+    if (decisions.length) return decisions.shift();
+    throw "技能文件夹缺少 SKILL.md";
+  });
+  render(<SkillsView />);
+  await chooseFolder();
+  await waitFor(() => expect((screen.getByText("从本地导入") as HTMLButtonElement).disabled).toBe(false));
+  expect(screen.queryByTestId("skill-review")).toBeNull();
+  await chooseFolder();
+  expect((await screen.findByTestId("skill-review")).textContent).toContain("已安装");
+  expect(screen.queryByTestId("confirm-install")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+  await chooseFolder();
+  fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+  await chooseFolder();
+  expect((await screen.findByRole("alert")).textContent).toContain("缺少 SKILL.md");
+  expect(call.mock.calls.every(([cmd]) => ["list_trial_skills", "inspect_trial_skill_folder"].includes(cmd))).toBe(true);
+});
+
+it("定位目录只发送个人范围，受管和隔离页不能打开全部历史内容", async () => {
+  const page = render(<SkillsView />);
+  personalTab();
+  fireEvent.click(await screen.findByRole("button", { name: "打开技能目录" }));
+  await waitFor(() => expect(call).toHaveBeenCalledWith("open_trial_skill_root", { scope: "local" }));
+  page.rerender(<SkillsView managed scope="session-a" />);
+  personalTab();
+  await screen.findByTestId("skill-personal-work");
+  expect(screen.queryByText("打开技能目录")).toBeNull();
+  page.rerender(<SkillsView managed offline isolated={{ "s-minutes": "d3" }} scope="session-b" />);
+  await screen.findByTestId("skill-s-minutes");
+  for (const text of ["选择技能文件夹", "打开技能目录", "从本地导入"]) expect(screen.queryByText(text)).toBeNull();
+});
+
+it("工作区切换后丢弃迟来的文件夹凭据，不允许用同岗位的其他账号安装", async () => {
+  let finish!: (value: unknown) => void;
+  call.mockImplementation(async cmd => cmd === "inspect_trial_skill_folder"
+    ? new Promise(resolve => { finish = resolve; }) : [personal]);
+  const page = render(<SkillsView managed scope="session-a" />);
+  await chooseFolder();
+  expect(call).toHaveBeenCalledWith("inspect_trial_skill_folder", { scope: "session-a" });
+  page.rerender(<SkillsView managed scope="session-b" />);
+  await act(async () => finish({ item: personal, current_version: null, duplicate: false, ticket: "old" }));
+  expect(screen.queryByTestId("confirm-install")).toBeNull();
+  expect(call.mock.calls.some(([cmd]) => cmd.startsWith("install_"))).toBe(false);
 });
 
 it("同名技能按来源分组，搜索只过滤本机清单，清空可恢复全部", async () => {
