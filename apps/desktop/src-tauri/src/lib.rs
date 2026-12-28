@@ -1,5 +1,6 @@
 mod commands;
 mod index;
+mod migration;
 mod paths;
 mod preview;
 mod progress;
