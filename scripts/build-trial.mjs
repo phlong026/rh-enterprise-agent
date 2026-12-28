@@ -9,7 +9,7 @@ import {spawnSync} from "node:child_process";
 const repo=fileURLToPath(new URL("../",import.meta.url));
 const desktop=join(repo,"apps","desktop");
 const release=join(desktop,"src-tauri","target","release");
-const samples=[
+export const samples=[
  "A_流水.csv","A_台账.csv","B_流水.csv","B_台账.csv","C_进度表.csv","现场照片-1.png","现场照片-2.png",
  "C_说明.md","D_会议记录.txt","E1_缺金额列.csv","E2_混合币种.csv","E3_空单据号.csv","E4_错误金额精度.csv","E5_无效日期.csv",
  "trial-skills/minutes/SKILL.md","trial-skills/recon/SKILL.md","trial-skills/weekly-v1/SKILL.md",
