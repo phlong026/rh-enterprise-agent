@@ -134,6 +134,8 @@ pub struct Identity {
     port: u16,
     pub scope: String,
     pub offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Clone)]
@@ -294,6 +296,9 @@ impl Session {
                 return Err(SESSION_ERR.into());
             }
             verify_and_remember(&self.root, &self.key, &self.identity.role, &lease.policy)?;
+            if let Some(device) = &lease.device {
+                device.recheck(&self.root)?;
+            }
             return Ok(lease.policy.clone());
         }
         let mut body = self.fetch("/v1/policy", None)?;
@@ -313,14 +318,38 @@ pub fn managed_skill_policy(root: &Path) -> Result<Option<ManagedSkillPolicy>, S
     if scope(root)? != s.identity.scope {
         return Err(SESSION_ERR.into());
     }
-    Ok(Some(ManagedSkillPolicy {
-        public_key_hex: s.key,
-        role: p.role,
-        allowed_skills: p.allowed_skills,
-        allowed_tools: p.allowed_tools,
+    Ok(Some(skill_policy(&s, &p)))
+}
+
+fn skill_policy(s: &Session, p: &RolePolicy) -> ManagedSkillPolicy {
+    ManagedSkillPolicy {
+        isolated: s.identity.isolated.clone(),
+        public_key_hex: s.key.clone(),
+        role: p.role.clone(),
+        allowed_skills: p.allowed_skills.clone(),
+        allowed_tools: p.allowed_tools.clone(),
         revocation_seq: p.revocation_seq,
         expires_at_ms: p.valid_until.min(s.identity.expires_at),
-    }))
+    }
+}
+
+pub(super) fn require_task(root: &Path, skill: &str, port: Option<u16>) -> Result<(), String> {
+    if !is_managed(root) {
+        return Ok(());
+    }
+    let s = session_for(root)?;
+    if s.identity.isolated.is_some() {
+        let policy = s.policy()?;
+        crate::isolated::check_offline_scope(
+            &policy.allowed_skills,
+            skill,
+            s.identity.expires_at,
+            now(),
+            s.valid(),
+            port.is_some(),
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn check_tool(root: &Path, tool: &str) -> Result<(), String> {
@@ -472,17 +501,20 @@ pub(super) fn query(root: &Path, id: &str) -> Result<Value, String> {
     s.fetch(&format!("/v1/budget/query?request_id={id}"), None)
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 pub(super) fn pair(local: &Path, info: Pairing) -> Result<Identity, String> {
     if ACTIVE.lock().map_err(|_| SESSION_ERR)?.is_some() {
         return Err("请先退出当前企业".into());
     }
     for id in [&info.tenant_id, &info.subject, &info.device_id] {
-        if id.is_empty()
-            || id.len() > 100
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !valid_id(id) {
             return Err(BIND_ERR.into());
         }
     }
@@ -508,6 +540,7 @@ pub(super) fn pair(local: &Path, info: Pairing) -> Result<Identity, String> {
         port: info.port,
         scope: crate::crypto::random_token("workspace")?,
         offline: false,
+        isolated: None,
     };
     let session = Session {
         identity: identity.clone(),
@@ -566,4 +599,35 @@ pub async fn enter_offline_workspace(scope: String) -> Result<Identity, String> 
 #[tauri::command]
 pub async fn import_revocation(scope: String, media: String) -> Result<u64, String> {
     super::blocking(move || lease::apply(&scope, &media)).await
+}
+
+pub(in crate::trial) use lease::kit;
+
+#[tauri::command]
+pub async fn register_isolated_device(
+    app: tauri::AppHandle,
+    tenant_id: String,
+    subject: String,
+    device_id: String,
+    public_key: String,
+) -> Result<kit::Registration, String> {
+    super::blocking(move || {
+        kit::register(
+            &super::local_root(&app)?,
+            &tenant_id,
+            &subject,
+            &device_id,
+            &public_key,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn open_isolated_workspace(
+    app: tauri::AppHandle,
+    public_key: String,
+    content: String,
+) -> Result<Identity, String> {
+    super::blocking(move || kit::enter(&super::local_root(&app)?, &public_key, &content)).await
 }

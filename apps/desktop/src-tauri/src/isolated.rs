@@ -75,28 +75,41 @@ pub fn recheck_contract(
     if !contract.rollback_media_ready {
         return Err("回滚介质未就绪：拒绝交付".into());
     }
-    // 租期（离线许可）
-    if now > contract.lease_expires_at {
-        return Err("离线许可已过期：停止受限任务，无静默降级".into());
-    }
-    // 时钟异常
-    if !clock_ok {
-        return Err("时钟异常：停止受限任务，无静默降级".into());
-    }
+    check_offline_scope(
+        &contract.allowed_tasks,
+        task,
+        contract.lease_expires_at,
+        now,
+        clock_ok,
+        contract.online_dependent_actions.iter().any(|a| a == task),
+    )?;
     // 模型缺失（断网单机需要本机模型；内网版需要内网模型）
     if !model_present {
         return Err("模型缺失：停止受限任务，无静默降级".into());
     }
-    // 禁依赖在线复验的动作（先于合同白名单：隔离环境下此类动作一律不可执行）
-    if contract
-        .online_dependent_actions
-        .iter()
-        .any(|a| a == task)
-    {
+    Ok(())
+}
+
+/// 同时用于完整交付合同与只允许本机办公规则的签名介质。
+pub(crate) fn check_offline_scope(
+    allowed: &[String],
+    task: &str,
+    until: u64,
+    now: u64,
+    clock_ok: bool,
+    online: bool,
+) -> Result<(), String> {
+    if now >= until {
+        return Err("离线许可已过期：停止受限任务，无静默降级".into());
+    }
+    if !clock_ok {
+        return Err("时钟异常：停止受限任务，无静默降级".into());
+    }
+    if online {
         return Err(format!("该动作依赖在线复验，隔离环境禁止执行: {task}"));
     }
     // 合同任务范围
-    if !contract.allowed_tasks.iter().any(|t| t == task) {
+    if !allowed.iter().any(|t| t == task) {
         return Err(format!("任务不在合同限定的离线任务内: {task}"));
     }
     Ok(())

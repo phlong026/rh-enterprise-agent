@@ -29,8 +29,8 @@ fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
-        let byte = u8::from_str_radix(&s[i..i + 2], 16)
-            .map_err(|_| "十六进制字节无效".to_string())?;
+        let byte =
+            u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "十六进制字节无效".to_string())?;
         out.push(byte);
     }
     Ok(out)
@@ -68,17 +68,24 @@ pub fn ed25519_sign_hex(signing_key: &SigningKey, message: &[u8]) -> String {
 }
 
 /// 使用受信 Ed25519 公钥（64 位十六进制）校验消息签名（128 位十六进制）。
+pub(crate) fn validating_key(pubkey_hex: &str) -> Result<VerifyingKey, String> {
+    let pk_arr: [u8; 32] = hex_to_bytes(pubkey_hex)?
+        .try_into()
+        .map_err(|_| "请核对企业公钥")?;
+    let key = VerifyingKey::from_bytes(&pk_arr).map_err(|_| "请核对企业公钥")?;
+    if key.is_weak() {
+        return Err("请核对企业公钥".into());
+    }
+    Ok(key)
+}
+
+/// 只使用企业独立提供的受信公钥。
 pub fn ed25519_verify_hex(
     pubkey_hex: &str,
     message: &[u8],
     signature_hex: &str,
 ) -> Result<(), String> {
-    let pk_bytes = hex_to_bytes(pubkey_hex).map_err(|e| format!("受信公钥格式错误: {e}"))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| "受信 Ed25519 公钥必须为 32 字节".to_string())?;
-    let verifying = VerifyingKey::from_bytes(&pk_arr)
-        .map_err(|e| format!("受信 Ed25519 公钥无效: {e}"))?;
+    let verifying = validating_key(pubkey_hex)?;
 
     let sig_bytes = hex_to_bytes(signature_hex).map_err(|e| format!("签名格式错误: {e}"))?;
     let sig_arr: [u8; 64] = sig_bytes

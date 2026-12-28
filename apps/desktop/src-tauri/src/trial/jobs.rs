@@ -329,6 +329,7 @@ fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> R
     }
     check_options(&request.options)?;
     let scope = session::scope(root)?;
+    session::require_task(root, &request.skill_id, request.model_port)?;
     let store = open(root)?;
     let request_hash = sha256_hex(encoded(&request)?.as_bytes());
     if let Some(record) = find(&store, &request.id)? {
@@ -396,6 +397,15 @@ fn revise(
     if let Some(sources) = inputs {
         record.sources = sources;
     }
+    session::require_task(
+        root,
+        record
+            .job
+            .skill
+            .as_ref()
+            .map_or("", |s| s.skill_id.as_str()),
+        port,
+    )?;
     run(root, &scope, rt, &store, &mut record, options, port)
 }
 
@@ -441,14 +451,16 @@ fn run(
     job.planning = None;
     job.batch = None;
     if r.sources.is_empty() || (job.skill.is_none() && port.is_none()) {
-        persist(
-            store,
-            r,
-            "awaiting",
-            "task.created",
-            "任务已保存，等待选择技能和所需材料",
-            None,
-        )?;
+        session::with_current(root, scope, || {
+            persist(
+                store,
+                r,
+                "awaiting",
+                "task.created",
+                "任务已保存，等待选择技能和所需材料",
+                None,
+            )
+        })?;
         return Ok(r.job.clone());
     }
     session::with_current(root, scope, || {
@@ -650,6 +662,7 @@ fn prepare(
         return Err("请先逐项确认当前草稿的技能检查项".into());
     }
     files::check_target(&path, &job.extension)?;
+    session::require_task(root, &job.skill.as_ref().ok_or(UNSAFE)?.skill_id, None)?;
     skill_runtime::resolve_pinned(root, job.skill.as_ref().ok_or(UNSAFE)?)?;
     let policy = super::managed_skill_policy(root)?.map(|p| p.revocation_seq);
     let bytes = artifact(&store, job)?.len() as u64;
@@ -701,6 +714,7 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
     }
     let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
     let path = PathBuf::from(&ticket.target);
+    session::require_task(root, &skill.skill_id, None)?;
     let bytes = artifact(&store, &r.job)?;
     for source in &r.sources {
         source.read()?;

@@ -843,6 +843,7 @@ mod access_tests {
     #[test]
     fn enterprise_opt_ins_are_independent_and_bound_to_role_skills() {
         let mut policy = ManagedSkillPolicy {
+            isolated: None,
             public_key_hex: String::new(),
             role: "工程".into(),
             allowed_skills: vec!["s-weekly".into(), "s-minutes".into()],

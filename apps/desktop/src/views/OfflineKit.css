@@ -1,0 +1,9 @@
+.offline-kit { min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.offline-kit .kit-ids { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); }
+.offline-kit .stack { min-width: 0; font-size: 13px; }
+.offline-kit input[type="file"] { max-width: 100%; }
+.offline-kit .kit-check { display: grid; gap: 10px; padding: 14px; background: #f2f5f7; border-radius: 10px; font-size: 13px; overflow-wrap: anywhere; }
+.offline-kit .kit-check p { line-height: 1.7; color: #4b5462; }
+.offline-kit .kit-check code { display: block; font-family: ui-monospace, monospace; font-size: 13px; color: var(--ink); word-break: break-all; }
+.offline-kit textarea { overflow-wrap: anywhere; user-select: all; }
+.offline-kit button { max-width: 100%; }

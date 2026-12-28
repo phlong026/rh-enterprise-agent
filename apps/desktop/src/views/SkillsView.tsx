@@ -12,6 +12,7 @@ type Props = {
   onChange?: (rows: TrialSkill[]) => void;
   managed?: boolean;
   offline?: boolean;
+  isolated?: Record<string, string>;
 };
 type InventoryLine = { filename: string; verdict: string; detail: string };
 type Review = {
@@ -186,11 +187,16 @@ function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
 }
 
 export default function SkillsView(props: Props) {
+  if (props.isolated && (!props.managed || !props.offline)) {
+    return <section className="skills-page"><h1 data-testid="view-title">本地技能</h1>
+      <p role="alert" className="skill-warning">隔离授权状态异常，请退出企业并重新核对。</p>
+    </section>;
+  }
   // 切换工作区时清除所选文件、样例和待确认的操作。
-  return <SkillCatalog key={props.managed ? "managed" : "local"} {...props} />;
+  return <SkillCatalog key={JSON.stringify([props.managed, props.offline, props.isolated])} {...props} />;
 }
 
-function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Props) {
+function SkillCatalog({ onUse, onChange, managed = false, offline = false, isolated }: Props) {
   const [showExamples, setShowExamples] = useState(false);
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
@@ -207,11 +213,17 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
   const generation = useRef(0);
   const [refresh, setRefresh] = useState(0);
 
+  // 只接受与宿主验签回执中整包摘要一致的企业版本，连同变更后返回的清单一起限制。
+  function authorized(all: TrialSkill[]) {
+    return isolated ? all.filter(item => item.source === "enterprise" && !!item.digest
+      && isolated[item.skill_id] === item.digest) : all;
+  }
+
   useEffect(() => {
     const request = ++generation.current;
     setLoading(true);
     listTrialSkills().then((all) => {
-      if (request === generation.current) setRows(all);
+      if (request === generation.current) setRows(authorized(all));
     }).catch((err) => {
       if (request === generation.current) {
         setRows([]);
@@ -241,7 +253,9 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
 
   function mutate(operation: () => Promise<TrialSkill[]>, success: string) {
     void perform(async () => {
-      const all = await operation();
+      const request = generation.current;
+      const all = authorized(await operation());
+      if (request !== generation.current) return;
       setRows(all);
       setReview(null);
       setNotice(success);
@@ -317,7 +331,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
         <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
           data-testid="skill-search" aria-label="搜索技能" placeholder="搜索技能" />
       </label>
-      <input hidden type="file" ref={input} accept=".zip,.md" data-testid="skill-file"
+      {!isolated && <><input hidden type="file" ref={input} accept=".zip,.md" data-testid="skill-file"
         onChange={(e) => {
           const file = e.currentTarget.files?.[0];
           e.currentTarget.value = "";
@@ -325,9 +339,9 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
         }} />
       <button className="skill-primary" disabled={busy} onClick={() => input.current?.click()}>
         <Glyph icon="add" />从本地导入
-      </button>
+      </button></>}
     </header>
-    <div className="skill-tabs">
+    {isolated ? <p className="skill-status">隔离介质 · 仅显示本次授权核验通过的企业技能。申请生效后才可选用。</p> : <div className="skill-tabs">
       {(["enterprise", "personal"] as const).map((id) => <button key={id}
         data-testid={"tab-" + id} aria-pressed={tab === id} disabled={busy}
         onClick={() => { setTab(id); setShowExamples(false); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
@@ -339,7 +353,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
         setScan(null);
         setScan(await scanHealth());
       })}>{scan ? "重新检查" : "检查扫描器"}</button>
-    </div>
+    </div>}
     {scan && <p data-testid="scan-status" role="status" className={scan.ready ? "skill-status" : "skill-warning"}>
       {scan.ready ? "扫描器可用。已隔离的技能需逐个重新核验。" : scan.reason || "扫描器暂不可用，技能仅可隔离待审。"}
       <span title={scan.policy_digest}> {scan.engine} · {new Date(scan.checked_at).toLocaleTimeString("zh-CN")}</span>
@@ -390,7 +404,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
       {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy}
         onUse={onUse} onReview={setReview} mutate={mutate} />)}
       {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
-        ? "当前分组没有匹配的技能" : tab === "personal"
+        ? "当前分组没有匹配的技能" : isolated ? "没有与介质授权匹配的企业技能，请联系管理员核对。" : tab === "personal"
           ? managed ? "还没有个人技能。可从本地导入 ZIP 或独立的 SKILL.md。"
             : "还没有个人技能。可试用随包技能，也可从本地导入 ZIP 或独立的 SKILL.md。"
           : "当前没有可见技能，可从本地导入。"}</li>}
@@ -412,6 +426,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
     </section>}
     <footer className="skill-help">
       {tab === "personal" ? "只支持声明式办公技能。ZIP 或 SKILL.md 最大 16 MiB，不自动安装依赖。" :
+        isolated ? "仅使用本机规则。需要其他版本时，请联系管理员重新签发隔离介质。" :
         offline ? "已离线，仅可使用切换前已经同步并生效的获准技能。" :
         managed ? "这里只显示当前岗位获准的技能。首次同步后，请核对版本并申请生效。" :
           "当前显示随应用安装的技能。配对企业服务后可同步岗位技能。"}

@@ -162,6 +162,13 @@ pub(super) struct Catalog {
 
 impl Catalog {
     pub fn open(root: &Path) -> Result<Self, String> {
+        Self::open_with(root, || crate::trial::managed_skill_policy(root))
+    }
+
+    pub(super) fn open_with(
+        root: &Path,
+        get_policy: impl FnOnce() -> Result<Option<ManagedSkillPolicy>, String>,
+    ) -> Result<Self, String> {
         let skills = root.join("skills");
         ensure_dir(&skills)?;
         let path = skills.join(".catalog.lock");
@@ -177,7 +184,7 @@ impl Catalog {
             .map_err(|_| "无法打开技能目录锁")?;
         // 所有入口均在后台线程运行。异常退出时 OS 会释放锁，下一次打开可恢复未完成的切换。
         file.lock().map_err(|_| "无法锁定技能目录")?;
-        let policy = crate::trial::managed_skill_policy(root)?;
+        let policy = get_policy()?;
         let db = Store::open(&root.join("db"), "local", "default").map_err(|e| e.to_string())?;
         let items = match db.get_meta(KEY).map_err(|e| e.to_string())? {
             Some(raw) => {

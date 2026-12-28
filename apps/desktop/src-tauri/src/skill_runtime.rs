@@ -21,6 +21,7 @@ fn now_ms() -> u64 {
 
 #[derive(Debug, Clone)]
 pub struct ManagedSkillPolicy {
+    pub isolated: Option<std::collections::BTreeMap<String, String>>,
     pub public_key_hex: String,
     pub role: String,
     pub allowed_skills: Vec<String>,
@@ -472,7 +473,32 @@ fn resolve_inner(
 
 fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {
     let data = crate::trial::fetch_skill_packages(root)?;
-    let mut db = Catalog::open(root)?;
+    sync_packages(root, data, Catalog::open(root)?, || Ok(()))
+}
+
+pub(crate) fn import_medium(
+    root: &Path,
+    policy: ManagedSkillPolicy,
+    data: Vec<serde_json::Value>,
+    admit: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    if policy
+        .isolated
+        .as_ref()
+        .is_none_or(|p| p.is_empty() || p.len() != data.len())
+    {
+        return Err("隔离授权与包清单不匹配".into());
+    }
+    let db = Catalog::open_with(root, || Ok(Some(policy)))?;
+    sync_packages(root, data, db, admit).map(|_| ())
+}
+
+fn sync_packages(
+    root: &Path,
+    data: Vec<serde_json::Value>,
+    mut db: Catalog,
+    admit: impl FnOnce() -> Result<(), String>,
+) -> Result<Vec<TrialSkill>, String> {
     let policy = db.policy.as_ref().ok_or("请先配对企业服务")?;
     if data.len() > package::KINDS.len() {
         return Err("企业目录包含重复或未知技能".into());
@@ -487,6 +513,8 @@ fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {
         db.check_version(&item)?;
         packages.push((item, bytes));
     }
+    // 隔离授权的登记摘要与撤权下限应在所有内层包验签通过后才接受。
+    admit()?;
     // 只有完整目录验签通过后才更新可见性。已暂停和撤下的版本保留磁盘数据，撤销原回执。
     for row in db.items.iter_mut().filter(|s| s.source == "enterprise") {
         let current = packages
@@ -902,9 +930,13 @@ pub(crate) fn smoke_import(root: &Path, bytes: &[u8]) -> Result<ResolvedSkill, S
     resolve(root, &item.skill.skill_id)
 }
 
-#[cfg(test)]
 pub(crate) fn smoke_enterprise(root: &Path, id: &str) -> Result<ResolvedSkill, String> {
-    let item = sync(root)?
+    sync(root)?;
+    smoke_authorized(root, id)
+}
+
+pub(crate) fn smoke_authorized(root: &Path, id: &str) -> Result<ResolvedSkill, String> {
+    let item = list(root)?
         .into_iter()
         .find(|it| it.skill.skill_id == id)
         .ok_or("同步后缺少授权技能")?;

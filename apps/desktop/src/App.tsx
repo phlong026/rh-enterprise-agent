@@ -182,7 +182,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline}/>}
+       {view==="skills"&&<SkillsView onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
        {view==="timers"&&<ScheduleView managed={!!identity} scope={scope} offline={!!identity?.offline}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}
@@ -202,10 +202,10 @@ export default function App(){
  const [attempt,setAttempt]=useState(0);
  useEffect(()=>{let live=true;currentIdentity().then(v=>{if(live)setIdentity(v);}).catch(e=>{if(live)setError(String(e));});return()=>{live=false;};},[attempt]);
  useEffect(()=>{
-    if(!identity)return;
+    if(identity===undefined)return;
     let live=true,checking=false;
     let timer:number|undefined;
-    const schedule=()=>{timer=window.setTimeout(check,Math.min(60000,Math.max(100,identity.expires_at-Date.now())));};
+    const schedule=()=>{if(identity)timer=window.setTimeout(check,Math.min(60000,Math.max(100,identity.expires_at-Date.now())));};
     async function check(){
       if(checking||!live)return;
       checking=true;

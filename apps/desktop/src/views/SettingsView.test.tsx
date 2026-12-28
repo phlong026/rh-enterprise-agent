@@ -23,6 +23,7 @@ it("本机模型只能配置回环端口，拒绝无效值",async()=>{
 });
 it("企业使用指定的模型路线，不能填公网地址",async()=>{
  render(<SettingsView {...props} identity={identity}/>);
+ await screen.findByText("/tmp/trial");
  expect(screen.queryByLabelText("模型端口")).toBeNull();
  expect(screen.getByText(/127.0.0.1:8787/)).toBeTruthy();
 });

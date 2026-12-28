@@ -1,7 +1,11 @@
-import {useEffect,useState} from "react";
+import {useEffect,useRef,useState} from "react";
 import {enterOffline,importRevocation,pair,workspace,logout,timeText,type Pairing,type Identity} from "../lib/trial";
+import OfflineKit from "./OfflineKit";
 type Props={identity:Identity|null;port:number|null;onPort:(port:number|null)=>void;onIdentity:(value:Identity|null)=>void};
-export default function SettingsView({identity,port,onPort,onIdentity}:Props){
+export default function SettingsView(props:Props){
+ return <SettingsPanel key={props.identity?.scope??"local"} {...props}/>;
+}
+function SettingsPanel({identity,port,onPort,onIdentity}:Props){
  const [number,setNumber]=useState(String(port??18638));
  const [json,setJson]=useState("");
  const [message,setMessage]=useState("");
@@ -11,6 +15,8 @@ export default function SettingsView({identity,port,onPort,onIdentity}:Props){
  const [exit,setExit]=useState(false);
  const [offlinePrompt,setOfflinePrompt]=useState(false);
  const [media,setMedia]=useState("");
+ const active=useRef(false);
+ useEffect(()=>{active.current=true;return()=>{active.current=false;};},[]);
  useEffect(()=>{let current=true;workspace().then(v=>{if(current)setRoot(v.data_root);}).catch(e=>{if(current)setError(String(e));});return()=>{current=false;};},[identity]);
  function save(){
     const value=Number(number);setMessage("");
@@ -45,16 +51,19 @@ export default function SettingsView({identity,port,onPort,onIdentity}:Props){
     setBusy(true);setError("");
     try{
       await importRevocation(identity.scope,media.trim());
-      setMedia("");onIdentity(null);
+      if(active.current){setMedia("");onIdentity(null);}
     }catch(e){setError(String(e));}finally{setBusy(false);}
  }
  return <section className="settings page-width">
     <h1 data-testid="view-title">账号与设置</h1>
     <div className="paper settings-block">
-       <h2>{identity?"企业工作区":"本机工作区"}</h2>
+       <h2>{identity?.isolated?"隔离工作区":identity?"企业工作区":"本机工作区"}</h2>
        {identity?<><p>{identity.tenant_id} · {identity.subject} · {identity.role}</p>
         <p>设备 {identity.device_id}　会话有效至 {timeText(identity.expires_at)}</p>
-        {identity.offline?<><p>离线工作中。仅可使用已获准并在本机生效的技能。到期、退出或重启后需要重新配对。</p>
+        {identity.isolated&&!identity.offline?<p role="alert" className="form-error">隔离授权状态异常，请退出企业后重新核对。</p>:
+         identity.offline?<>{identity.isolated?
+          <p>本机规则处理 · 介质授权 {Object.keys(identity.isolated).length} 项企业技能。请在「本地技能」核对并申请生效。授权自签发起最长 30 分钟，到期后需重新领取。</p>:
+          <p>离线工作中。仅可使用已获准并在本机生效的技能。到期、退出或重启后需要重新配对。</p>}
           <label className="stack">撤权介质<input value={media} autoComplete="off" maxLength={2048} onChange={e=>setMedia(e.target.value)} placeholder="粘贴管理员签发的撤权 JSON"/></label>
           <p>核验通过后立即退出旧会话。未完成的另存审批将失效。</p>
           <button className="soft-btn" onClick={applyMedia} disabled={busy||!media.trim()}>核验并执行撤权</button>
@@ -86,6 +95,7 @@ export default function SettingsView({identity,port,onPort,onIdentity}:Props){
        {error&&<p role="alert" className="form-error">{error}</p>}
        {message&&<p role="status" className="success">{message}</p>}
     </div>
+    {!identity&&<OfflineKit busy={busy} setBusy={setBusy} onIdentity={onIdentity}/>}
     <div className="paper settings-block"><h2>数据与版本</h2><p className="path">{root||"正在核对工作目录…"}</p><p>荣赫企业 Agent　0.1.0 · 内部试用</p></div>
  </section>;
 }

@@ -70,7 +70,7 @@ node --test --test-name-pattern=T42 services/enterprise-server/test/trial.test.m
 node scripts/enterprise-kit/isolated-fixture.mjs --registration /absolute/path/registration.json --output /absolute/path/new-fixture --role engineering
 ```
 
-将岗位改为 `finance` 可测试收款核对。脚本使用全新的临时签名身份、合成管理员和临时数据库。工程样例明确选周报与纪要，财务样例明确选收款核对。输出只有 `kit.json`、`public-key.txt` 和另行停用该设备后生成的 `revocation.json`。先核对公钥并导入隔离介质，最后再导入撤权文件。脚本不会覆盖已有目录。真实试用须使用管理台及独立的可信公钥交付渠道。
+将岗位改为 `finance` 可测试收款核对。脚本使用全新的临时签名身份、合成管理员和临时数据库。工程样例明确选周报与纪要，财务样例明确选收款核对。输出只有 `kit.json`、`public-key.txt` 和另行停用该设备后生成的 `revocation.json`。脚本不会覆盖已有目录。每次签发都使用新公钥，因此不能用于已登记其他企业公钥的设备。自动验收可运行 `node scripts/verify-isolated.mjs`。真实试用须使用管理台及独立的可信公钥交付渠道，按[客户端登记与导入说明](isolated.md)操作。
 
 停用功能时，先将相关岗位离线分钟设为 0，再签发新序号介质交由离线设备导入，或等待全部现有租期结束。签发不会保存离线包正文。按成员或设备试投版本依赖[第 3 版数据结构](../../services/enterprise-server/deploy/trial-v3.sql)。恢复旧版服务程序前应保留当前数据库和企业签名配置。单独通过本项测试不能证明桌面真实断网、重启恢复、时钟异常处理或隔离硬件验收已经完成，另见[离线试验范围](offline-test.md)。
 

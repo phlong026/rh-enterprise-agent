@@ -15,6 +15,7 @@ pub(super) struct Proof {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Package {
     entry: Entry,
     package_base64: String,
@@ -22,6 +23,7 @@ struct Package {
     pack_signature: String,
 }
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Entry {
     skill_id: String,
     version: String,
@@ -37,6 +39,13 @@ pub(super) fn allowed(item: &TrialSkill, policy: Option<&ManagedSkillPolicy>) ->
     if p.expires_at_ms <= now_ms() || !p.allowed_skills.contains(&format!("s-{}", item.skill.kind))
     {
         return false;
+    }
+    if let Some(digests) = &p.isolated {
+        if item.source != "enterprise"
+            || digests.get(&item.skill.skill_id) != Some(&item.skill.digest)
+        {
+            return false;
+        }
     }
     if item.source != "enterprise" {
         return true;
@@ -126,6 +135,7 @@ mod tests {
     fn policy_roles_content_signatures_and_revocation_are_bound() {
         let (key, public_key_hex) = generate_ed25519_keypair();
         let mut policy = ManagedSkillPolicy {
+            isolated: None,
             public_key_hex,
             role: "工程".into(),
             allowed_skills: vec!["s-weekly".into()],

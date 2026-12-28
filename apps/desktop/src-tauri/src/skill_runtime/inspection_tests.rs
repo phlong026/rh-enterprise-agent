@@ -182,6 +182,7 @@ fn ac15b_valid_issuer_signatures_do_not_authorize_scripts_or_online_images() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let (key, public_key_hex) = generate_ed25519_keypair();
     let policy = ManagedSkillPolicy {
+        isolated: None,
         public_key_hex,
         role: "工程".into(),
         allowed_skills: vec!["s-weekly".into()],

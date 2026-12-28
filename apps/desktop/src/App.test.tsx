@@ -220,3 +220,23 @@ it("从项目与搜索新建时不会恢复离开项目时失效的技能",async
  await waitFor(()=>expect(calls("trial_create")).toHaveLength(1));
  expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"builtin-recon",options:{project:"园区"}}});
 });
+
+it("隔离身份在完整工作台中不能导入个人技能或同步企业", async()=>{
+ vi.mocked(invoke).mockResolvedValueOnce({tenant_id:"qa",device_id:"desk",subject:"isotest",role:"工程",port:0,scope:"isolated",expires_at:Date.now()+90000,offline:true,isolated:{"s-weekly":"sha256:"+"c".repeat(64)}});
+ await openHome();
+ fireEvent.click(screen.getByTestId("nav-skills"));
+ expect(await screen.findByText(/隔离介质 · 仅显示/)).toBeTruthy();
+ expect(screen.queryByText("从本地导入")).toBeNull();
+ expect(screen.queryByText("同步企业技能")).toBeNull();
+});
+
+it("个人区重新聚焦时检测已完成的离线登记导入并清除旧草稿",async()=>{
+ const input=await openHome();
+ change(input,"别带入下一账号");
+ const before=vi.mocked(invoke).getMockImplementation()!;
+ vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="current_identity"?
+   {tenant_id:"qa",device_id:"desk",subject:"isotest",role:"工程",port:0,scope:"isolated",expires_at:Date.now()+90000,offline:true,isolated:{"s-weekly":"sha256:"+"d".repeat(64)}}:before(cmd,args)) as typeof invoke);
+ fireEvent.focus(window);
+ expect(await screen.findByText("离线 · isotest")).toBeTruthy();
+ expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("");
+});

@@ -1,5 +1,6 @@
 //! 仅在当前进程保留本次企业离线授权。签发时服务端回收在线令牌。
 use super::*;
+pub(crate) mod kit;
 
 #[cfg(test)]
 mod tests {
@@ -19,6 +20,7 @@ mod tests {
             port: 1,
             scope: "old".into(),
             offline: false,
+            isolated: None,
         };
         (
             Session {
@@ -145,6 +147,8 @@ pub(super) const OFFLINE: &str = "离线期间不能连接企业服务、调用�
 #[derive(Clone)]
 pub(super) struct Lease {
     pub(super) policy: RolePolicy,
+    // 仅独立隔离介质持有登记锁，阻止另一进程使用同一份登记或提前覆盖它。
+    pub(super) device: Option<std::sync::Arc<kit::Device>>,
     anchor: u64,
     start: Instant,
 }
@@ -176,8 +180,30 @@ struct Media {
     signature: String,
 }
 
+impl SignedLease {
+    fn authenticate(&self, key: &str) -> Result<(), String> {
+        let message = format!(
+            "rh-offline-v1|{}|{}|{}|{}|{}",
+            self.tenant_id, self.subject, self.device_id, self.issued_at, self.policy.signature
+        );
+        crate::crypto::ed25519_verify_hex(key, message.as_bytes(), &self.signature)
+            .map_err(|_| INVALID.into())
+    }
+}
+impl Media {
+    fn authenticate(&self, key: &str) -> Result<(), String> {
+        let message = format!(
+            "rh-revocation-v1|{}|{}|{}|{}",
+            self.tenant_id, self.revocation_seq, self.issued_at, self.expires_at
+        );
+        crate::crypto::ed25519_verify_hex(key, message.as_bytes(), &self.signature)
+            .map_err(|_| INVALID_MEDIA.into())
+    }
+}
+
 fn admit(s: &Session, value: Value) -> Result<Session, String> {
     let grant: SignedLease = serde_json::from_value(value).map_err(|_| INVALID)?;
+    grant.authenticate(&s.key)?;
     let p = grant.policy;
     let current = now();
     if s.lease.is_some()
@@ -193,12 +219,6 @@ fn admit(s: &Session, value: Value) -> Result<Session, String> {
     {
         return Err(INVALID.into());
     }
-    let message = format!(
-        "rh-offline-v1|{}|{}|{}|{}|{}",
-        grant.tenant_id, grant.subject, grant.device_id, grant.issued_at, p.signature
-    );
-    crate::crypto::ed25519_verify_hex(&s.key, message.as_bytes(), &grant.signature)
-        .map_err(|_| INVALID)?;
     verify_and_remember(&s.root, &s.key, &s.identity.role, &p)?;
     let mut identity = s.identity.clone();
     identity.offline = true;
@@ -210,6 +230,7 @@ fn admit(s: &Session, value: Value) -> Result<Session, String> {
         token: String::new(),
         key: s.key.clone(),
         lease: Some(Lease {
+            device: None,
             policy: p,
             anchor: current,
             start: Instant::now(),
@@ -233,12 +254,7 @@ fn revoke(s: &Session, text: &str) -> Result<u64, String> {
     {
         return Err(INVALID_MEDIA.into());
     }
-    let message = format!(
-        "rh-revocation-v1|{}|{}|{}|{}",
-        m.tenant_id, m.revocation_seq, m.issued_at, m.expires_at
-    );
-    crate::crypto::ed25519_verify_hex(&s.key, message.as_bytes(), &m.signature)
-        .map_err(|_| INVALID_MEDIA)?;
+    m.authenticate(&s.key)?;
     remember_sequence(&s.root, m.revocation_seq, true)?;
     Ok(m.revocation_seq)
 }

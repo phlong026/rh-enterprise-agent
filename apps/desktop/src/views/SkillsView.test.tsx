@@ -398,3 +398,51 @@ it("核验中断时单包和批量盘点都说明待审，不会承诺可安装�
   expect(await screen.findByRole("button", {name:"重新核验"})).toBeTruthy();
   expect(call.mock.calls.some(([cmd]) => cmd==="activate_trial_skill")).toBe(false);
 });
+
+it("隔离介质只接受本次获准的企业包摘要，申请生效后不向上层传入个人或旧版本", async () => {
+  const onUse = vi.fn(), onChange = vi.fn();
+  const old = { ...mandatory, digest: "old", version: "0.9.0" };
+  const wrongSource = { ...mandatory, source: "personal" };
+  const ready = { ...mandatory, state: "installed" };
+  call.mockResolvedValueOnce([...catalog.filter(v => v !== mandatory), old, ready, wrongSource])
+    .mockResolvedValueOnce([...catalog, old]);
+  render(<SkillsView managed offline isolated={{ "s-minutes": mandatory.digest }} onChange={onChange} onUse={onUse} />);
+  const action = await screen.findByTestId("activate-s-minutes");
+  expect(screen.queryByText(/0\.9\.0/)).toBeNull();
+  expect(screen.queryByTestId("skill-builtin-weekly")).toBeNull();
+  for (const entry of ["tab-personal", "skill-file", "skill-inventory-files", "bundled-skills"]) {
+    expect(screen.queryByTestId(entry)).toBeNull();
+  }
+  expect(screen.queryByText("同步企业技能")).toBeNull();
+  expect(screen.queryByTestId("use-s-minutes")).toBeNull();
+  fireEvent.click(action);
+  await waitFor(() => expect(onChange).toHaveBeenCalledWith([mandatory]));
+  expect(call).toHaveBeenCalledWith("activate_trial_skill", { skillId: mandatory.skill_id, digest: mandatory.digest, rollback: false });
+  expect(onUse).not.toHaveBeenCalled();
+  fireEvent.click(await screen.findByTestId("use-s-minutes"));
+  expect(onUse).toHaveBeenCalledWith("s-minutes");
+});
+
+it("隔离会话变化时清空版本确认，上一会话的技能回执不能更新当前技能清单", async () => {
+  const onChange = vi.fn();
+  let finish!: (result: TrialSkill[]) => void;
+  call.mockResolvedValueOnce([{ ...mandatory, state: "installed" }])
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+    .mockResolvedValueOnce(catalog);
+  const page = render(<SkillsView managed offline isolated={{ "s-minutes": mandatory.digest }} onChange={onChange} />);
+  fireEvent.click(await screen.findByTestId("activate-s-minutes"));
+  page.rerender(<SkillsView managed offline isolated={{ "s-minutes": "new" }} onChange={onChange} />);
+  await act(async () => finish([mandatory]));
+  expect(onChange).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("skill-s-minutes")).toBeNull();
+  expect(await screen.findByText(/没有与介质授权匹配的企业技能/)).toBeTruthy();
+});
+
+it("异常的在线隔离标记拒绝展示技能或同步入口", async () => {
+  render(<SkillsView managed isolated={{ "s-minutes": mandatory.digest }} />);
+  await screen.findByText(/隔离授权状态异常/);
+  expect(screen.queryByText("同步企业技能")).toBeNull();
+  expect(screen.queryByTestId("skill-file")).toBeNull();
+  expect(screen.queryByTestId("skill-s-minutes")).toBeNull();
+  expect(call).not.toHaveBeenCalled();
+});
