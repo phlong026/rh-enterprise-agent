@@ -4,6 +4,15 @@ export type SkillKind = "weekly" | "recon" | "minutes";
 export type TrialSkillSource = "builtin" | "enterprise" | "personal";
 export type TrialSkillState = "installed" | "pending_activation" | "active" | "standby" | "disabled" | "quarantined";
 
+export type WorkflowStep =
+  | { tool: "require_columns"; source: number; columns: string[] }
+  | { tool: "require_photos"; count: number }
+  | { tool: "set_slide"; page: number; title: string; note: string }
+  | { tool: "check_variance"; limit_cents: number }
+  | { tool: "check_progress"; lag_pp: number }
+  | { tool: "check_owners" }
+  | { tool: "add_checklist"; text: string };
+
 export interface TrialSkill {
   skill_id: string;
   name: string;
@@ -18,6 +27,7 @@ export interface TrialSkill {
   description: string;
   license: string;
   files: [string, number][];
+  workflow?: WorkflowStep[];
   mandatory: boolean;
   pinned: boolean;
   reason: string;

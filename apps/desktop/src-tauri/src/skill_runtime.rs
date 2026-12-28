@@ -1,4 +1,4 @@
-//! 试用版技能中心。个人包仅声明本机办公动作和文本参数，不装载用户程序。
+//! 试用版技能中心。个人包仅声明本机办公动作、受控工作流和文本参数，不装载用户程序。
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::fs;
@@ -6,6 +6,8 @@ use std::path::Path;
 
 mod managed;
 mod package;
+mod workflow;
+pub use workflow::WorkflowStep;
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -43,6 +45,8 @@ pub struct TrialSkill {
     description: String,
     license: String,
     files: Vec<(String, u64)>,
+    #[serde(default)]
+    workflow: Vec<WorkflowStep>,
     mandatory: bool,
     pinned: bool,
     receipt: Option<LoadReceipt>,
@@ -330,19 +334,24 @@ fn activate(
     Ok(db.visible())
 }
 
+/// 只允许从受信的任务快照取回工作流。调用方不提供步骤，模型回复也无法改写步骤。
+pub fn workflow(root: &Path, expected: &ResolvedSkill) -> Result<Vec<WorkflowStep>, String> {
+    Ok(resolve_inner(root, &expected.skill_id, Some(expected))?.workflow)
+}
+
 pub fn resolve(root: &Path, skill_id: &str) -> Result<ResolvedSkill, String> {
-    resolve_inner(root, skill_id, None)
+    Ok(resolve_inner(root, skill_id, None)?.skill)
 }
 
 pub fn resolve_pinned(root: &Path, expected: &ResolvedSkill) -> Result<ResolvedSkill, String> {
-    resolve_inner(root, &expected.skill_id, Some(expected))
+    Ok(resolve_inner(root, &expected.skill_id, Some(expected))?.skill)
 }
 
 fn resolve_inner(
     root: &Path,
     id: &str,
     pinned: Option<&ResolvedSkill>,
-) -> Result<ResolvedSkill, String> {
+) -> Result<TrialSkill, String> {
     let mut db = Catalog::open(root)?;
     let i = db
         .items
@@ -369,7 +378,7 @@ fn resolve_inner(
     if !managed::allowed(row, current.as_ref()) {
         return Err("技能授权已变化，已中止本次调用".into());
     }
-    Ok(row.skill.clone())
+    Ok(row.clone())
 }
 
 fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {

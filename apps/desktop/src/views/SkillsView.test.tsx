@@ -177,3 +177,49 @@ it("技能盘点逐包检查，依赖缺失与禁止脚本分别显示，不执�
   expect(call.mock.calls.filter(([cmd]) => cmd === "inspect_trial_skill")).toHaveLength(3);
   expect(call.mock.calls.some(([cmd]) => cmd === "install_trial_skill")).toBe(false);
 });
+
+it("预检逐步列出受控动作和具体阈值，不把说明标作任意程序", async () => {
+  const weekly = { ...personal, workflow: [
+    { tool: "require_columns", source: 1, columns: ["分项", "权重", "本期完成率"] },
+    { tool: "require_photos", count: 2 },
+    { tool: "check_progress", lag_pp: 3 },
+    { tool: "set_slide", page: 5, title: "现场复核", note: "核实偏差" },
+    { tool: "add_checklist", text: "现场人员核实照片" },
+  ] };
+  call.mockImplementation(async (cmd) => cmd === "inspect_trial_skill"
+    ? { item: weekly, current_version: null, duplicate: false } : catalog);
+  render(<SkillsView />);
+  fireEvent.change(screen.getByTestId("skill-file"), { target: { files: [new File(["sample"], "SKILL.md")] } });
+  const review = await screen.findByTestId("skill-review");
+  const lines = within(review).getAllByTestId("workflow-step").map((item) => item.textContent);
+  expect(lines).toHaveLength(5);
+  expect(lines[0]).toContain("分项、权重、本期完成率");
+  expect(lines[1]).toContain("2 张");
+  expect(lines[2]).toContain("落后计划达到或超过 3 个百分点");
+  expect(lines[3]).toContain("第 5 页");
+  expect(lines[3]).toContain("核实偏差");
+  expect(lines[3]).toContain("保留手动编辑");
+  expect(lines[4]).toContain("现场人员核实照片");
+  expect(review.textContent).toContain("不会发送给模型");
+  expect(review.textContent).toContain("另存前需逐项确认");
+  expect(call.mock.calls.some(([cmd]) => cmd === "install_trial_skill")).toBe(false);
+});
+
+it("已安装版本详情展示对账阈值和责任人核查，含历史步骤差异", async () => {
+  const owner = { ...mandatory, workflow: [{ tool: "check_owners" }] };
+  const recon = { ...active, name: "对账审核", skill_id: "s-recon", kind: "recon",
+    workflow: [{ tool: "check_variance", limit_cents: 1234 }] };
+  const newer = { ...recon, version: "2.0.0", digest: "new", state: "installed",
+    workflow: [{ tool: "check_variance", limit_cents: 100 }] };
+  call.mockResolvedValue([owner, recon, newer]);
+  render(<SkillsView />);
+  const ownerPanel = await screen.findByTestId("skill-s-minutes");
+  expect(ownerPanel.textContent).toContain("责任人");
+  expect(screen.getByTestId("skill-s-recon").textContent).toContain("12.34 元");
+  fireEvent.click(screen.getByRole("button", { name: /升级到 2.0.0/ }));
+  const review = await screen.findByTestId("skill-review");
+  expect(review.textContent).toContain("原版本");
+  expect(review.textContent).toContain("净差绝对值达到或超过 12.34 元");
+  expect(review.textContent).toContain("重复单据待复核时跳过");
+  expect(review.textContent).toContain("1.00 元");
+});

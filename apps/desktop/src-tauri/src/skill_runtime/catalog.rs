@@ -133,6 +133,7 @@ pub(super) fn verify(
     };
     checked.skill.activation_id = item.skill.activation_id.clone();
     if checked.skill != item.skill
+        || checked.workflow != item.workflow
         || checked.files != item.files
         || checked.license != item.license
         || checked.description != item.description

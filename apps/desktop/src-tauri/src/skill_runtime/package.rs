@@ -1,4 +1,4 @@
-//! 只解析固定声明。正文和参考资料均不进入任务参数，不能扩展工具或下载依赖。
+//! 只解析固定声明。正文仅识别专用工作流，说明和参考资料不进入任务参数，不能扩展工具或下载依赖。
 use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -63,7 +63,7 @@ fn entries(filename: &str, bytes: &[u8]) -> Result<(Vec<PackEntry>, bool), Strin
     Ok((files, true))
 }
 
-fn safe_text(text: &str) -> Result<(), String> {
+pub(super) fn safe_text(text: &str) -> Result<(), String> {
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
             || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
@@ -193,7 +193,8 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
     if !matches!(&manifest.kind, EntryKind::File(b) if b.len()<=MAX_MANIFEST) {
         return Err("SKILL.md 不得超过 64 KiB".into());
     }
-    let fields = frontmatter(read_text(manifest)?)?;
+    let text = read_text(manifest)?;
+    let fields = frontmatter(text)?;
     let plan = skillpack::validate(&entries, MAX_TEMPLATE_BYTES).map_err(|e| e.to_string())?;
     let field = |key: &str| fields.get(key).copied().unwrap_or_default();
     if field("name") != plan.name
@@ -262,7 +263,14 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
         }
         text
     };
+    if kind == "weekly"
+        && (!super::workflow::single_line(field("title"), 24)
+            || !super::workflow::single_line(note, 64))
+    {
+        return Err("需适配，周报封面标题最多 24 字，备注最多 64 字，均须使用单行文字".into());
+    }
     Ok(TrialSkill {
+        workflow: super::workflow::parse(text, kind)?,
         skill: ResolvedSkill {
             skill_id,
             name: plan.name,

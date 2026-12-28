@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
   listTrialSkills, pinTrialSkill, readSkillFile, syncEnterpriseSkills,
-  type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState,
+  type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
 import "./SkillsView.css";
 
@@ -38,6 +38,30 @@ function Glyph({ icon }: { icon: SkillKind | "pin" | "search" | "add" }) {
   return <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{content[icon]}</svg>;
 }
 
+function stepDescription(step: WorkflowStep) {
+  switch (step.tool) {
+    case "require_columns": return "检查表格 " + step.source + " 的列名，须包含" + step.columns.join("、");
+    case "require_photos": return "检查现场照片，至少 " + step.count + " 张";
+    case "set_slide": return ["设置第 " + step.page + " 页", step.title, step.note, "保留手动编辑"].filter(Boolean).join(" · ");
+    case "check_variance": {
+      const cents = String(step.limit_cents).padStart(3, "0");
+      return "净差绝对值达到或超过 " + cents.slice(0, -2) + "." + cents.slice(-2) + " 元时提醒复核，重复单据待复核时跳过";
+    }
+    case "check_progress": return "落后计划达到或超过 " + step.lag_pp + " 个百分点时提醒复核";
+    case "check_owners": return "检查行动项是否缺少责任人";
+    case "add_checklist": return "加入审核清单 · " + step.text;
+  }
+}
+
+function Steps({ steps, previous = false }: { steps: WorkflowStep[]; previous?: boolean }) {
+  return <section className="skill-steps">
+    <strong>{previous ? "原版本的本机步骤" : "本机执行步骤"} · {steps.length} 项</strong>
+    {steps.length === 0 ? <p>只运行内置办公动作。</p> : <ol>
+      {steps.map((step, i) => <li key={i} data-testid="workflow-step">{stepDescription(step)}</li>)}
+    </ol>}
+  </section>;
+}
+
 function Meta({ row, before }: { row: TrialSkill; before?: TrialSkill }) {
   const removed = before?.files.filter(([name]) => !row.files.some(([n]) => n === name)) ?? [];
   return <div className="skill-meta">
@@ -52,6 +76,11 @@ function Meta({ row, before }: { row: TrialSkill; before?: TrialSkill }) {
         <dt>装载回执</dt><dd>{row.receipt.executor} · {new Date(row.receipt.loaded_at).toLocaleString("zh-CN")}<br /><code>{row.receipt.request_id}</code></dd>
       </>}
     </dl>
+    {(!!row.workflow?.length || !!before?.workflow?.length) && <>
+      {before && <Steps previous steps={before.workflow ?? []} />}
+      <Steps steps={row.workflow ?? []} />
+      <p className="skill-protection">技能步骤、审核文字和参考文件只留在本机，不会发送给模型。警示和审核清单在另存前需逐项确认。</p>
+    </>}
     {row.files.length > 0 && <details open={!!before}>
       <summary>资源清单 · {row.files.length} 个文件</summary>
       <ul>
@@ -209,7 +238,7 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
       for (const file of files) {
         try {
           const { item, duplicate } = await inspectTrialSkill(await readSkillFile(file));
-          const detail = [item.name, "v" + item.version, actions[item.kind], item.license, item.files.length + " 个文件"].join(" · ");
+          const detail = [item.name, "v" + item.version, actions[item.kind], item.license, item.files.length + " 个文件", (item.workflow?.length ?? 0) + " 个步骤"].join(" · ");
           results.push({ filename: file.name, verdict: duplicate ? "已安装" : "可安装", detail });
         } catch (err) {
           const detail = String(err);
@@ -278,7 +307,7 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
       <h2>{review.item.name} · {review.current ? "v" + review.current.version + " → " : ""}v{review.item.version}</h2>
       <p>{review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
       <Meta row={review.item} before={review.current} />
-      <p>只读取声明的本机动作、标题和备注。不会运行脚本、访问外网或向模型发送技能参考文件。</p>
+      <p>只运行列出的本机动作和获准步骤，不执行脚本或访问外网。</p>
       <div className="skill-review-actions">
         <button disabled={busy} onClick={() => setReview(null)}>{review.duplicate ? "关闭" : "取消"}</button>
         {!review.duplicate && <button className="skill-primary" disabled={busy} onClick={() => confirm(review)}>

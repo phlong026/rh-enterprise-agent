@@ -99,3 +99,8 @@
 .skills-page .skill-inventory button { color: var(--skill-accent); }
 .skills-page .skill-inventory li { margin-top: 12px; }
 .skills-page .skill-inventory p { margin: 3px 0; color: var(--skill-muted); font-size: 13px; }
+.skills-page .skill-steps { margin: 12px 0 6px; }
+.skills-page .skill-steps ol { margin: 6px 0 0; padding-left: 23px; list-style: decimal; }
+.skills-page .skill-steps li + li { margin-top: 3px; }
+.skills-page .skill-steps li::marker { color: var(--skill-accent); font-variant-numeric: tabular-nums; }
+.skills-page .skill-protection { margin: 8px 0 12px; color: var(--skill-muted); }
