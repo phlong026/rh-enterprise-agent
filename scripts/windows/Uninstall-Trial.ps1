@@ -13,6 +13,10 @@ if ($receipt.product -cne $TrialProductId -or $receipt.directory -ne $target -or
     throw '安装记录与目录或清单不匹配，未删除文件。'
 }
 $manifest = Read-TrialManifest $target
+$uninstallLink = Join-Path $target $TrialUninstallName
+Assert-PlainTrialPath $uninstallLink
+$removeLink = [IO.File]::Exists($uninstallLink) -and (Get-TrialHash $uninstallLink) -eq $receipt.uninstallLinkHash
+if ($removeLink) { Assert-TrialUninstallLink $uninstallLink $target }
 $shortcut = $null
 if ($receipt.shortcutHash) {
     $shortcut = Get-TrialShortcut
@@ -37,6 +41,9 @@ foreach ($item in $manifest.files) {
 Remove-TrialOwnedFiles $target $manifest.files
 if ($shortcut -and [IO.File]::Exists($shortcut) -and (Get-TrialHash $shortcut) -eq $receipt.shortcutHash) {
     [IO.File]::Delete($shortcut)
+}
+if ($removeLink -and [IO.File]::Exists($uninstallLink) -and (Get-TrialHash $uninstallLink) -eq $receipt.uninstallLinkHash) {
+    [IO.File]::Delete($uninstallLink)
 }
 [IO.File]::Delete($manifestPath)
 [IO.File]::Delete($receiptPath)

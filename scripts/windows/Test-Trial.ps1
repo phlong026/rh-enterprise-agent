@@ -18,7 +18,8 @@ $blocked = Join-Path $area '保留原目录'
 foreach ($folder in @($area, $dest, $blocked, $checkRoot)) { [void][IO.Directory]::CreateDirectory($folder) }
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, $unpacked, [Text.Encoding]::UTF8)
 $install = Join-Path $unpacked 'Install.cmd'
-$uninstall = Join-Path $dest 'Uninstall.cmd'
+. (Join-Path $PSScriptRoot 'Trial-Common.ps1')
+$uninstall = Join-Path $dest $TrialUninstallName
 $app = Join-Path $dest 'enterprise-agent.exe'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) '荣赫企业 Agent 试用版.lnk'
 $useMenu = $env:GITHUB_ACTIONS -eq 'true'
@@ -40,6 +41,24 @@ function Invoke-TrialCommand {
     } finally { $child.Dispose() }
 }
 
+function Invoke-TrialUninstall {
+    param([string]$Folder, [switch]$ModifyLink)
+    $link = Join-Path $Folder $TrialUninstallName
+    Assert-TrialUninstallLink $link $Folder
+    $settings = Get-TrialUninstallSettings $Folder
+    $proc = New-Object System.Diagnostics.ProcessStartInfo
+    $proc.FileName = $settings.Program
+    $proc.WorkingDirectory = $settings.WorkingDirectory
+    $proc.Arguments = $settings.Arguments + ' -Silent'
+    $proc.UseShellExecute = $false
+    if ($ModifyLink) { [IO.File]::AppendAllText($link,'QA-CHANGED') }
+    $child = [Diagnostics.Process]::Start($proc)
+    try {
+        if (-not $child.WaitForExit(90000)) { $child.Kill(); throw '卸载操作超时。' }
+        if ($child.ExitCode -ne 0) { throw ('卸载脚本退出码为 ' + $child.ExitCode) }
+    } finally { $child.Dispose() }
+}
+
 $keep = Join-Path $blocked '已有文件.txt'
 [IO.File]::WriteAllText($keep, 'keep')
 Invoke-TrialCommand $install @('-Silent','-InstallDir',$blocked,'-NoShortcut') $false
@@ -51,7 +70,6 @@ if (-not $useMenu) { $options += '-NoShortcut' }
 Invoke-TrialCommand $install $options $true
 if (-not [IO.File]::Exists($app)) { throw '安装完成后缺少应用。' }
 if ($useMenu) {
-    . (Join-Path $PSScriptRoot 'Trial-Common.ps1')
     Assert-TrialShortcut $shortcut $dest
 }
 $before = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
@@ -136,7 +154,8 @@ $modified = Join-Path $dest 'runtime\LICENSE'
 $extra = Join-Path $dest '工作资料.txt'
 [IO.File]::AppendAllText($modified, 'QA-LOCAL-CHANGE')
 [IO.File]::WriteAllText($extra, 'QA-LOCAL-DATA')
-Invoke-TrialCommand $uninstall @('-Silent') $true
+Invoke-TrialUninstall $dest -ModifyLink
+if (-not [IO.File]::Exists($uninstall) -or -not [IO.File]::ReadAllText($uninstall).EndsWith('QA-CHANGED')) { throw '未保留改动后的卸载入口。' }
 if ([IO.File]::Exists($app) -or [IO.File]::Exists((Join-Path $dest 'runtime\node.exe'))) { throw '卸载后仍残留未修改的程序。' }
 if (-not [IO.File]::ReadAllText($modified).EndsWith('QA-LOCAL-CHANGE') -or
     [IO.File]::ReadAllText($extra) -ne 'QA-LOCAL-DATA') { throw '卸载改变了用户文件。' }
@@ -150,7 +169,7 @@ foreach ($row in $report.artifacts) {
 # 复验并行安装、未改动时的完整移除，以及安装源缺损时的失败保护。
 $second = Join-Path $area '新版本'
 Invoke-TrialCommand $install @('-Silent','-InstallDir',$second,'-NoShortcut') $true
-Invoke-TrialCommand (Join-Path $second 'Uninstall.cmd') @('-Silent') $true
+Invoke-TrialUninstall $second
 if ([IO.Directory]::Exists($second)) { throw '未改动的安装目录没有清理干净。' }
 [IO.File]::AppendAllText((Join-Path $unpacked 'runtime\LICENSE'), 'QA-CORRUPT')
 Invoke-TrialCommand $install @('-Silent','-InstallDir',$second,'-NoShortcut') $false

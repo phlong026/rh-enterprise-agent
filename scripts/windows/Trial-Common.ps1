@@ -4,9 +4,10 @@ $ErrorActionPreference = 'Stop'
 $TrialProductId = 'com.ronghe.enterprise-agent.windows-trial'
 $TrialManifestName = 'trial-files.json'
 $TrialReceiptName = 'trial-install.json'
+$TrialUninstallName = '卸载荣赫企业 Agent.lnk'
 $TrialRequired = @(
     'enterprise-agent.exe', 'runtime/node.exe', 'runtime/LICENSE', 'runtime/agent-host.mjs',
-    'runtime/manifest.json', 'Uninstall.cmd', 'Uninstall-Trial.ps1', 'Trial-Common.ps1'
+    'runtime/manifest.json', 'Uninstall-Trial.ps1', 'Trial-Common.ps1'
 )
 
 function Assert-TrialWebView {
@@ -169,16 +170,17 @@ namespace RongheTrial {
     }
 
     public static class ShellLink {
-        public static void Write(string file, string program, string folder, string label) {
+        public static void Write(string file, string program, string folder, string label, string args) {
             IShellLinkW link = (IShellLinkW)new LinkObject();
             try {
                 link.SetPath(program);
                 link.SetWorkingDirectory(folder);
                 link.SetDescription(label);
+                if (!String.IsNullOrEmpty(args)) link.SetArguments(args);
                 ((IPersistFile)link).Save(file,true);
             } finally { Marshal.FinalReleaseComObject(link); }
         }
-        public static bool Matches(string file, string program, string folder) {
+        public static bool Matches(string file, string program, string folder, string expectedArgs) {
             IShellLinkW link = (IShellLinkW)new LinkObject();
             try {
                 ((IPersistFile)link).Load(file,0);
@@ -190,7 +192,7 @@ namespace RongheTrial {
                 link.GetArguments(args,args.Capacity);
                 return String.Equals(exe.ToString(),program,StringComparison.OrdinalIgnoreCase)
                     && String.Equals(dir.ToString(),folder,StringComparison.OrdinalIgnoreCase)
-                    && args.Length == 0;
+                    && String.Equals(args.ToString(),expectedArgs,StringComparison.Ordinal);
             } finally { Marshal.FinalReleaseComObject(link); }
         }
     }
@@ -203,14 +205,44 @@ function New-TrialShortcut {
     Initialize-TrialShellLink
     $program = [IO.Path]::Combine($Folder,'enterprise-agent.exe')
     if (-not [IO.File]::Exists($program) -or [IO.File]::Exists($File)) { throw '快捷方式源或目标异常。' }
-    [RongheTrial.ShellLink]::Write($File,$program,$Folder,'荣赫企业 Agent 试用版')
+    [RongheTrial.ShellLink]::Write($File,$program,$Folder,'荣赫企业 Agent 试用版','')
 }
 
 function Assert-TrialShortcut {
     param([string]$File,[string]$Folder)
     Initialize-TrialShellLink
     $program = [IO.Path]::Combine($Folder,'enterprise-agent.exe')
-    if (-not [RongheTrial.ShellLink]::Matches($File,$program,$Folder)) {
+    if (-not [RongheTrial.ShellLink]::Matches($File,$program,$Folder,'')) {
         throw '快捷方式与原程序、工作目录或参数不一致。'
+    }
+}
+
+# 双击后由系统直接启动已安装的卸载脚本。工作目录在安装目录外，移除快捷方式不影响退出码。
+function Get-TrialUninstallSettings {
+    param([string]$Folder)
+    $system = [Environment]::SystemDirectory
+    $script = Get-TrialFile $Folder 'Uninstall-Trial.ps1'
+    return [pscustomobject]@{
+        Program = [IO.Path]::Combine($system,'WindowsPowerShell\v1.0\powershell.exe')
+        WorkingDirectory = $system
+        Arguments = '-NoLogo -NoProfile -File "' + $script + '"'
+    }
+}
+
+function New-TrialUninstallLink {
+    param([string]$File,[string]$Folder)
+    Initialize-TrialShellLink
+    $settings = Get-TrialUninstallSettings $Folder
+    if (-not [IO.File]::Exists($settings.Program) -or [IO.File]::Exists($File)) { throw '卸载快捷方式源或目标异常。' }
+    [RongheTrial.ShellLink]::Write($File,$settings.Program,$settings.WorkingDirectory,'卸载荣赫企业 Agent',$settings.Arguments)
+}
+
+function Assert-TrialUninstallLink {
+    param([string]$File,[string]$Folder)
+    Initialize-TrialShellLink
+    Assert-PlainTrialPath $File
+    $settings = Get-TrialUninstallSettings $Folder
+    if (-not [RongheTrial.ShellLink]::Matches($File,$settings.Program,$settings.WorkingDirectory,$settings.Arguments)) {
+        throw '卸载快捷方式与本次程序、工作目录或参数不一致。'
     }
 }

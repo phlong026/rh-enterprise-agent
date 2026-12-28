@@ -35,6 +35,8 @@ foreach ($item in $manifest.files) {
 $created = New-Object 'System.Collections.Generic.List[object]'
 $manifestDest = Join-Path $target $TrialManifestName
 $manifestCopied = $false
+$uninstallLink = Join-Path $target $TrialUninstallName
+$uninstallLinkHash = ''
 $shortcutCreated = $false
 $shortcutHash = ''
 try {
@@ -51,6 +53,15 @@ try {
     [IO.File]::Copy($manifestSource,$manifestDest,$false)
     $manifestCopied = $true
     if ((Get-TrialHash $manifestDest) -ne $manifestHash) { throw '安装清单在复制时已变动。' }
+    $temporaryLink = Join-Path $target ([guid]::NewGuid().ToString('N') + '.lnk')
+    try {
+        New-TrialUninstallLink $temporaryLink $target
+        Assert-TrialUninstallLink $temporaryLink $target
+        $uninstallLinkHash = Get-TrialHash $temporaryLink
+        [IO.File]::Move($temporaryLink,$uninstallLink)
+    } finally {
+        if ([IO.File]::Exists($temporaryLink)) { [IO.File]::Delete($temporaryLink) }
+    }
     if (-not $NoShortcut) {
         $linkSource = [IO.Path]::Combine([string]$target, [guid]::NewGuid().ToString('N') + '.lnk')
         New-TrialShortcut $linkSource $target
@@ -67,6 +78,7 @@ try {
         directory = $target
         manifest = $manifestHash
         shortcutHash = $shortcutHash
+        uninstallLinkHash = $uninstallLinkHash
     } | ConvertTo-Json
     $stream = [IO.File]::Open((Join-Path $target $TrialReceiptName), [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try {
@@ -77,6 +89,9 @@ try {
 } catch {
     if ($shortcutCreated -and [IO.File]::Exists($shortcut) -and (Get-TrialHash $shortcut) -eq $shortcutHash) {
         [IO.File]::Delete($shortcut)
+    }
+    if ($uninstallLinkHash -and [IO.File]::Exists($uninstallLink) -and (Get-TrialHash $uninstallLink) -eq $uninstallLinkHash) {
+        [IO.File]::Delete($uninstallLink)
     }
     if ($manifestCopied -and [IO.File]::Exists($manifestDest) -and (Get-TrialHash $manifestDest) -eq $manifestHash) {
         [IO.File]::Delete($manifestDest)
@@ -89,5 +104,5 @@ try {
 }
 if (-not $Silent) {
     Write-Host ('已安装到 ' + $target)
-    Write-Host '从开始菜单或安装目录中的 enterprise-agent.exe 启动。卸载请先退出应用，再运行 Uninstall.cmd。'
+    Write-Host '从开始菜单或安装目录中的 enterprise-agent.exe 启动。卸载请先退出应用，再双击安装目录中的“卸载荣赫企业 Agent”。'
 }

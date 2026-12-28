@@ -9,11 +9,11 @@ import { fileURLToPath } from "node:url";
 
 const load = file => readFileSync(new URL(file, import.meta.url), "utf8");
 test("WinPS 5.1 source is BOM encoded, bootstraps are ASCII and never change execution policy",()=>{
-  for(const file of ["Install.cmd","Uninstall.cmd","Install-Trial.ps1","Uninstall-Trial.ps1","Trial-Common.ps1","Test-Trial.ps1","Test-Shortcut.ps1","Build-Trial.ps1"]){
+  for(const file of ["Install.cmd","Install-Trial.ps1","Uninstall-Trial.ps1","Trial-Common.ps1","Test-Trial.ps1","Test-Shortcut.ps1","Build-Trial.ps1"]){
     const source=load(file);
     if(file.endsWith(".cmd")) {
       assert.match(source,/^[\x09\x0a\x0d\x20-\x7e]+$/);
-      assert.match(source,/-File "%~dp0(?:Uninstall|Install)-Trial.ps1"/);
+      assert.match(source,/-File "%~dp0Install-Trial.ps1"/);
     } else assert.equal(source.charCodeAt(0),0xfeff);
     assert.doesNotMatch(source,/Set-ExecutionPolicy|ExecutionPolicy\s+Bypass|EncodedCommand|Invoke-Expression|Invoke-WebRequest|DownloadString|Unblock-File/i);
   }
@@ -33,7 +33,7 @@ test("the Windows test checks the actual executable and all three hash receipts"
   assert.match(code,/negative_cases/);
   assert.match(code,/Ronghe-Trial-Check-/);
   assert.match(code,/report\.json/);
-  for(const name of ["xlsx","pptx","docx","Install.cmd","Uninstall.cmd"])assert.ok(code.includes(name));
+  for(const name of ["xlsx","pptx","docx","Install.cmd","Invoke-TrialUninstall"])assert.ok(code.includes(name));
 });
 
 test("install launcher returns the child error outside grouped cmd blocks",()=>{
@@ -100,7 +100,21 @@ test("安装版在独立测试端点核对六次协议请求，随包 Node 驱�
 test("卸载前让真实安装副本与配套 ZIP 联验，将配对和撤权证据单列",()=>{
  const code=load("Test-Trial.ps1");
  const marker=code.indexOf("enterprise-kit\\verify-installed.mjs");
- assert.ok(marker>0&&marker<code.indexOf("Invoke-TrialCommand $uninstall"));
+ assert.ok(marker>0&&marker<code.indexOf("Invoke-TrialUninstall $dest"));
  for(const name of ["Ronghe-Enterprise-Kit.zip","installed-enterprise.json","$enterpriseQA $kit $app $enterpriseReport"])assert.ok(code.includes(name),name);
  assert.ok(load("../../.github/workflows/ci.yml").includes("dist/installed-enterprise.json"));
+});
+
+test("卸载从安装目录外直接启动 PowerShell，避免删除仍在解释的批处理文件",()=>{
+  const common=load("Trial-Common.ps1"), install=load("Install-Trial.ps1"), uninstall=load("Uninstall-Trial.ps1");
+  assert.ok(!common.includes("Uninstall.cmd"));
+  for(const part of ["New-TrialUninstallLink","Assert-TrialUninstallLink","link.SetArguments(","link.GetArguments(","Uninstall-Trial.ps1","卸载荣赫企业 Agent.lnk"])assert.ok(common.includes(part),part);
+  assert.ok(install.includes("uninstallLinkHash"));
+  assert.ok(uninstall.includes("Get-TrialHash $uninstallLink"));
+  assert.ok(uninstall.includes("$receipt.uninstallLinkHash"));
+  const script=load("Test-Trial.ps1");
+  assert.ok(script.includes("Invoke-TrialUninstall"));
+  assert.ok(script.includes("Assert-TrialUninstallLink"));
+  assert.ok(script.includes("$settings.Arguments"));
+  assert.ok(script.includes("改动后的卸载入口"));
 });
