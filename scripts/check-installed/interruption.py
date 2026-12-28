@@ -22,7 +22,8 @@ def checked_report(tmp, process, platform, arch, expected_hash):
     tracker = "windows-job-object" if windows else "macos-process-group"
     require(type(pid) is int and 0 < pid <= 0xffffffff and process["tree_empty"] is True
             and process["exit_code"] == 0 and process["tracker"] == tracker
-            and (not windows or process.get("processes") == 2),
+            and (not windows or (type(process.get("system_console")) is bool
+                                 and process.get("processes") == 2 + int(process["system_console"]))),
             "验收进程未正常结束、启动次数不符或仍有进程残留")
     proof = tmp / ("Ronghe-Interrupt-" + str(pid))
     qa.plain(proof, directory=True)
@@ -37,6 +38,7 @@ def checked_report(tmp, process, platform, arch, expected_hash):
     row = qa.read_object(path)
     child = row.get("child_pid")
     require(type(child) is int and 0 < child <= 0xffffffff and child != pid, "缺少独立的子进程标识")
+    require(not windows or process.get("observed_node") == child, "作业内随包工具与宿主报告不符")
     expected = {"schema": 1, "pid": pid, "child_pid": child, "tool": "inspect_table_header",
                 "os": "windows" if windows else "macos", "arch": arch,
                 "status": "interrupted", "message": "本机工具执行中断，未重试。",
@@ -98,6 +100,7 @@ def verify(executable, output, deny, platform):
         require(install == qa.verify_windows_install(source, hashes), "原安装回执已改变")
     result = {"schema": 1, "passed": True, "synthetic": True, "source_unchanged": True,
               "tree_empty": True, "tracker": process["tracker"], "processes": process.get("processes"),
+              "observed_node": process.get("observed_node"), "system_console": process.get("system_console"),
               "path": "empty-directory", "network_policy": qa.DENY_NETWORK if deny else None,
               "network_requests": None, "executable_sha256": hashes[exe], "agent_host_sha256": host,
               "report_sha256": fingerprint, "host": row}

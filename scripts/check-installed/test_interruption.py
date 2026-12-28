@@ -1,10 +1,12 @@
 """AC02B 安装观察器。固定临时样例和启动替身，不运行用户程序。"""
+import ctypes
+from ctypes import wintypes
 import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import check_installed as qa
 import supervisor
@@ -72,6 +74,8 @@ class InterruptionTests(unittest.TestCase):
                   "stderr": "RH_PRIVATE_log"}
         if windows:
             result["processes"] = 2
+            result["observed_node"] = 108
+            result["system_console"] = False
         self.change(root, report, result)
         (root / "report.json").write_text(json.dumps(report), encoding="utf8")
         return result
@@ -82,7 +86,7 @@ class InterruptionTests(unittest.TestCase):
         for args in [[exe, FLAG+"=17"], [exe, FLAG, "extra"], ["cmd.exe", FLAG]]:
             with self.assertRaises(ValueError):
                 supervisor.windows_command(args)
-        self.assertEqual(supervisor.job_count(lambda: (2, 0), FLAG, 0), 2)
+        self.assertEqual(supervisor.job_count(lambda: (2, 0), FLAG, 0, children={108: "node"}), 2)
         for counts in [(1, 0), (3, 0), (2, 1)]:
             with self.assertRaises(RuntimeError):
                 supervisor.job_count(lambda: counts, FLAG, 0, grace=0)
@@ -96,6 +100,69 @@ class InterruptionTests(unittest.TestCase):
         self.assertEqual(interruption.diagnostic(RuntimeError("RH_PRIVATE_log")), "RuntimeError")
         self.assertEqual(interruption.diagnostic(OSError("RH_PRIVATE_log")), "OSError")
         self.assertEqual(interruption.diagnostic(qa.Failure("验收进程未正常结束")), "验收进程未正常结束")
+
+    def test_job_observer_classifies_only_the_exact_runtime_and_system_console(self):
+        exe = r"C:\试用 目录\enterprise-agent.exe"
+        classify = lambda name: supervisor.image_role(name, exe, r"C:\Windows")
+        self.assertEqual(classify(r"C:\试用 目录\runtime\node.exe"), "node")
+        self.assertEqual(classify(r"c:\WINDOWS\system32\conhost.EXE"), "console")
+        for other in [r"C:\outside\node.exe", r"C:\试用 目录\conhost.exe",
+                      r"C:\Windows\System32\cmd.exe", r"C:\Windows\System32\untrusted\conhost.exe"]:
+            self.assertEqual(classify(other), "other")
+
+    def test_console_requires_separate_evidence_and_never_masks_a_second_worker(self):
+        node = {108: "node"}
+        both = {**node, 304: "console"}
+        for children in (node, both):
+            total = 1 + len(children)
+            self.assertEqual(supervisor.job_count(lambda: (total, 0), FLAG, 0, grace=0,
+                                                  children=children), total)
+        for total, children in [(3, node), (2, {}), (3, {**node, 302: "node"}),
+                                (3, {**node, 300: "other"}), (4, {**both, 301: "console"}),
+                                (2, {108: "console"}), (2, both)]:
+            with self.assertRaises(supervisor.JobCountError):
+                supervisor.job_count(lambda: (total, 0), FLAG, 0, grace=0, children=children)
+
+    def test_each_child_is_rechecked_against_the_owned_job_before_identification(self):
+        kernel, close = Mock(), Mock()
+        kernel.OpenProcess.side_effect = lambda access, inheritable, pid: pid + 1000
+        def query(job, kind, out, size, used):
+            self.assertEqual((job, kind), (73, 3))
+            ids = [123, 217, 344, 456]
+            out._obj.assigned = out._obj.size = len(ids)
+            out._obj.ids[:len(ids)] = ids
+        def member(handle, job, result):
+            self.assertEqual(job, 73)
+            result._obj.value = handle != 1456
+            return True
+        kernel.IsProcessInJob.side_effect = member
+        def identify(handle, flags, dest, length):
+            dest.value = {1217: r"C:\试用\runtime\node.exe", 1344: r"C:\Windows\System32\conhost.exe"}[handle]
+            return True
+        kernel.QueryFullProcessImageNameW.side_effect = identify
+        observed, poll = supervisor._observe_windows_job(kernel, wintypes, query, close, 73, 123,
+                                                         r"C:\试用\enterprise-agent.exe", r"C:\Windows")
+        poll()
+        poll()
+        self.assertEqual(observed, {217:"node", 344:"console"})
+        self.assertEqual(kernel.QueryFullProcessImageNameW.call_count, 2)
+        self.assertEqual([call.args for call in close.call_args_list], [(1217,), (1344,), (1456,), (1456,)])
+        for call in kernel.OpenProcess.call_args_list:
+            self.assertEqual(call.args[:2], (0x1000, False))
+            self.assertIn(call.args[2], (217, 344, 456))
+
+    def test_observed_worker_must_match_reported_pid_even_when_job_is_empty(self):
+        self.platform = "win32"
+        exe = self.installed()
+        self.change = lambda root, row, p: p.update(observed_node=115)
+        with self.assertRaises(qa.Failure):
+            self.verify(exe)
+        self.change = lambda root, row, p: p.update(processes=3, system_console=True)
+        self.verify(exe)
+        result = qa.read_object(self.out)
+        self.assertEqual(result["processes"], 3)
+        self.assertIs(result["system_console"], True)
+        self.assertEqual(result["observed_node"], result["host"]["child_pid"])
 
     def test_failed_process_exposes_only_the_last_completed_stage(self):
         import interruption

@@ -70,7 +70,16 @@ class JobCountError(RuntimeError):
     """Only include the known mode and numeric counts from our own Job Object."""
 
 
-def job_count(read_counts, flag, exit_code, grace=2):
+def image_role(image, application, system_root):
+    path = PureWindowsPath(image)
+    if path == PureWindowsPath(application).parent / "runtime" / "node.exe":
+        return "node"
+    if path == PureWindowsPath(system_root) / "System32" / "conhost.exe":
+        return "console"
+    return "other"
+
+
+def job_count(read_counts, flag, exit_code, grace=2, *, children=None):
     """Allow the job's active count to settle after the program exits, never its total."""
     deadline = time.monotonic() + grace
     total, active = read_counts()
@@ -80,13 +89,18 @@ def job_count(read_counts, flag, exit_code, grace=2):
     restart = is_recheck(flag)
     # The job starts at the suspended GUI program. Reopening and native skill checks have no child.
     valid_count = total == 1 if restart or is_skill_check(flag) else total >= (2 if exit_code == 0 else 1)
+    details = ""
     if flag == "--trial-interruption":
-        valid_count = total == 2
+        roles = sorted((children or {}).values())
+        valid_count = total == 1 + len(roles) and roles in (["node"], ["console", "node"])
+        if children is not None:
+            details = (f" node={roles.count('node')} console={roles.count('console')}"
+                       f" other={roles.count('other')}")
     if active or not valid_count:
         mode = "skill" if is_skill_check(flag) else ("recheck" if restart else "smoke")
         if flag == "--trial-interruption":
             mode = "interruption"
-        raise JobCountError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
+        raise JobCountError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}{details}")
     return total
 
 
@@ -104,6 +118,44 @@ def windows_block(env):
             or any(not k or "=" in k or "\0" in k + v for k, v in env.items())):
         raise ValueError("验收环境变量格式无效")
     return "".join(f"{k}={env[k]}\0" for k in sorted(env, key=str.upper)) + "\0"
+
+
+def _observe_windows_job(kernel, win, query, close, job, parent_pid, application, system_root):
+    """Observe only this check's job. An unobserved or unrecognized child fails the final count."""
+    class Members(ctypes.Structure):
+        _fields_ = [("assigned", win.DWORD), ("size", win.DWORD), ("ids", ctypes.c_size_t * 8)]
+
+    handle = win.HANDLE
+    kernel.OpenProcess.argtypes, kernel.OpenProcess.restype = [win.DWORD, win.BOOL, win.DWORD], handle
+    kernel.IsProcessInJob.argtypes = [handle, handle, ctypes.POINTER(win.BOOL)]
+    kernel.IsProcessInJob.restype = win.BOOL
+    kernel.QueryFullProcessImageNameW.argtypes = [handle, win.DWORD, win.LPWSTR, ctypes.POINTER(win.DWORD)]
+    kernel.QueryFullProcessImageNameW.restype = win.BOOL
+    observed = {}
+
+    def observe():
+        members = Members()
+        query(job, 3, ctypes.byref(members), ctypes.sizeof(members), None)  # JobObjectBasicProcessIdList
+        if members.assigned != members.size or members.size > len(members.ids):
+            raise JobCountError("作业成员列表不完整")
+        for pid in members.ids[:members.size]:
+            if pid == parent_pid or pid in observed:
+                continue
+            # PROCESS_QUERY_LIMITED_INFORMATION, no inheritance. Confirm membership again on the handle.
+            child = kernel.OpenProcess(0x1000, False, pid)
+            if not child:
+                continue
+            try:
+                belongs = win.BOOL()
+                if not kernel.IsProcessInJob(child, job, ctypes.byref(belongs)) or not belongs.value:
+                    continue
+                name = ctypes.create_unicode_buffer(32768)
+                size = win.DWORD(len(name))
+                if kernel.QueryFullProcessImageNameW(child, 0, name, ctypes.byref(size)):
+                    observed[pid] = image_role(name.value, application, system_root)
+            finally:
+                close(child)
+    return observed, observe
 
 
 def _windows(argv, cwd, env, timeout):
@@ -165,7 +217,18 @@ def _windows(argv, cwd, env, timeout):
         assigned = True
         if kernel.ResumeThread(proc.thread) != 1:
             raise OSError("验收进程未从挂起状态启动")
-        waited = kernel.WaitForSingleObject(proc.process, int(timeout * 1000))
+        children = None
+        if argv[-1] == "--trial-interruption":
+            children, observe = _observe_windows_job(kernel, win, query, close, job, proc.pid, argv[0],
+                                                      env["SystemRoot"])
+            deadline = time.monotonic() + timeout
+            while True:
+                observe()
+                waited = kernel.WaitForSingleObject(proc.process, 5)
+                if waited != 258 or time.monotonic() >= deadline:
+                    break
+        else:
+            waited = kernel.WaitForSingleObject(proc.process, int(timeout * 1000))
         if waited == 258:
             raise TimeoutError("安装自检超时")
         if waited != 0:
@@ -177,9 +240,13 @@ def _windows(argv, cwd, env, timeout):
             count = Accounting()
             query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)
             return count.total, count.active
-        total = job_count(read_counts, argv[-1], code.value)
-        return {"pid": proc.pid, "exit_code": code.value, "stderr": "", "tree_empty": True,
-                "tracker": "windows-job-object", "processes": total}
+        total = job_count(read_counts, argv[-1], code.value, children=children)
+        result = {"pid": proc.pid, "exit_code": code.value, "stderr": "", "tree_empty": True,
+                  "tracker": "windows-job-object", "processes": total}
+        if children is not None:
+            result["observed_node"] = next(pid for pid, role in children.items() if role == "node")
+            result["system_console"] = "console" in children.values()
+        return result
     except BaseException:
         if assigned:
             terminate(job, 1)
