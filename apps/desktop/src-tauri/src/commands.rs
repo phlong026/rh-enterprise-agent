@@ -252,6 +252,66 @@ pub fn advance_task(
     Ok(crate::progress::board_from(&streams))
 }
 
+// ---- 本地技能中心（R08 / T08）----
+
+fn open_skill_store(app: &tauri::AppHandle) -> Result<crate::store::Store, String> {
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    let store = crate::store::Store::open(&root.join("db"), LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    crate::skills::ensure_seeded(&store)?;
+    Ok(store)
+}
+
+#[tauri::command]
+pub fn skill_center(app: tauri::AppHandle) -> Result<Vec<crate::store::SkillRow>, String> {
+    let store = open_skill_store(&app)?;
+    crate::skills::search(&store, None, "")
+}
+
+#[tauri::command]
+pub fn search_skills(
+    app: tauri::AppHandle,
+    source: Option<String>,
+    query: String,
+) -> Result<Vec<crate::store::SkillRow>, String> {
+    let store = open_skill_store(&app)?;
+    crate::skills::search(&store, source.as_deref(), &query)
+}
+
+#[tauri::command]
+pub fn set_skill_enabled(
+    app: tauri::AppHandle,
+    skill_id: String,
+    enabled: bool,
+) -> Result<Vec<crate::store::SkillRow>, String> {
+    let store = open_skill_store(&app)?;
+    crate::skills::set_enabled(&store, &skill_id, enabled)?;
+    crate::skills::search(&store, None, "")
+}
+
+#[tauri::command]
+pub fn request_skill_activation(
+    app: tauri::AppHandle,
+    skill_id: String,
+) -> Result<Vec<crate::store::SkillRow>, String> {
+    let store = open_skill_store(&app)?;
+    crate::skills::request_activation(&store, &skill_id)?;
+    crate::skills::search(&store, None, "")
+}
+
+#[tauri::command]
+pub fn confirm_skill_receipt(
+    app: tauri::AppHandle,
+    skill_id: String,
+    request_id: String,
+    digest: String,
+) -> Result<Vec<crate::store::SkillRow>, String> {
+    let store = open_skill_store(&app)?;
+    crate::skills::confirm_receipt(&store, &skill_id, &request_id, &digest)?;
+    crate::skills::search(&store, None, "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

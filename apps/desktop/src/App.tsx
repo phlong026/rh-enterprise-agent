@@ -5,6 +5,7 @@ import Sidebar, { type ViewId } from "./components/Sidebar";
 import HomeView from "./views/HomeView";
 import PlaceholderView from "./views/PlaceholderView";
 import SearchView from "./views/SearchView";
+import SkillsView from "./views/SkillsView";
 import {
   fetchWorkspace,
   listSamples,
@@ -112,6 +113,8 @@ function App() {
           />
         ) : view === "search" ? (
           <SearchView />
+        ) : view === "skills" ? (
+          <SkillsView />
         ) : (
           <PlaceholderView
             title={meta.title}

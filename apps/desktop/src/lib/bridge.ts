@@ -76,3 +76,38 @@ export const advanceTask = (
   taskTitle: string,
   kind: string,
 ): Promise<TodayBoard> => invoke("advance_task", { taskTitle, kind });
+
+// ---- 本地技能中心（T08）----
+
+export type SkillSource = "builtin" | "enterprise" | "personal";
+export type SkillState =
+  | "installed"
+  | "pending_activation"
+  | "usable"
+  | "quarantined"
+  | "disabled";
+
+export interface SkillRow {
+  skill_id: string;
+  name: string;
+  source: SkillSource;
+  version: string;
+  digest: string;
+  state: SkillState;
+  mandatory: boolean;
+  activation_request: string | null;
+}
+
+export const searchSkills = (
+  source: SkillSource | null,
+  query: string,
+): Promise<SkillRow[]> => invoke("search_skills", { source, query });
+
+export const setSkillEnabled = (
+  skillId: string,
+  enabled: boolean,
+): Promise<SkillRow[]> => invoke("set_skill_enabled", { skillId, enabled });
+
+export const requestSkillActivation = (
+  skillId: string,
+): Promise<SkillRow[]> => invoke("request_skill_activation", { skillId });

@@ -3,6 +3,10 @@ mod index;
 mod paths;
 mod progress;
 mod sidecar;
+<<<<<<< HEAD
+mod skills;
+=======
+>>>>>>> origin/main
 mod store;
 mod task_state;
 
@@ -51,7 +55,12 @@ pub fn run() {
             commands::list_projects,
             commands::search_local,
             commands::today_board,
-            commands::advance_task
+            commands::advance_task,
+            commands::skill_center,
+            commands::search_skills,
+            commands::set_skill_enabled,
+            commands::request_skill_activation,
+            commands::confirm_skill_receipt
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");

@@ -2,7 +2,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
-import { advanceTask, fetchWorkspace, listProjects, listSamples, searchLocal, submitTask, todayBoard } from "./lib/bridge";
+import { advanceTask, fetchWorkspace, listProjects, listSamples, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
 
 vi.mock("./lib/bridge", () => ({
   fetchWorkspace: vi.fn(),
@@ -12,6 +12,9 @@ vi.mock("./lib/bridge", () => ({
   searchLocal: vi.fn(),
   todayBoard: vi.fn(),
   advanceTask: vi.fn(),
+  searchSkills: vi.fn(),
+  setSkillEnabled: vi.fn(),
+  requestSkillActivation: vi.fn(),
 }));
 
 const workspaceFixture = {
@@ -33,6 +36,7 @@ function setupBridge() {
   vi.mocked(searchLocal).mockResolvedValue({ hits: [], notice: "输入关键词后搜索" });
   vi.mocked(todayBoard).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
   vi.mocked(advanceTask).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
+  vi.mocked(searchSkills).mockResolvedValue([]);
 }
 
 function typeDraft(text: string) {
