@@ -87,6 +87,30 @@ class InterruptionTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 supervisor.job_count(lambda: counts, FLAG, 0, grace=0)
 
+    def test_only_job_counts_and_known_failures_can_reach_the_ci_log(self):
+        import interruption
+        with self.assertRaises(RuntimeError) as caught:
+            supervisor.job_count(lambda: (1, 0), FLAG, 2, grace=0)
+        self.assertEqual(interruption.diagnostic(caught.exception),
+                         "Windows 作业进程未通过核对 mode=interruption total=1 active=0 exit=2")
+        self.assertEqual(interruption.diagnostic(RuntimeError("RH_PRIVATE_log")), "RuntimeError")
+        self.assertEqual(interruption.diagnostic(OSError("RH_PRIVATE_log")), "OSError")
+        self.assertEqual(interruption.diagnostic(qa.Failure("验收进程未正常结束")), "验收进程未正常结束")
+
+    def test_failed_process_exposes_only_the_last_completed_stage(self):
+        import interruption
+        self.platform = "win32"
+        exe = self.installed()
+        def fail(argv, work, env, timeout):
+            temp = Path(env["TMPDIR"]) / "Ronghe-Interrupt-904" / "worker"
+            temp.mkdir(parents=True)
+            (temp / "A_流水.csv").write_bytes(b"RH_PRIVATE_log")
+            supervisor.job_count(lambda: (1, 0), FLAG, 2, grace=0)
+        self.run_mock.side_effect = fail
+        with self.assertRaisesRegex(qa.Failure, "total=1 active=0 exit=2.*stage=input"):
+            interruption.verify(exe, self.out, False, self.platform)
+        self.assertFalse(self.out.exists())
+
     def verify(self, exe):
         import interruption
         interruption.verify(exe, self.out, False, self.platform)

@@ -77,7 +77,19 @@ def verify(executable, output, deny, platform):
         argv = [str(copy / exe), FLAG]
         if deny:
             argv = ["/usr/bin/sandbox-exec", "-p", qa.DENY_NETWORK] + argv
-        process = supervisor.run(argv, work, env, timeout=60)
+        try:
+            process = supervisor.run(argv, work, env, timeout=60)
+        except supervisor.JobCountError as error:
+            # No job output, user paths or arbitrary filenames may enter the CI log.
+            stage = "launch"
+            proofs = list(Path(env["TMPDIR"]).glob("Ronghe-Interrupt-*"))
+            if len(proofs) == 1:
+                stage = "workspace"
+                if (proofs[0] / "worker" / SAMPLE).is_file():
+                    stage = "input"
+                if (proofs[0] / "report.json").is_file():
+                    stage = "report"
+            raise qa.Failure(f"{error} stage={stage}") from error
         require(not any(Path(env["PATH"]).iterdir()), "空程序搜索目录发生写入")
         qa.verify_copy(copy, hashes, None)
         row, fingerprint = checked_report(Path(env["TMPDIR"]), process, platform, arch, sample)
@@ -92,6 +104,12 @@ def verify(executable, output, deny, platform):
     with dest.open("x", encoding="utf8") as stream:
         json.dump(result, stream, ensure_ascii=False, indent=2)
         stream.write("\n")
+
+
+def diagnostic(error):
+    if isinstance(error, (qa.Failure, supervisor.JobCountError)):
+        return str(error)
+    return type(error).__name__
 
 
 def main():
@@ -111,5 +129,5 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError, AttributeError, qa.Failure) as error:
-        print("中断验收未通过", error if isinstance(error, qa.Failure) else type(error).__name__, file=sys.stderr)
+        print("中断验收未通过", diagnostic(error), file=sys.stderr)
         sys.exit(1)

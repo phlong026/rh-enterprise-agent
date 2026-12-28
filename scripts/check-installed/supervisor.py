@@ -66,6 +66,10 @@ def _macos(argv, cwd, env, timeout):
                 "stderr": errors.read(4096).decode("utf8", errors="replace")}
 
 
+class JobCountError(RuntimeError):
+    """Only include the known mode and numeric counts from our own Job Object."""
+
+
 def job_count(read_counts, flag, exit_code, grace=2):
     """Allow the job's active count to settle after the program exits, never its total."""
     deadline = time.monotonic() + grace
@@ -82,7 +86,7 @@ def job_count(read_counts, flag, exit_code, grace=2):
         mode = "skill" if is_skill_check(flag) else ("recheck" if restart else "smoke")
         if flag == "--trial-interruption":
             mode = "interruption"
-        raise RuntimeError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
+        raise JobCountError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
     return total
 
 
