@@ -94,3 +94,37 @@ test("T42 管理台只在显式操作后请求当前企业撤权介质，复制�
   assert.equal((await fetchOverview(base,admin)).revocation_seq,overview.revocation_seq);
   assert.equal((await fetchAudit(base,admin)).logs.filter(row=>row.event==="admin.revocation_media").length,1);
 });
+
+test("T35 诊断只在专门下载时取数，组成的 JSON 文件拒绝额外字段、字符串与不安全计数",async t=>{
+  const {downloadDiagnostic,diagnosticBlob}=await import("./app.js");
+  const {randomToken}=await import("../../services/enterprise-server/src/crypto.mjs");
+  const admin=randomToken("qa");
+  const ctx=createEnterpriseServer({mode:"demo",adminToken:admin});
+  await ctx.ready;
+  await new Promise(resolve=>ctx.server.listen(0,"127.0.0.1",resolve));
+  t.after(async()=>{await new Promise(resolve=>ctx.server.close(resolve));await ctx.close();});
+  const base="http://127.0.0.1:"+ctx.server.address().port;
+  const html=await (await fetch(base+"/admin/")).text();
+  assert.ok(html.includes('id="download-diagnostics"')&&html.includes("下载脱敏诊断 JSON"));
+  const events=async()=>(await fetchAudit(base,admin)).logs.filter(row=>row.event==="admin.diagnostics");
+  await fetchOverview(base,admin);
+  assert.equal((await events()).length,0);
+  const files=[];
+  const save=(blob,name)=>files.push({blob,name});
+  await downloadDiagnostic(base,admin,false,save);
+  assert.equal(files.length,0);assert.equal((await events()).length,0);
+  await assert.rejects(()=>downloadDiagnostic(base,"employee",true,save),/管理员/);
+  assert.equal(files.length,0);
+  await downloadDiagnostic(base,admin,true,save);
+  assert.equal(files.length,1);
+  const {blob,name}=files[0];
+  assert.equal(name,"ronghe-diagnostics-v1.json");
+  assert.ok(blob.type.startsWith("application/json"));
+  const data=JSON.parse(await blob.text());
+  assert.deepEqual(data,{format_version:1,schema_version:2,revocation_seq:1,users:2,devices:2,
+    denied_requests:1,ledger:{frozen:false,reserved:0,needs_review:0,settled:0}});
+  assert.equal((await events()).length,1);
+  for(const invalid of [{...data,account:"NAME-MARKER"},{...data,ledger:{...data.ledger,trace:"RAW-MARKER"}},
+    {...data,users:"1"},{...data,devices:-1},{...data,format_version:2},{...data,ledger:{...data.ledger,frozen:1}},
+    {...data,revocation_seq:Number.MAX_SAFE_INTEGER+1},{...data,ledger:null}])assert.throws(()=>diagnosticBlob(invalid),/诊断/);
+});

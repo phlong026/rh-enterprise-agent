@@ -58,6 +58,21 @@ node services/enterprise-server/src/server.mjs
 
 管理台为同源静态页面，只用当前页内存中的管理员令牌。接口前缀为 `/v1/admin/`。查询使用 `GET overview` 和 `GET audit`，可指定 `limit` 及 `offset`。变更使用 `POST members`、`pair`、`revoke`、`role`、`catalog`、`quota`、`budget-db-status` 和 `resolve`。审计记录只保留时间、事件、状态或关联标识摘要。账号及设备绑定和查单必需的请求标识保存于受保护的业务库。
 
+### 手动下载脱敏诊断
+
+管理员在“操作记录”中点击“下载脱敏诊断 JSON”，浏览器会请求生成 `ronghe-diagnostics-v1.json` 并保存到本机。进入页面、刷新、查看审计和页面脚本模拟点击均不触发下载。请核对文件后按企业约定交付，服务不会自动上传。
+
+专用接口为 `POST /v1/admin/diagnostics`。只有管理员令牌可访问，正文须严格为 `{"manual":true}`。不接受查询参数、部门筛选、用户标识或跨企业选择。这个字段声明了手动导出意图，持有管理员令牌的程序也能显式请求接口。服务按企业整体统计，无成员、部门或单笔流水明细。
+
+| JSON 字段 | 含义 |
+| --- | --- |
+| `format_version`、`schema_version`、`revocation_seq` | 导出格式版本、数据结构版本、当前策略序号 |
+| `users`、`devices`、`denied_requests` | 成员总数、设备总数、已记录的拒绝请求次数 |
+| `ledger.frozen` | 是否冻结新的网关请求 |
+| `ledger.reserved`、`ledger.needs_review`、`ledger.settled` | 在途预占、待核对和已结算的笔数 |
+
+文件只包含上述数字和布尔值。服务器直接统计数据，管理台再核对字段、类型和版本。若出现额外字段或无效计数，管理台拒绝下载。诊断不含企业和员工标识、设备编号、部门名、请求号、正文、路径、令牌、签名、模型回复、金额或审计明细。审计事件 `admin.diagnostics` 表示服务已生成诊断，浏览器是否成功保存需以本机文件为准。[浏览器合成验收记录](../../services/enterprise-server/deploy/evidence/admin-diagnostics.json)的 `download` 对象是实际下载并复读的内容。外层是测试信息，不属于下载文件。
+
 ## 复验与交接
 
 ```sh
@@ -67,5 +82,6 @@ node deploy/check-postgres.mjs
 ```
 
 - [服务用例](../../services/enterprise-server/test/trial.test.mjs)、[启动用例](../../services/enterprise-server/test/cli.test.mjs)、[演示契约](../../services/enterprise-server/test/server.test.mjs)、[管理台用例](../../apps/admin-web/app.test.js)覆盖跨进程保留签名、旧库升级、密钥错配拒绝、模型策略及进度精度、登录过期、配对重放拒绝、岗位撤权、在途撤权、版本回退、12 路同号并发、回环模型合成 HTTP、冻结与恢复。此命令不调用真实模型。
-- [PostgreSQL 演练](../../services/enterprise-server/deploy/check-postgres.mjs)只在本地已有 postgres:16-alpine 镜像时单独执行。断网、无宿主卷、退出自动移除。验证重启与恢复后的公钥不变、第二实例拒绝、8 路同号只结算一次、旧主库和最新独立流水恢复至新空库后仍然撤权。实际恢复步骤见[交接清单](../../services/enterprise-server/deploy/HANDOVER.md)。
+- [PostgreSQL 演练](../../services/enterprise-server/deploy/check-postgres.mjs)只使用本机已有的 `postgres:16-alpine` 镜像。每次新建无网络、无宿主挂载的临时容器，数据写入内存文件系统。脚本核对隔离条件和主版本，结束后核对容器已移除。两次合成模型调用分别产生已结算和待核对的原单，其中已结算原单的 8 路并发只调用一次。备份流程使用 [pg_dump](https://www.postgresql.org/docs/16/app-pgdump.html)，将旧主表和最新独立流水恢复至第二个新空库。
+- 恢复后保持冻结，按原身份先查待核对和已结算两笔原单，逐字段比对恢复前回执。核对旧账号仍被拒绝、签名身份不变、余额与预占未变。随后用同一份合成凭证重复确认一笔结算，冲突凭证被拒绝。系统仅新增 1 条核对审计，未重发模型请求。脚本输出不含数据库内容、凭证或原始请求号的 JSON。参见[本机 PostgreSQL 16 恢复记录](../../services/enterprise-server/deploy/evidence/postgres-16-recovery.json)和[交接清单](../../services/enterprise-server/deploy/HANDOVER.md)。
 - 以上为单机试用。尚未在真实企业身份中心、KMS、企业 CA、生产数据库高可用与异地恢复环境验收。双库同时回退无法由本地数据自证，须由外部受控备份和独立水位记录核对。

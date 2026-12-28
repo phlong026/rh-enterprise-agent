@@ -38,6 +38,27 @@ export function mediaText(data,overview,now=Date.now()) {
   return JSON.stringify(data);
 }
 
+// 即使服务返回意外结构，管理台也不得直接将它保存为文件。
+export function diagnosticBlob(data) {
+  const integer=n=>Number.isSafeInteger(n)&&n>=0;
+  const exact=(item,keys)=>item && typeof item==="object" && !Array.isArray(item) &&
+    Object.keys(item).length===keys.length && keys.every(key=>Object.hasOwn(item,key));
+  const stats=["schema_version","revocation_seq","users","devices","denied_requests"];
+  const statuses=["reserved","needs_review","settled"];
+  if(!exact(data,["format_version",...stats,"ledger"]) || data.format_version!==1 ||
+    !stats.every(key=>integer(data[key])) || !exact(data.ledger,["frozen",...statuses]) ||
+    typeof data.ledger.frozen!=="boolean" || !statuses.every(key=>integer(data.ledger[key]))) {
+    throw Error("诊断字段或版本异常，未下载文件。");
+  }
+  return new Blob([JSON.stringify(data,null,2)+"\n"],{type:"application/json;charset=utf-8"});
+}
+
+export async function downloadDiagnostic(base,token,manual,save) {
+  if(manual!==true)return;
+  const data=await request(base,token,"diagnostics",{manual:true});
+  save(diagnosticBlob(data),"ronghe-diagnostics-v1.json");
+}
+
 const names = {
   "s-weekly":"工程周报", "s-recon":"收款核对", "s-minutes":"会议纪要",
   list_local_files:"列出本地文件", read_template_summary:"读取模板摘要", inspect_table_header:"查看表头",
@@ -46,6 +67,7 @@ const names = {
   "cloud-approved":"模拟公网（仅非保密演示）",
 };
 const events = {
+  "admin.diagnostics":"生成脱敏诊断",
   "auth.offline":"设备转为离线授权", "admin.revocation_media":"签发撤权介质",
   "auth.issued":"设备已登录", "auth.logout":"设备已退出", "admin.member":"保存成员绑定",
   "admin.pair":"签发配对信息", "admin.revoke":"撤销授权", "admin.role":"调整岗位",
@@ -115,7 +137,7 @@ if (typeof document !== "undefined") {
       if (button.disabled) return;
       button.disabled=true;
       message("");
-      try { await handler(); }
+      try { await handler(event); }
       catch (err) { message(err.message || "请求未完成，请先刷新核对。",true); }
       finally { button.disabled=false; }
     };
@@ -328,6 +350,20 @@ if (typeof document !== "undefined") {
     "确认将总试用额度调整为 "+$("amount").value+" 分？"));
   $("freeze").onclick=act($("freeze"),()=>change("budget-db-status",{online:!overview.budget_db_online},
     overview.budget_db_online?"确认冻结新请求？已发送的请求仍将完成结算。":"确认已核对数据，恢复新请求？"));
+  $("download-diagnostics").onclick=act($("download-diagnostics"),async event=>{
+    const version=panelVersion;
+    await downloadDiagnostic(base,token,event?.isTrusted,(blob,name)=>{
+      if(!token || version!==panelVersion || $("events").hidden)return;
+      const url=URL.createObjectURL(blob);
+      const link=elem("a");
+      link.href=url;link.download=name;
+      document.body.append(link);
+      try { link.click(); }
+      finally { link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000); }
+      message("已请求下载脱敏诊断，请在浏览器中核对文件。");
+    });
+    if(event?.isTrusted && version===panelVersion && token)await loadAudit(0);
+  });
   $("refresh").onclick=act($("refresh"),async()=>{await refresh();message("数据已更新。");});
   for(const n of document.querySelectorAll("nav button")) n.onclick=()=>{
     clearPanels();message("");

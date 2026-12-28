@@ -623,3 +623,77 @@ test("T42 转离线后在途模型仅结算，旧会话不可读取结果，账�
   await s.admin("/revoke",{tenant_id:identity.tenant_id,subject:identity.subject});
   assert.equal((await s.call("/auth/offline",{},replacement)).status,403);
 });
+
+test("T35 诊断仅允许管理员手动获取固定数字与流水状态，拒绝筛选、跨部门和自动请求",async t=>{
+  const id={tenant_id:"TENANT-MARKER",subject:"ACCOUNT-MARKER",device_id:"DEVICE-MARKER"};
+  const s=await instance(t,{tenantId:id.tenant_id});
+  await s.enroll(id);
+  const employee=await s.login(id);
+  const route="/diagnostics",manual={manual:true};
+  assert.equal((await s.call("/admin"+route,manual)).status,403);
+  assert.equal((await s.call("/admin"+route,manual,employee)).status,403);
+  assert.equal((await s.admin(route)).status,404);
+  for(const value of [{},{manual:false},{manual:"true"},{manual:1},{...manual,fields:["subject"]}]){
+    assert.equal((await s.admin(route,value)).status,400);
+  }
+  for(const value of [{department:"other"},{subject:id.subject},{tenant_id:"other"}]){
+    assert.equal((await s.admin(route,{...manual,...value})).status,403);
+  }
+  assert.equal((await s.admin(route+"?department=other",manual)).status,400);
+  const audit=async()=> (await s.admin("/audit")).data.logs.filter(row=>row.event==="admin.diagnostics");
+  await s.admin("/overview");assert.equal((await audit()).length,0);
+  const result=await s.admin(route,manual);
+  assert.equal(result.status,200);
+  assert.deepEqual(result.data,{format_version:1,schema_version:2,revocation_seq:2,users:1,devices:1,
+    denied_requests:5,ledger:{frozen:false,reserved:0,needs_review:0,settled:0}});
+  const exported=await audit();
+  assert.equal(exported.length,1);
+  assert.equal(exported[0].ref,"");
+  assert.equal((await s.call("/policy",null,employee)).status,200);
+  assert.equal(s.ctx.getUpstreamCalls(),0);
+});
+
+test("T35 植入账号、原文、绝对路径、凭证、模型回复及查单标记均不进入诊断",async t=>{
+  const id={tenant_id:"TENANT-MARKER",subject:"ACCOUNT-MARKER",device_id:"DEVICE-MARKER"};
+  const upstream=Promise.withResolvers(),release=Promise.withResolvers();
+  const s=await instance(t,{tenantId:id.tenant_id,upstreamFn:async({approvedSummary})=>{
+    if(approvedSummary.actual_pct===61){upstream.resolve();return release.promise;}
+    if(approvedSummary.actual_pct===62)throw Error("UNKNOWN-UPSTREAM-MARKER");
+    return {output:"MODEL-OUTPUT-MARKER",usage:{details:"MODEL-USAGE-MARKER"}};
+  }});
+  const enrolled=await s.admin("/members",{...id,role:"工程",department:"DEPT-MARKER"});
+  assert.equal(enrolled.status,200);
+  const grant=await s.pair(id);
+  const employee=(await s.call("/auth/issue",grant)).data.credential_token;
+  const invoke=n=>s.infer(employee,{...payload,request_id:"REQUEST-MARKER-"+n,raw_prompt:"DOCUMENT-MARKER",
+    tools:[{path:"/absolute/project/secret.docx"}],summary_fields:{actual_pct:n,plan_pct:80}});
+  const settled=await invoke(60);
+  assert.equal(settled.status,200);
+  assert.equal(settled.data.result.output,"MODEL-OUTPUT-MARKER");
+  assert.equal(settled.data.usage.details,"MODEL-USAGE-MARKER");
+  const pending=await invoke(62);
+  assert.equal(pending.status,202);
+  const inFlight=invoke(61);
+  await Promise.race([upstream.promise,inFlight.then(()=>assert.fail("应有在途请求"))]);
+  const report=async()=>{
+    const r=await s.admin("/diagnostics",{manual:true});
+    assert.equal(r.status,200);
+    const output=JSON.stringify(r.data);
+    for(const marker of ["MARKER","/absolute/",s.options.database,s.options.adminToken,grant.pairing_code,employee,
+      settled.data.payload_digest,pending.data.payload_digest,s.ctx.publicKeyHex,"intranet-qwen","工程"])assert.ok(!output.includes(marker));
+    return r.data;
+  };
+  let before;
+  try{
+    await s.admin("/budget-db-status",{online:false});
+    before=await report();
+  }finally{release.resolve({output:"MODEL-LATE-MARKER"});}
+  assert.equal((await inFlight).status,200);
+  assert.deepEqual(before,{format_version:1,schema_version:2,revocation_seq:2,users:1,devices:1,
+    denied_requests:0,ledger:{frozen:true,reserved:1,needs_review:1,settled:1}});
+  const resolved=await s.admin("/resolve",{request_id:pending.data.request_id,payload_digest:pending.data.payload_digest,
+    settled_cents:0,evidence_id:"EVIDENCE-MARKER"});
+  assert.equal(resolved.status,200);
+  assert.deepEqual((await report()).ledger,{frozen:true,reserved:0,needs_review:0,settled:3});
+  assert.equal(s.ctx.getUpstreamCalls(),3);
+});

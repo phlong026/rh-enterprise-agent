@@ -44,6 +44,31 @@ async function overview(tx, url, state) {
   };
 }
 
+// 独立聚合，不读取成员明细、日志原文、上游请求或查单详情。
+async function diagnostics(tx, url, body, now) {
+  check(!url.search, 400, "诊断不接受查询参数");
+  check(!["tenant_id","department","subject","device_id"].some(key => Object.hasOwn(body,key)), 403, "诊断不支持按身份或部门导出");
+  check(body.manual === true && Object.keys(body).length === 1, 400, "请手动下载脱敏诊断");
+  const counts = await tx.one(`SELECT p.revision AS schema_version,r.seq AS revocation_seq,r.online,
+    (SELECT COUNT(*) FROM rh_users) AS users,
+    (SELECT COUNT(*) FROM rh_devices) AS devices,
+    (SELECT COUNT(*) FROM journal.rh_audit WHERE event='request.denied') AS denied_requests
+    FROM rh_profile p JOIN journal.rh_register r ON p.id=r.id WHERE p.id=1`);
+  const ledger = await tx.one(`SELECT
+    COUNT(CASE WHEN status='reserved' THEN 1 END) AS reserved,
+    COUNT(CASE WHEN status='needs_review' THEN 1 END) AS needs_review,
+    COUNT(CASE WHEN status='settled' THEN 1 END) AS settled
+    FROM journal.rh_ledger`);
+  check(counts && [0,1].includes(counts.online) && [...Object.values(counts),...Object.values(ledger)]
+    .every(n => Number.isSafeInteger(n) && n >= 0), 503, "诊断统计异常，已停止导出");
+  await audit(tx, now(), "admin.diagnostics");
+  return {
+    format_version:1, schema_version:counts.schema_version, revocation_seq:counts.revocation_seq,
+    users:counts.users, devices:counts.devices, denied_requests:counts.denied_requests,
+    ledger:{frozen:counts.online===0, reserved:ledger.reserved, needs_review:ledger.needs_review, settled:ledger.settled},
+  };
+}
+
 async function member(tx, body) {
   const { role, department } = body;
   defaults(role);
@@ -82,6 +107,7 @@ export async function handleAdmin(tx, route, url, body, state) {
   if (body.tenant_id !== undefined) check(body.tenant_id === tenantId, 403, "企业不匹配");
   switch (route) {
     case "GET /v1/admin/overview": return overview(tx, url, state);
+    case "POST /v1/admin/diagnostics": return diagnostics(tx, url, body, now);
     case "GET /v1/admin/audit": {
       const { offset, limit } = page(url);
       const logs = await tx.all("SELECT * FROM journal.rh_audit ORDER BY id DESC LIMIT ? OFFSET ?", limit, offset);
