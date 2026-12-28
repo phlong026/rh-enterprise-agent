@@ -490,3 +490,93 @@ fn excerpt_cannot_drop_a_negation_or_remove_an_action_during_verification() {
     }
     assert!(!can_finalize_minutes(&doc, source));
 }
+
+#[test]
+fn meeting_title_does_not_create_a_third_task_in_the_selected_docx() {
+    use std::io::{Cursor, Write};
+    let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file(
+        "word/document.xml",
+        zip::write::SimpleFileOptions::default(),
+    )
+    .unwrap();
+    zip.write_all(r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+      <w:p><w:pPr><w:pStyle w:val="Title"/></w:pPr><w:r><w:t>云栖庭院项目</w:t></w:r><w:r><w:t>例会记录</w:t></w:r></w:p>
+      <w:p><w:r><w:t>复核门窗到货清单由小林负责，2026年12月29日前完成。</w:t></w:r></w:p>
+      <w:p><w:r><w:t>另需整理庭院铺装样板照片。</w:t></w:r></w:p>
+    </w:body></w:document>"#.as_bytes()).unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+    let source = ooxml::docx_paragraphs(&bytes).unwrap().join("\n");
+    let draft = assert_office_file(
+        ("项目例会记录.docx".into(), bytes),
+        &source,
+        &[
+            (
+                "复核门窗到货清单由小林负责，2026年12月29日前完成",
+                "小林",
+                "2026-12-29",
+            ),
+            ("另需整理庭院铺装样板照片", "待补", "待补"),
+        ],
+    );
+    assert_eq!(draft.preview["title"], "云栖庭院项目例会记录");
+    for title in ["项目例会纪要", "工程会议记录", "施工例会", "会议纪要"] {
+        let source = format!("\n{title}\n核对尺寸。");
+        let draft = assert_document(&source, &[("核对尺寸", "待补", "待补")]);
+        assert_eq!(draft.preview["title"], title);
+    }
+}
+
+#[test]
+fn meeting_title_suffix_never_hides_list_items_or_explicit_work() {
+    for (source, action) in [
+        ("行动项\n整理例会记录", "整理例会记录"),
+        ("- 审阅会议纪要", "审阅会议纪要"),
+        ("- 确认上次例会记录", "确认上次例会记录"),
+        ("+ 确认上次例会记录", "确认上次例会记录"),
+        ("* 检查例会纪要", "检查例会纪要"),
+        ("• 传阅会议纪要", "传阅会议纪要"),
+        ("1. 转交会议记录", "1. 转交会议记录"),
+        ("二、传阅例会纪要", "二、传阅例会纪要"),
+        ("（3）起草例会记录", "（3）起草例会记录"),
+        ("明天参加工程例会", "明天参加工程例会"),
+        ("请整理本周会议记录", "请整理本周会议记录"),
+        ("补交上次例会纪要", "补交上次例会纪要"),
+        ("由小林负责整理会议记录", "由小林负责整理会议记录"),
+        ("复核门窗。整理会议纪要", "复核门窗"),
+    ] {
+        let (doc, _) = from_notes("", source).unwrap_or_else(|e| panic!("{source}: {e}"));
+        assert_eq!(doc.actions[0].text, action);
+        assert_eq!(doc.actions.len(), if source.contains('。') { 2 } else { 1 });
+    }
+    let (doc, decisions) = from_notes("", "决议\n通过上次会议纪要").unwrap();
+    assert_eq!(decisions, ["通过上次会议纪要"]);
+    assert!(doc.actions.is_empty());
+    assert!(from_notes("", "云栖庭院项目例会记录").is_err());
+}
+
+#[test]
+fn meeting_title_subheadings_keep_the_following_unlabelled_actions() {
+    for title in [
+        "项目例会记录",
+        "云栖庭院项目会议纪要",
+        "项目例会纪要",
+        "施工复核例会",
+    ] {
+        for depth in 2..=6 {
+            let source = format!(
+                "{} {title}\n- 审阅会议纪要\n- 核对尺寸\n行动项：提交清单",
+                "#".repeat(depth)
+            );
+            let draft = assert_document(
+                &source,
+                &[
+                    ("审阅会议纪要", "待补", "待补"),
+                    ("核对尺寸", "待补", "待补"),
+                    ("提交清单", "待补", "待补"),
+                ],
+            );
+            assert_eq!(draft.preview["title"], title);
+        }
+    }
+}

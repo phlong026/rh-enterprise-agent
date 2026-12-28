@@ -72,6 +72,31 @@ fn split_sentences(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// 仅对未分节的首行推断标题。清单项、指派和复合句仍须逐项核对。
+fn looks_like_meeting_title(line: &str, heading: bool) -> bool {
+    if !["会议纪要", "会议记录", "例会", "例会纪要", "例会记录"]
+        .iter()
+        .any(|suffix| line.ends_with(suffix))
+    {
+        return false;
+    }
+    if heading {
+        return true;
+    }
+    !line.contains([
+        '。', '，', ',', '；', ';', '：', ':', '！', '？', '、', '）', ')',
+    ]) && !line.contains(". ")
+        && !["请", "需", "应", "拟", "由", "安排", "组织"]
+            .iter()
+            .any(|verb| line.starts_with(verb))
+        && ![
+            "负责", "截止", "整理", "补交", "提交", "编写", "撰写", "审阅", "核对", "复核", "发送",
+            "分发", "归档", "上传", "参加", "召开", "主持", "传阅", "起草", "转交",
+        ]
+        .iter()
+        .any(|verb| line.contains(verb))
+}
+
 /// 将明确标注的标题、决议、行动分开。未分节的纯文字沿用逐句核对方式。
 pub(crate) fn from_notes(
     preferred: &str,
@@ -87,10 +112,15 @@ pub(crate) fn from_notes(
     let mut title = String::new();
     let mut decisions = Vec::new();
     let mut actions = Vec::new();
-    for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
+    for (index, line) in source
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
         let heading = line.starts_with('#');
         let raw = line.trim_start_matches('#').trim();
-        let raw = ["- ", "* ", "• "]
+        let raw = ["- ", "* ", "+ ", "• "]
             .iter()
             .find_map(|prefix| raw.strip_prefix(prefix))
             .unwrap_or(raw)
@@ -135,11 +165,9 @@ pub(crate) fn from_notes(
             }
             _ if title.is_empty()
                 && (line.starts_with("# ")
-                    || (actions.is_empty()
-                        && decisions.is_empty()
-                        && ["会议纪要", "例会", "会议记录"]
-                            .iter()
-                            .any(|x| raw.ends_with(x)))) =>
+                    || (index == 0
+                        && (heading || raw == line)
+                        && looks_like_meeting_title(raw, heading))) =>
             {
                 title = raw.to_string();
                 continue;
