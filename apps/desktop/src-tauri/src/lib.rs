@@ -1,4 +1,5 @@
 mod paths;
+mod store;
 
 use serde::Serialize;
 use tauri::Manager;
