@@ -34,6 +34,9 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
+      - name: 中文安装路径与快捷方式往返
+        shell: powershell
+        run: .\scripts\windows\Test-Shortcut.ps1
       - uses: pnpm/action-setup@v4
         with:
           version: 11

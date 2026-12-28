@@ -51,9 +51,8 @@ if (-not $useMenu) { $options += '-NoShortcut' }
 Invoke-TrialCommand $install $options $true
 if (-not [IO.File]::Exists($app)) { throw '安装完成后缺少应用。' }
 if ($useMenu) {
-    $shell = New-Object -ComObject WScript.Shell
-    $menuItem = $shell.CreateShortcut($shortcut)
-    if ($menuItem.TargetPath -ne $app -or $menuItem.WorkingDirectory -ne $dest) { throw '快捷方式未指向本次安装。' }
+    . (Join-Path $PSScriptRoot 'Trial-Common.ps1')
+    Assert-TrialShortcut $shortcut $dest
 }
 $before = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
 Invoke-TrialCommand $install @('-Silent','-InstallDir',$dest,'-NoShortcut') $false

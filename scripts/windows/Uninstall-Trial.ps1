@@ -13,14 +13,11 @@ if ($receipt.product -cne $TrialProductId -or $receipt.directory -ne $target -or
     throw '安装记录与目录或清单不匹配，未删除文件。'
 }
 $manifest = Read-TrialManifest $target
-$program = Join-Path $target 'enterprise-agent.exe'
 $shortcut = $null
 if ($receipt.shortcutHash) {
     $shortcut = Get-TrialShortcut
     if ([IO.File]::Exists($shortcut) -and (Get-TrialHash $shortcut) -eq $receipt.shortcutHash) {
-        $shell = New-Object -ComObject WScript.Shell
-        $link = $shell.CreateShortcut($shortcut)
-        if ($link.TargetPath -ne $program) { throw '快捷方式指向其他安装，未删除文件。' }
+        Assert-TrialShortcut $shortcut $target
     } else { $shortcut = $null }
 }
 if (-not $Silent) {

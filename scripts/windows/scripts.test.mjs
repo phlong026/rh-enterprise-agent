@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const load = file => readFileSync(new URL(file, import.meta.url), "utf8");
 test("WinPS 5.1 source is BOM encoded, bootstraps are ASCII and never change execution policy",()=>{
-  for(const file of ["Install.cmd","Uninstall.cmd","Install-Trial.ps1","Uninstall-Trial.ps1","Trial-Common.ps1","Test-Trial.ps1","Build-Trial.ps1"]){
+  for(const file of ["Install.cmd","Uninstall.cmd","Install-Trial.ps1","Uninstall-Trial.ps1","Trial-Common.ps1","Test-Trial.ps1","Test-Shortcut.ps1","Build-Trial.ps1"]){
     const source=load(file);
     if(file.endsWith(".cmd")) {
       assert.match(source,/^[\x09\x0a\x0d\x20-\x7e]+$/);
@@ -23,7 +23,7 @@ test("installer, manifest and uninstaller are scoped to known files, including c
   assert.match(code,/ReparsePoint/);
   assert.match(code,/SHA256/);
   assert.match(code,/LocalApplicationData/);
-  assert.match(code,/CreateShortcut/);
+  assert.match(code,/New-TrialShortcut/);
   assert.match(code,/GetFileSystemEntries/);
   assert.doesNotMatch(code,/Remove-Item\s+[^\r\n]*-Recurse|::Delete\([^,\r\n]+,\s*\$true/i);
 });
@@ -66,13 +66,18 @@ test("Windows 缺少 WebView2 时在安装前说明原因，不下载组件",()=
  for(const part of ["F3017226-FE2A-4295-8BDF-00C3A9A7E4C5","HKEY_CURRENT_USER","HKEY_LOCAL_MACHINE","WOW6432Node","0.0.0.0","'pv'"])assert.ok(common.includes(part));
 });
 
-test("Windows 菜单用未包装的绝对路径写入 COM，回读中文和空格目录",()=>{
-  const installer=load("Install-Trial.ps1");
-  assert.ok(installer.includes("$link.TargetPath = [IO.Path]::Combine("));
-  assert.ok(installer.includes("$link.WorkingDirectory = [string]$target"));
-  assert.ok(!installer.includes("$link.TargetPath = Join-Path"));
-  const check=load("Test-Trial.ps1");
-  assert.ok(check.includes("荣赫 试用")&&check.includes("$menuItem.TargetPath -ne $app"));
+test("菜单快捷方式经 Windows 宽字符接口往返安装、回读和卸载的中文目录",()=>{
+  const scripts=["Install-Trial.ps1","Uninstall-Trial.ps1","Test-Trial.ps1"].map(load);
+  const common=load("Trial-Common.ps1");
+  for(const name of ["IShellLinkW","UnmanagedType.LPWStr","IPersistFile","GetWorkingDirectory","SetPath","GetPath"]){
+    assert.ok(common.includes(name),name);
+  }
+  for(const script of scripts){
+    assert.ok(!script.includes("WScript.Shell"));
+    assert.ok(script.includes("Assert-TrialShortcut"));
+  }
+  assert.ok(scripts[2].includes("荣赫 试用"));
+  assert.ok(load("../../.github/workflows/ci.yml").includes("Test-Shortcut.ps1"));
 });
 
 test("在 Windows 已安装程序中驱动三类技能与预览界面并核对回执",()=>{

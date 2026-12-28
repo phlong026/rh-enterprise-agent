@@ -130,3 +130,87 @@ function Remove-TrialOwnedFiles {
         }
     }
 }
+
+# WScript.Shell 在非中文系统中不能可靠处理中文目标。显式使用系统 IShellLinkW。
+# 接口顺序对应 Windows SDK shobjidl_core.h。无需调用 Resolve 或启动目标文件。
+function Initialize-TrialShellLink {
+    if ('RongheTrial.ShellLink' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+
+namespace RongheTrial {
+    [ComImport,Guid("00021401-0000-0000-C000-000000000046")]
+    internal class LinkObject { }
+
+    [ComImport,Guid("000214F9-0000-0000-C000-000000000046"),
+     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IShellLinkW {
+        void GetPath([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity, IntPtr data, uint flags);
+        void GetIDList(out IntPtr list);
+        void SetIDList(IntPtr list);
+        void GetDescription([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+        void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetWorkingDirectory([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+        void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetArguments([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity);
+        void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string value);
+        void GetHotkey(out short key);
+        void SetHotkey(short key);
+        void GetShowCmd(out int value);
+        void SetShowCmd(int value);
+        void GetIconLocation([Out,MarshalAs(UnmanagedType.LPWStr)] StringBuilder value, int capacity, out int index);
+        void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string value, int index);
+        void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string value, uint reserved);
+        void Resolve(IntPtr handle, uint flags);
+        void SetPath([MarshalAs(UnmanagedType.LPWStr)] string value);
+    }
+
+    public static class ShellLink {
+        public static void Write(string file, string program, string folder, string label) {
+            IShellLinkW link = (IShellLinkW)new LinkObject();
+            try {
+                link.SetPath(program);
+                link.SetWorkingDirectory(folder);
+                link.SetDescription(label);
+                ((IPersistFile)link).Save(file,true);
+            } finally { Marshal.FinalReleaseComObject(link); }
+        }
+        public static bool Matches(string file, string program, string folder) {
+            IShellLinkW link = (IShellLinkW)new LinkObject();
+            try {
+                ((IPersistFile)link).Load(file,0);
+                StringBuilder exe = new StringBuilder(260);
+                StringBuilder dir = new StringBuilder(260);
+                StringBuilder args = new StringBuilder(1024);
+                link.GetPath(exe,exe.Capacity,IntPtr.Zero,0);
+                link.GetWorkingDirectory(dir,dir.Capacity);
+                link.GetArguments(args,args.Capacity);
+                return String.Equals(exe.ToString(),program,StringComparison.OrdinalIgnoreCase)
+                    && String.Equals(dir.ToString(),folder,StringComparison.OrdinalIgnoreCase)
+                    && args.Length == 0;
+            } finally { Marshal.FinalReleaseComObject(link); }
+        }
+    }
+}
+'@
+}
+
+function New-TrialShortcut {
+    param([string]$File,[string]$Folder)
+    Initialize-TrialShellLink
+    $program = [IO.Path]::Combine($Folder,'enterprise-agent.exe')
+    if (-not [IO.File]::Exists($program) -or [IO.File]::Exists($File)) { throw '快捷方式源或目标异常。' }
+    [RongheTrial.ShellLink]::Write($File,$program,$Folder,'荣赫企业 Agent 试用版')
+}
+
+function Assert-TrialShortcut {
+    param([string]$File,[string]$Folder)
+    Initialize-TrialShellLink
+    $program = [IO.Path]::Combine($Folder,'enterprise-agent.exe')
+    if (-not [RongheTrial.ShellLink]::Matches($File,$program,$Folder)) {
+        throw '快捷方式与原程序、工作目录或参数不一致。'
+    }
+}
