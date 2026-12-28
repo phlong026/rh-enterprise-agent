@@ -11,6 +11,7 @@ mod gateway;
 mod grant;
 mod index;
 mod migration;
+mod memory;
 mod minutes;
 mod netcheck;
 mod org;
