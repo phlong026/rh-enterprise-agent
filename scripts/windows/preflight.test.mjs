@@ -12,6 +12,36 @@ const missing = ["runtime/node.exe", "runtime/agent-host.mjs"];
 const prefix = "缺少或无法读取安装包组件 ";
 const suffix = "。请完整解压并确认文件可读后重试。安装器不会联网下载。";
 
+test("安装及卸载核对文件流的摘要，不依赖宿主的 Get-FileHash 模块", () => {
+  const code = read("Trial-Common.ps1");
+  const hash = code.slice(code.indexOf("function Get-TrialHash"), code.indexOf("function Assert-PlainTrialPath"));
+  assert.ok(!hash.includes("Get-FileHash"));
+  for (const marker of ["[IO.File]::OpenRead", "SHA256]::Create()", ".ComputeHash(", ".ToLowerInvariant()",
+                        "$stream.Dispose()", "$sha.Dispose()"]) assert.ok(hash.includes(marker), marker);
+});
+
+test("Windows PowerShell 对含空格、中括号的文件逐字节校验并释放句柄", {skip:process.platform!=="win32"}, t => {
+  const dir = mkdtempSync(join(tmpdir(),"RH-摘要 "));
+  t.after(()=>rmSync(dir,{recursive:true,force:true,maxRetries:3}));
+  const bytes = Buffer.from([0,255,128,0,13,10,65,0]);
+  writeFileSync(join(dir,"工具 [2].bin"), bytes);
+  writeFileSync(join(dir,"Trial-Common.ps1"), read("Trial-Common.ps1"));
+  const shell = join(process.env.SystemRoot,"System32","WindowsPowerShell","v1.0","powershell.exe");
+  const check = [
+    "$ErrorActionPreference = 'Stop'",
+    ". '.\\Trial-Common.ps1'",
+    "$item = [IO.Path]::Combine([IO.Directory]::GetCurrentDirectory(),'工具 [2].bin')",
+    "[Console]::Write((Get-TrialHash $item))",
+    "[IO.File]::Move($item, ($item + '.checked'))",
+  ].join("\n");
+  const result = spawnSync(shell, ["-NoLogo","-NoProfile","-NonInteractive","-Command",check],
+                           {cwd:dir,timeout:30000,windowsHide:true});
+  assert.ifError(result.error);
+  assert.equal(result.status,0);
+  assert.equal(result.stdout.toString(),createHash("sha256").update(bytes).digest("hex"));
+  assert.deepEqual(readFileSync(join(dir,"工具 [2].bin.checked")),bytes);
+});
+
 test("AC41B 先检查清单内实体文件，再校验摘要，拒绝时不得创建目录或快捷方式", () => {
   const text=read("Install-Trial.ps1");
   const loop=text.indexOf("foreach ($item in $manifest.files)");
