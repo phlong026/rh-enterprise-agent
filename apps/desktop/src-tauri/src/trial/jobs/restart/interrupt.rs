@@ -50,6 +50,8 @@ fn publish_child(id: &str) {
         id: random_token("check").unwrap(),
         title: "另存恢复测试".into(),
         skill_id: format!("builtin-{kind}"),
+        skill_pin: None,
+        skill_digest: None,
         files: vec![],
         options,
         model_port: None,

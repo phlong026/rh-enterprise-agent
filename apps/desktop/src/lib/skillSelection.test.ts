@@ -1,5 +1,5 @@
 import {describe, expect, it} from "vitest";
-import {selectSkill} from "./skillSelection";
+import {selectSkill, skillPin, withSkill} from "./skillSelection";
 import type {TrialSkill, TrialSkillMatch} from "./skillRuntime";
 import {blankDraft, type Attachment} from "./trial";
 
@@ -19,6 +19,31 @@ const rank = (a: number, b: number): TrialSkillMatch => ({
 });
 
 describe("技能选择规则", () => {
+  it("选择、改选和取消只修改技能绑定，原草稿和其他字段不变", () => {
+    const version = {...lake, activation_id:"r1", digest:"personal-digest"};
+    const builtin = {...local, activation_id:"", digest:"compiled-digest"};
+    const original = {...draft("下周计划", "月湖"), useModel:true};
+    const selected = withSkill(original, version);
+    expect(selected).toMatchObject({skill_id:lake.skill_id, skill_pin:"r1", skill_version:"1", skill_digest:version.digest});
+    expect(selectSkill([version], selected).skill).toBe(version);
+    expect(original.skill_id).toBe("");
+    expect(skillPin(builtin)).toBe(builtin.digest);
+    const other = withSkill(selected, builtin);
+    expect(other).toMatchObject({skill_id:local.skill_id, skill_pin:builtin.digest, skill_digest:builtin.digest});
+    expect(withSkill(other, undefined)).toEqual(original);
+  });
+
+  it.each(["version", "digest", "activation_id"] as const)("相同技能的 %s 改变后拒绝自动套用，手动重选可继续", field => {
+    const before = {...lake, activation_id:"prior", digest:"original"};
+    const after = {...before, [field]:"changed"};
+    const selected = withSkill(draft("请按之前确认的流程"), before);
+    const decision = selectSkill([local, after], selected, rank(0, 100));
+    expect(decision.skill).toBeUndefined();
+    expect(decision.error).toContain("重新选择");
+    expect(selectSkill([local, after], withSkill(selected, after)).skill).toBe(after);
+    expect(selectSkill([local, after], draft(lake.name)).skill).toBe(after);
+  });
+
   it("只匹配本项目的生效版本，允许忽略同编号的旧版", () => {
     const listed = [{...lake, state:"standby", version:"0"} as TrialSkill, {...lake, project:"月湖"}, local];
     expect(selectSkill(listed, draft(lake.name, " 月湖 ")).skill?.version).toBe("1");

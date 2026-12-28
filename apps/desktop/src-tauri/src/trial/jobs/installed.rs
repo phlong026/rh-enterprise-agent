@@ -208,6 +208,8 @@ fn draft(root: &Path, rt: &Runtime, skill: &ResolvedSkill, id: &str) -> Result<J
         id: id.into(),
         title: "企业安装联验".into(),
         skill_id: skill.skill_id.clone(),
+        skill_pin: Some(skill.activation_id.clone()),
+        skill_digest: Some(skill.digest.clone()),
         files: vec![],
         options,
         model_port: None,

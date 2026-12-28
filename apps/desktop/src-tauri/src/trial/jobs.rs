@@ -41,6 +41,10 @@ pub struct NewJob {
     pub(super) id: String,
     pub(super) title: String,
     pub(super) skill_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skill_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) skill_digest: Option<String>,
     pub(super) files: Vec<String>,
     pub(super) options: OfficeOptions,
     pub(super) model_port: Option<u16>,
@@ -346,6 +350,16 @@ fn check_options(opts: &OfficeOptions) -> Result<(), String> {
 }
 
 fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> Result<Job, String> {
+    create_new(root, rt, request, Some(sources))
+}
+
+// 只有宿主内部的合成自检可以直接提供文件。桌面选择必须绑定生效回执和原件摘要。
+fn create_new(
+    root: &Path,
+    rt: &Runtime,
+    request: NewJob,
+    prepared: Option<Vec<Source>>,
+) -> Result<Job, String> {
     if request.id.len() < 12
         || request.id.len() > 104
         || !request
@@ -365,7 +379,7 @@ fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> R
     let request_hash = sha256_hex(encoded(&request)?.as_bytes());
     if let Some(record) = find(&store, &request.id)? {
         return if record.request_hash == request_hash {
-            Ok(record.job)
+            read_view(root, &request.id, None)
         } else {
             Err("同一请求已绑定其他材料或任务".into())
         };
@@ -374,9 +388,32 @@ fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> R
     job.head.id = request.id;
     job.head.title = request.title.trim().to_owned();
     job.head.created_at = now();
+    const CHANGED: &str = "技能内容或生效回执已变化，请重新选择技能。";
+    let bound = request.skill_pin.is_some() || request.skill_digest.is_some();
     if !request.skill_id.is_empty() {
-        job.skill = Some(skill_runtime::resolve(root, &request.skill_id)?);
+        let skill = skill_runtime::resolve(root, &request.skill_id)?;
+        if prepared.is_none() || bound {
+            let pin = if skill.activation_id.is_empty() {
+                &skill.digest
+            } else {
+                &skill.activation_id
+            };
+            if request.skill_pin.as_ref() != Some(pin)
+                || request.skill_digest.as_ref() != Some(&skill.digest)
+            {
+                return Err(CHANGED.into());
+            }
+        }
+        job.skill = Some(skill);
+    } else if bound {
+        return Err(CHANGED.into());
     }
+    // 在确认所选版本后才消耗一次性材料，换版被拦时员工可以重新选择并继续提交。
+    let sources = match prepared {
+        Some(sources) => sources,
+        None if request.files.is_empty() => Vec::new(),
+        None => files::take(&scope, &request.files)?,
+    };
     let mut record = Record {
         job,
         sources,
@@ -1045,6 +1082,8 @@ pub(super) fn smoke_business(
                 id: task_id.clone(),
                 title: format!("{kind} 安装核对"),
                 skill_id,
+                skill_pin: Some(personal.activation_id.clone()),
+                skill_digest: Some(personal.digest.clone()),
                 files: vec![],
                 options,
                 model_port: port,
@@ -1126,6 +1165,8 @@ pub(super) fn smoke_business(
                 id: random_token("check")?,
                 title: format!("异常样例 {bad}"),
                 skill_id: "builtin-recon".into(),
+                skill_pin: None,
+                skill_digest: None,
                 files: vec![],
                 options: Default::default(),
                 model_port: None,
@@ -1299,18 +1340,7 @@ pub async fn trial_create(
 ) -> Result<Job, String> {
     command(app, scope, move |root, app| {
         let rt = Runtime::from_app(app)?;
-        if let Some(r) = find(&open(root)?, &request.id)? {
-            if r.request_hash != sha256_hex(encoded(&request)?.as_bytes()) {
-                return Err(STALE.into());
-            }
-            return read_view(root, &request.id, None);
-        }
-        let sources = if request.files.is_empty() {
-            Vec::new()
-        } else {
-            files::take(&session::scope(root)?, &request.files)?
-        };
-        create(root, &rt, request, sources)
+        create_new(root, &rt, request, None)
     })
     .await
 }

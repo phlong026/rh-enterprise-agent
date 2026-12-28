@@ -1,6 +1,6 @@
 import {useEffect,useLayoutEffect,useMemo,useRef,useState,type KeyboardEvent} from "react";
 import {inProject,matchTrialSkills,type TrialSkill,type SkillKind,type TrialSkillMatch} from "../lib/skillRuntime";
-import {currentScores,selectSkill,visibleSkills} from "../lib/skillSelection";
+import {currentScores,selectSkill,visibleSkills,withSkill} from "../lib/skillSelection";
 import {blankDraft,byteText,descFor,titleFor,type Attachment,type Draft,type OfficeOptions,type TrialApi} from "../lib/trial";
 import {Icon} from "./Icon";
 
@@ -117,9 +117,8 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
      const project=kind==="weekly"?"云栖庭院":"试用样例";
      const visible=visibleSkills(skills,project);
      const candidates=visible.filter(s=>s.kind===kind);
-     const chosen=skills.find(s=>s.skill_id===d.skill_id&&s.state==="active");
-     if(d.skill_id&&!chosen)throw Error("所选技能未生效，请重新选择。");
-     const selected=chosen?.kind===kind?chosen:undefined;
+     if(d.skill_id&&!current)throw Error(selection.error??"所选技能未生效，请重新选择。");
+     const selected=d.skill_id&&current?.kind===kind?current:undefined;
      if(selected&&!inProject(selected,project))throw Error("所选技能限定了其他项目，请选择通用技能试用。");
      const skill=selected??candidates.find(s=>s.source==="builtin")??candidates[0];
      if(!skill)throw Error("当前身份没有可用的对应技能。");
@@ -127,9 +126,12 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
        throw Error("有多个对应技能，请先在本地技能中选择来源和版本。");
      }
      const files=await api.sample(id);
-     if(!root.current||latest.current.d!==d||latest.current.skills!==skills)return;
-     const draft=blankDraft();
-     draft.files=files;draft.title=titleFor(kind);draft.skill_id=skill.skill_id;draft.useModel=d.useModel;
+     if(!root.current||latest.current.d!==d)return;
+     if(latest.current.skills!==skills){
+       error("技能列表已更新，请核对版本后重新选择样例。");setMenu(null);return;
+     }
+     const draft=withSkill(blankDraft(),skill);
+     draft.files=files;draft.title=titleFor(kind);draft.useModel=d.useModel;
      draft.options.project=project;
      if(kind==="weekly")Object.assign(draft.options,{project:"云栖庭院",period:"2026 年第 52 周",previous_pct:60,planned_pct:79,next_week:"完成庭院铺装，复核装饰工程质量"});
      change(draft);setMenu(null);setParams(kind==="weekly");input.current?.focus();
@@ -147,13 +149,20 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
      {current&&<div className="file-hint">{descFor(current.kind)}
        {current.kind==="recon"&&d.files.length===2&&<button className="link-btn" onClick={()=>change({...d,files:[d.files[1],d.files[0]]})}><Icon name="swap" size={13}/>交换顺序</button>}
      </div>}
-     {(params||!!current?.project||d.files.length>0&&current?.kind==="weekly")&&<OfficeFields options={d.options} kind={current?.kind} update={options=>{setParams(true);change({...d,options,skill_id:current&&!inProject(current,options.project)?"":d.skill_id});}}/>}
+     {(params||!!current?.project||d.files.length>0&&current?.kind==="weekly")&&<OfficeFields options={d.options} kind={current?.kind} update={options=>{
+       setParams(true);
+       const next={...d,options};
+       const moved=d.skill_id&&options.project.trim()!==d.options.project.trim();
+       const clear=moved&&!skills.some(s=>s.skill_id===d.skill_id&&s.state==="active"&&inProject(s,options.project));
+       change(clear?withSkill(next,undefined):next);
+     }}/>}
      <div className="toolbar">
        <button className="icon-btn" title="更多选项" aria-label="更多选项" aria-expanded={menu==="options"} onClick={()=>show("options")}><Icon name="plus" size={20}/></button>
        <button type="button" data-testid="pick-files" disabled={busy||loading} onClick={()=>{setMenu(null);pick();}}><Icon name="projects"/>本机文件</button>
        <span className="bar"/>
        <button className="tool-skill" data-testid="task-skill" onClick={()=>show("skills")} aria-expanded={menu==="skills"} title={selection.error}>
          <Icon name="skills"/><span>{current?.name??selection.displayName??"本地技能"}</span>
+         {d.skill_id&&d.skill_version&&<small>{selection.error?"原选 ":""}v{d.skill_version}</small>}
          {selection.needsMatch&&<small>待匹配</small>}{selection.error&&<small>请选择</small>}<Icon name="down" size={13}/>
        </button>
        <div className="grow"/>
@@ -161,10 +170,11 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
        <button type="button" className="send" aria-label="提交任务" title="提交任务 · Enter" data-testid="send-task" disabled={noTask||busy||loading} onClick={submit}><Icon name="send" size={20}/></button>
      </div>
      {menu==="skills"&&<div className="menu skill-menu"><strong>选择已生效的技能</strong>
-       {sorted.map(s=><button key={s.skill_id} onClick={()=>{change({...d,skill_id:s.skill_id});setMenu(null);input.current?.focus();}}>
-        <span>{s.name}</span><small>{s.source==="builtin"?"内置":s.source==="personal"?"个人":"企业"} · {s.version}</small>{d.skill_id===s.skill_id&&<Icon name="check" size={16}/>}
+       {sorted.map(s=><button key={s.skill_id} aria-pressed={!!d.skill_id&&current===s}
+         onClick={()=>{change(withSkill(d,s));setMenu(null);input.current?.focus();}}>
+        <span>{s.name}</span><small>{s.source==="builtin"?"内置":s.source==="personal"?"个人":"企业"} · {s.version}</small>{d.skill_id&&current===s&&<Icon name="check" size={16}/>}
        </button>)}
-       <button onClick={()=>{change({...d,skill_id:""});setMenu(null);}}>自动匹配</button>
+       <button onClick={()=>{change(withSkill(d,undefined));setMenu(null);}}>自动匹配</button>
        <button className="menu-footer" onClick={manage}>管理本地技能<Icon name="right" size={14}/></button>
      </div>}
      {menu==="options"&&<div className="menu options-menu">

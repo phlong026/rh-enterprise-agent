@@ -10,6 +10,8 @@ fn req(skill: &str) -> NewJob {
         id: random_token("task").unwrap(),
         title: "试用业务流程".into(),
         skill_id: format!("builtin-{skill}"),
+        skill_pin: None,
+        skill_digest: None,
         files: vec![],
         options: OfficeOptions::default(),
         model_port: None,
@@ -629,5 +631,6 @@ mod preflight;
 mod preview;
 mod progress;
 mod project;
+mod selection;
 #[path = "../../library/managed_tests.rs"]
 mod managed_library;

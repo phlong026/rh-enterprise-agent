@@ -13,6 +13,7 @@ const builtin: TrialSkill = {skill_id: "builtin-weekly", name: "项目周报", k
 const personal: TrialSkill = {...builtin, skill_id: "personal-lake", name: "月湖巡查周报", source: "personal"};
 const enterprise: TrialSkill = {...builtin, skill_id: "company-a", name: "一部工程周报", source: "enterprise"};
 const second = {...enterprise, skill_id: "company-b", name: "二部巡查周报"};
+const upgraded = {...personal, version: "2", digest: "b".repeat(64), activation_id: "activation-v2"};
 const scored = (pairs: [TrialSkill, number][]): TrialSkillMatch => ({
   candidates: pairs.map(([s, score]) => ({...s, score, name_conflict: false})),
   local_only: true, notice: null
@@ -57,6 +58,101 @@ function project(value: string) {
 }
 
 describe("工作台技能匹配与提交", () => {
+  it("选用个人 v1 后在技能中心升级同一编号，返回草稿必须先重选 v2", async () => {
+    catalog = [builtin, personal, {...upgraded, state: "installed", activation_id: ""}];
+    const previous = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+      if (cmd !== "activate_trial_skill") return previous(cmd, args);
+      catalog = [builtin, {...personal, state: "standby"}, upgraded];
+      return catalog;
+    });
+    const input = await home();
+    type(input, "请沿用已确认的整理流程");
+    fireEvent.click(opener());
+    fireEvent.click(screen.getByText("个人 · 1"));
+    fireEvent.click(screen.getByTestId("nav-skills"));
+    fireEvent.click(await screen.findByTestId("tab-personal"));
+    fireEvent.click(await screen.findByRole("button", {name: "升级到 2"}));
+    fireEvent.click(await screen.findByTestId("confirm-version"));
+    await screen.findByText(/已生效，当前使用 v2/);
+    fireEvent.click(screen.getByTestId("nav-home"));
+    const saved = await screen.findByDisplayValue("请沿用已确认的整理流程");
+    enter(saved);
+    expect((await screen.findByTestId("task-error")).textContent).toContain("重新选择");
+    expect(create).not.toHaveBeenCalled();
+    expect(opener().textContent).toContain("版本已变");
+    expect(opener().textContent).toContain("v1");
+    fireEvent.click(opener());
+    expect(screen.getByText("个人 · 2").closest("button")?.getAttribute("aria-pressed")).toBe("false");
+    fireEvent.click(screen.getByText("个人 · 2"));
+    expect(opener().textContent).toContain("v2");
+    fireEvent.click(screen.getByText("本机模型"));
+    enter(saved);
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      skill_id: upgraded.skill_id, skill_pin: upgraded.activation_id, skill_digest: upgraded.digest, model_port: 18001,
+    })));
+  });
+
+  it("移出项目范围会取消原选择，回到原项目也不自动恢复旧回执", async () => {
+    catalog = [builtin, {...personal, project: "月湖", activation_id: "lake"}];
+    const input = await home();
+    project("月湖");
+    fireEvent.click(opener());
+    fireEvent.click(screen.getByText("个人 · 1"));
+    expect(opener().textContent).toContain("v1");
+    project("新城");
+    expect(opener().textContent).toBe("本地技能");
+    project("月湖");
+    expect(opener().textContent).toBe("本地技能");
+    type(input, "普通待办");
+    enter(input);
+    await screen.findByTestId("task-error");
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({skill_id: ""}));
+    expect(create.mock.calls[0][0].skill_pin).toBeFalsy();
+    expect(create.mock.calls[0][0].skill_digest).toBeFalsy();
+  });
+
+  it("试用样例保留当时的回执，同版本重新生效也不能自动换用或再填样例", async () => {
+    catalog = [personal];
+    await home();
+    fireEvent.click(screen.getByLabelText("试用样例"));
+    fireEvent.click(screen.getByText("项目周报"));
+    const saved = await screen.findByDisplayValue("整理项目周报");
+    catalog = [{...personal, activation_id: "new-receipt"}];
+    await act(async () => { fireEvent.focus(window); });
+    enter(saved);
+    expect((await screen.findByTestId("task-error")).textContent).toContain("重新选择");
+    expect(create).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByLabelText("试用样例"));
+    fireEvent.click(screen.getByText("项目周报"));
+    expect(vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "sample_attachments")).toHaveLength(1);
+    fireEvent.click(opener());
+    fireEvent.click(screen.getByText("自动匹配"));
+    enter(saved);
+    await waitFor(() => expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      skill_id: personal.skill_id, skill_pin: "new-receipt", skill_digest: personal.digest,
+    })));
+  });
+
+  it("样例读取期间换版时不覆盖草稿，提示核对后重选", async () => {
+    catalog = [personal];
+    let finish!: () => void;
+    const pending = new Promise<never[]>(resolve => { finish = () => resolve([]); });
+    const previous = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async (cmd, args) =>
+      cmd === "sample_attachments" ? pending : previous(cmd, args));
+    const input = await home();
+    type(input, "先保留我写的任务");
+    fireEvent.click(screen.getByLabelText("试用样例"));
+    fireEvent.click(screen.getByText("项目周报"));
+    catalog = [upgraded];
+    await act(async () => { fireEvent.focus(window); });
+    await act(async () => finish());
+    expect((input as HTMLTextAreaElement).value).toBe("先保留我写的任务");
+    expect(screen.queryByTestId("task-error")?.textContent).toContain("重新选择样例");
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it.each([false, true])("不等菜单排序，立即回车使用被点名的个人技能，模型开关 %s", async useModel => {
     const input = await home();
     if (useModel) fireEvent.click(screen.getByText("本机模型"));
@@ -179,7 +275,8 @@ describe("工作台技能匹配与提交", () => {
     await home();
     fireEvent.click(screen.getByTestId("nav-skills"));
     fireEvent.click(await screen.findByTestId("use-" + second.skill_id));
-    expect(opener().textContent).toBe(second.name);
+    expect(opener().textContent).toContain(second.name);
+    expect(opener().textContent).toContain("v" + second.version);
     fireEvent.click(opener());
     fireEvent.keyDown(document, {key: "Escape"});
     expect(opener().getAttribute("aria-expanded")).toBe("false");

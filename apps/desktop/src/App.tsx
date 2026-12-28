@@ -2,7 +2,7 @@ import {useState,useEffect,useLayoutEffect,useCallback,useMemo,useRef} from "rea
 import {listen} from "@tauri-apps/api/event";
 import Sidebar,{type ViewId} from "./components/Sidebar";
 import {Icon} from "./components/Icon";
-import {selectSkill} from "./lib/skillSelection";
+import {selectSkill,withSkill} from "./lib/skillSelection";
 import TodayBoard from "./components/TodayBoard";
 import HomeView,{PaperWaves} from "./views/HomeView";
 import SkillsView from "./views/SkillsView";
@@ -161,7 +161,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
      setMessage("PDF 当前只保留文件信息，无法从中提取办公内容。请使用表格、普通文档或现场图片。");return;
    }
    const id=newId();
-   const payload={...d,title,skill_id:skill?.skill_id??""};
+   const payload=withSkill({...d,title},skill);
    setSubmitBusy(true);single.current=true;setMessage("");
    const timer=setTimeout(()=>{if(live.current)void refresh();},500);
    try{
@@ -181,7 +181,10 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  function onNew(project:string,skillId?:string){
     const d=draftRef.current;
     const keep=active.some(s=>s.skill_id===d.skill_id&&inProject(s,project));
-    change({...d,options:{...d.options,project},skill_id:skillId??(keep?d.skill_id:"")});navigate("home");
+    const selected=skillId?active.find(s=>s.skill_id===skillId&&inProject(s,project)):undefined;
+    if(skillId&&!selected){setError("该技能已变化，请重新选择来源和版本。");return;}
+    const next=skillId||!keep?withSkill(d,selected):d;
+    change({...next,options:{...d.options,project}});navigate("home");
  }
  function changePort(p:number|null){
     setPort(p);

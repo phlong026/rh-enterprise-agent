@@ -19,6 +19,21 @@ export function visibleSkills(skills: readonly TrialSkill[], project: string) {
   return skills.filter(s => s.state === "active" && inProject(s, project));
 }
 
+export function skillPin(skill: TrialSkill): string | undefined {
+  return skill.activation_id || skill.digest || undefined;
+}
+
+/** 仅在主动选用、填入样例或提交已核对的匹配结果时调用，刷新目录不能改写草稿。 */
+export function withSkill(d: Draft, skill: TrialSkill | undefined): Draft {
+  return {
+    ...d,
+    skill_id: skill?.skill_id ?? "",
+    skill_pin: skill && skillPin(skill),
+    skill_version: skill?.version,
+    skill_digest: skill?.digest,
+  };
+}
+
 type Candidate = TrialSkillMatch["candidates"][number];
 export function currentScores(visible: readonly TrialSkill[], match?: TrialSkillMatch) {
   const scores = new Map<string, Candidate>();
@@ -51,7 +66,14 @@ export function selectSkill(skills: readonly TrialSkill[], d: Draft, match?: Tri
   const visible = visibleSkills(skills, d.options.project);
   if (d.skill_id) {
     const skill = visible.find(s => s.skill_id === d.skill_id);
-    return skill ? {skill} : {error: unavailable};
+    if (!skill) return {error: unavailable};
+    if (d.skill_version && d.skill_version !== skill.version) {
+      return {displayName: "版本已变", error: `原选 v${d.skill_version}，当前为 v${skill.version}。请重新选择技能。`};
+    }
+    if (d.skill_pin !== skillPin(skill) || (d.skill_digest !== undefined && d.skill_digest !== skill.digest)) {
+      return {displayName: "生效信息已变", error: "技能内容或生效回执已变化，请重新选择技能。"};
+    }
+    return {skill};
   }
 
   const names = namedSkills(skills, d.title);
