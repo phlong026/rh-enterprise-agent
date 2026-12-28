@@ -127,6 +127,7 @@ pub fn run() {
             library::save_project_memory,
             library::remove_project_memory,
             skill_runtime::list_trial_skills,
+            skill_runtime::body::read_trial_skill_body,
             skill_runtime::trial_skill_scan_health,
             skill_runtime::inspect_trial_skill,
             skill_runtime::inspect_trial_skill_folder,

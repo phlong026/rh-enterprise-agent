@@ -26,7 +26,7 @@ pub(super) fn decode(payload: &str) -> Result<Vec<u8>, String> {
     Ok(raw)
 }
 
-fn entries(filename: &str, bytes: &[u8]) -> Result<(Vec<PackEntry>, bool), String> {
+pub(super) fn entries(filename: &str, bytes: &[u8]) -> Result<(Vec<PackEntry>, bool), String> {
     skillpack::portable_segment(filename)?;
     if bytes.is_empty() || bytes.len() > MAX_UPLOAD {
         return Err("请选择非空且不超过 16 MiB 的技能文件".into());

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+pub(crate) mod body;
 mod folder;
 mod inspection;
 #[cfg(test)]
@@ -146,7 +147,10 @@ pub async fn install_trial_skill_folder(
     ticket: String,
     digest: String,
 ) -> Result<Vec<TrialSkill>, String> {
-    on_worker(app, move |root| folder::confirm(root, &scope, &ticket, &digest)).await
+    on_worker(app, move |root| {
+        folder::confirm(root, &scope, &ticket, &digest)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -360,11 +364,7 @@ fn disable(root: &Path, id: &str, digest: &str) -> Result<Vec<TrialSkill>, Strin
     disable_in_catalog(Catalog::open(root)?, id, digest)
 }
 
-fn disable_in_catalog(
-    mut db: Catalog,
-    id: &str,
-    digest: &str,
-) -> Result<Vec<TrialSkill>, String> {
+fn disable_in_catalog(mut db: Catalog, id: &str, digest: &str) -> Result<Vec<TrialSkill>, String> {
     let i = db.locate(id, digest)?;
     managed::ensure_optional(&db.items[i], db.policy.as_ref())?;
     if db.items[i].state != "active" {

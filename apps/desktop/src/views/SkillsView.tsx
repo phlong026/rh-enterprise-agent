@@ -7,6 +7,7 @@ import {
   type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
 import "./SkillsView.css";
+import SkillBodyReader from "./SkillsViewBody";
 
 type Props = {
   onUse?: (skillId: string) => void;
@@ -132,17 +133,21 @@ function newer(a: string, b: string) {
 
 type CardProps = {
   versions: TrialSkill[];
+  scope?: string;
   busy: boolean;
   onUse?: Props["onUse"];
   onReview: (review: Review) => void;
   mutate: (operation: () => Promise<TrialSkill[]>, success: string) => void;
 };
 
-function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
+function SkillCard({ versions, scope, busy, onUse, onReview, mutate }: CardProps) {
   const current = versions.find((v) => v.state === "active") ?? versions.find((v) => v.state === "disabled");
   const row = current ?? versions[0];
   const id = row.skill_id;
   const pinText = row.pinned ? "取消固定" : "固定";
+  const reader = (item: TrialSkill) => scope && !busy &&
+    <SkillBodyReader key={JSON.stringify([scope, item.source, item.skill_id, item.version, item.digest, item.activation_id, item.state])}
+      row={item} scope={scope} />;
   const enable = (item: TrialSkill) => mutate(() => activateTrialSkill(item), "技能已生效，可在新任务中选用");
   return <li className="skill-card" data-testid={"skill-" + id}>
     <div className="skill-card-head">
@@ -171,6 +176,7 @@ function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
       {row.state === "quarantined" && <button disabled={busy} onClick={() => onReview({ item: row, current })}>重新核验</button>}
     </div>
     {row.reason && <p className="skill-warning">{row.reason}</p>}
+    {reader(row)}
     <details className="skill-details"><summary>权限与版本详情</summary><Meta row={row} /></details>
     {versions.filter((v) => v !== row).map((v) => {
       const rollback = !!current && newer(current.version, v.version);
@@ -183,6 +189,7 @@ function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
           </button>
         </div>
         {v.reason && <p className="skill-warning">{v.reason}</p>}
+        {reader(v)}
       </div>;
     })}
   </li>;
@@ -428,7 +435,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       </div>
     </section>}
     <ul data-testid="skill-list" className="skill-grid">
-      {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy}
+      {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy || loading} scope={folderScope}
         onUse={onUse} onReview={setReview} mutate={mutate} />)}
       {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
         ? "当前分组没有匹配的技能" : isolated ? "没有与介质授权匹配的企业技能，请联系管理员核对。" : tab === "personal"

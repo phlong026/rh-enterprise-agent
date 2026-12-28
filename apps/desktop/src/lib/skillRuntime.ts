@@ -103,6 +103,19 @@ export function readSkillFile(file: File): Promise<SkillUpload> {
 }
 
 export const listTrialSkills = () => invoke<TrialSkill[]>("list_trial_skills");
+
+export type TrialSkillBody = {
+  format: "markdown" | "builtin";
+  text: string;
+  valid_until: number | null;
+};
+
+export function readTrialSkillBody(scope: string, item: TrialSkill) {
+  const { skill_id, source, version, digest, state } = item;
+  return invoke<TrialSkillBody>("read_trial_skill_body", {
+    scope, selection: { skill_id, source, version, digest, state },
+  });
+}
 export interface ScanHealth {
   ready: boolean;
   engine: string;
