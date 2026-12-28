@@ -1,0 +1,289 @@
+//! 只解析固定声明。正文和参考资料均不进入任务参数，不能扩展工具或下载依赖。
+use std::collections::BTreeMap;
+
+use base64::{Engine, engine::general_purpose::STANDARD};
+
+use super::{ResolvedSkill, TrialSkill};
+use crate::{
+    crypto::sha256_hex,
+    skillpack::{self, EntryKind, MAX_TEMPLATE_BYTES, PackEntry},
+};
+
+pub(super) const MAX_UPLOAD: usize = 16 * 1024 * 1024;
+const MAX_MANIFEST: usize = 64 * 1024;
+pub(super) const KINDS: [&str; 3] = ["weekly", "recon", "minutes"];
+
+pub(super) fn decode(payload: &str) -> Result<Vec<u8>, String> {
+    if payload.len() > MAX_UPLOAD.div_ceil(3) * 4 {
+        return Err("导入文件不能超过 16 MiB".into());
+    }
+    let raw = STANDARD
+        .decode(payload)
+        .map_err(|_| "技能文件读取失败，请重新选择")?;
+    if raw.is_empty() || raw.len() > MAX_UPLOAD {
+        return Err("请选择非空且不超过 16 MiB 的技能文件".into());
+    }
+    Ok(raw)
+}
+
+fn entries(filename: &str, bytes: &[u8]) -> Result<(Vec<PackEntry>, bool), String> {
+    skillpack::portable_segment(filename)?;
+    if bytes.is_empty() || bytes.len() > MAX_UPLOAD {
+        return Err("请选择非空且不超过 16 MiB 的技能文件".into());
+    }
+    if filename.eq_ignore_ascii_case("SKILL.md") {
+        return Ok((
+            vec![PackEntry {
+                path: "SKILL.md".into(),
+                kind: EntryKind::File(bytes.into()),
+            }],
+            false,
+        ));
+    }
+    if !filename.to_ascii_lowercase().ends_with(".zip") {
+        return Err("需适配，请导入 ZIP 或独立的 SKILL.md".into());
+    }
+    let mut files =
+        skillpack::extract_zip_entries(bytes, MAX_TEMPLATE_BYTES).map_err(|e| e.to_string())?;
+    // 支持 Finder / Explorer 将整个目录压成一个 ZIP。解开最多一层前缀。
+    if !files.iter().any(|entry| entry.path == "SKILL.md") {
+        let folder = files
+            .first()
+            .and_then(|item| item.path.split_once('/'))
+            .map(|(name, _)| format!("{name}/"))
+            .ok_or("缺少根目录 SKILL.md")?;
+        for item in &mut files {
+            item.path = item
+                .path
+                .strip_prefix(&folder)
+                .ok_or("ZIP 必须只含一个技能目录")?
+                .into();
+        }
+    }
+    Ok((files, true))
+}
+
+fn safe_text(text: &str) -> Result<(), String> {
+    if text.chars().any(|c| {
+        (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+            || matches!(c, '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+    }) {
+        return Err("禁止控制字符或隐藏文字方向".into());
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "http:",
+        "https:",
+        "ftp:",
+        "file:",
+        "javascript:",
+        "data:",
+        "<script",
+        "<iframe",
+        "](//",
+        "://",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        return Err("禁止联网、活动内容和外部资源，请改用包内纯文本".into());
+    }
+    Ok(())
+}
+
+fn read_text(item: &PackEntry) -> Result<&str, String> {
+    let EntryKind::File(bytes) = &item.kind else {
+        return Err("禁止包内链接".into());
+    };
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| format!("需适配，{} 不是 UTF-8 文本", item.path))?;
+    safe_text(text)?;
+    Ok(text)
+}
+
+fn frontmatter(text: &str) -> Result<BTreeMap<&str, &str>, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some("---") {
+        return Err("需适配，SKILL.md 顶部应有以 --- 包围的声明".into());
+    }
+    let mut fields = BTreeMap::new();
+    for line in lines {
+        if line.trim() == "---" {
+            return Ok(fields);
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (key, value) = line
+            .split_once(':')
+            .ok_or("需适配，请按每行一个字段填写声明")?;
+        let key = key.trim();
+        let raw = value.trim();
+        let value = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(raw)
+            .trim();
+        match key {
+            "name" | "description" | "id" | "version" | "kind" | "source" | "license"
+            | "requires" | "template" | "note" | "title" => {}
+            "tools" | "allowed-tools" | "scripts" | "script" | "command" | "shell" | "url"
+            | "network" | "hooks" | "permissions" => {
+                return Err(format!("禁止声明 {key}，只可使用本机内置的办公动作"));
+            }
+            _ => {
+                return Err(format!(
+                    "需适配，无法识别声明字段 {}",
+                    key.chars().take(40).collect::<String>()
+                ));
+            }
+        }
+        let limit = match key {
+            "name" | "id" => 64,
+            "title" => 80,
+            "note" => 500,
+            _ => 240,
+        };
+        if value.is_empty() || value.chars().count() > limit {
+            return Err(format!("需适配，{key} 需填写 1 至 {limit} 个字符"));
+        }
+        if fields.insert(key, value).is_some() {
+            return Err(format!("重复声明 {key}"));
+        }
+    }
+    Err("需适配，缺少声明结束行 ---".into())
+}
+
+fn supported_resource(item: &PackEntry) -> Result<(), String> {
+    let name = &item.path;
+    if name.len() > 512 {
+        return Err("资源路径过长".into());
+    }
+    let Some((dir, _)) = name.split_once('/') else {
+        return Err(format!("禁止未知文件 {name}"));
+    };
+    if !matches!(dir, "references" | "assets" | "templates") {
+        return Err(format!("禁止脚本或未批准的目录 {name}"));
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "txt" | "md") {
+        return Err(format!(
+            "禁止可执行文件或未批准的资源 {name}，试用版仅接受 .txt 和 .md"
+        ));
+    }
+    read_text(item)?;
+    Ok(())
+}
+
+fn valid_version(value: &str) -> bool {
+    value.split('.').count() == 3
+        && value.split('.').all(|part| {
+            part.bytes().all(|c| c.is_ascii_digit())
+                && part.parse::<u32>().is_ok()
+                && (part == "0" || !part.starts_with('0'))
+        })
+}
+
+pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialSkill, String> {
+    let (entries, is_zip) = entries(filename, bytes)?;
+    let manifest = entries
+        .iter()
+        .find(|e| e.path == "SKILL.md")
+        .ok_or("缺少 SKILL.md")?;
+    if !matches!(&manifest.kind, EntryKind::File(b) if b.len()<=MAX_MANIFEST) {
+        return Err("SKILL.md 不得超过 64 KiB".into());
+    }
+    let fields = frontmatter(read_text(manifest)?)?;
+    let plan = skillpack::validate(&entries, MAX_TEMPLATE_BYTES).map_err(|e| e.to_string())?;
+    let field = |key: &str| fields.get(key).copied().unwrap_or_default();
+    if field("name") != plan.name
+        || field("version") != plan.version
+        || !valid_version(&plan.version)
+    {
+        return Err("需适配，声明中须含 name 和三段数字版本 version，例如 1.0.0".into());
+    }
+    if fields.contains_key("source") && field("source") != source {
+        return Err("来源不符，个人导入不能声明内置或企业身份".into());
+    }
+    let kind = field("kind");
+    if !KINDS.contains(&kind) {
+        return Err("需适配，kind 仅支持 weekly、recon 和 minutes".into());
+    }
+    let id = field("id");
+    if !id.is_empty()
+        && !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err("需适配，id 只允许英文字母、数字、下划线与短横线".into());
+    }
+    let skill_id = match source {
+        "personal" => {
+            let key = if id.is_empty() {
+                format!("name:{}", plan.name)
+            } else {
+                format!("id:{id}")
+            };
+            format!("personal-{}", &sha256_hex(key.as_bytes())[..32])
+        }
+        "enterprise" if field("source") == "enterprise" && id == format!("s-{kind}") => {
+            id.to_owned()
+        }
+        _ => return Err("来源或技能标识不符合授权".into()),
+    };
+    if field("license").is_empty() {
+        return Err("需适配，请在 license 中声明自用许可或企业授权".into());
+    }
+    if !matches!(field("requires"), "" | "office") {
+        return Err(format!(
+            "缺少依赖 {}，不自动下载或执行外部程序",
+            field("requires")
+        ));
+    }
+    for entry in entries.iter().filter(|e| e.path != "SKILL.md") {
+        supported_resource(entry)?;
+    }
+    let template = field("template");
+    let note = if template.is_empty() {
+        field("note")
+    } else {
+        if !template.starts_with("templates/") || !field("note").is_empty() {
+            return Err(
+                "需适配，template 必须指向 templates/ 内的文本，且不能同时声明 note".into(),
+            );
+        }
+        let entry = entries
+            .iter()
+            .find(|e| e.path == template)
+            .ok_or("缺少声明中的备注模板")?;
+        let text = read_text(entry)?.trim();
+        if text.is_empty() || text.chars().count() > 500 {
+            return Err("备注模板需包含 1 至 500 个字符".into());
+        }
+        text
+    };
+    Ok(TrialSkill {
+        skill: ResolvedSkill {
+            skill_id,
+            name: plan.name,
+            version: plan.version,
+            digest: plan.digest,
+            kind: kind.into(),
+            title: field("title").into(),
+            note: note.into(),
+            activation_id: String::new(),
+        },
+        source: source.into(),
+        description: field("description").into(),
+        license: field("license").into(),
+        files: plan.files,
+        is_zip,
+        state: "installed".into(),
+        mandatory: false,
+        pinned: false,
+        receipt: None,
+        reason: String::new(),
+        pending: None,
+        proof: None,
+    })
+}

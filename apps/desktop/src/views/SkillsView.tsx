@@ -1,192 +1,317 @@
-// 本地技能中心（图 03，R08 / T08）：
-// 企业技能 / 我的技能 两个分组 + 搜索同名技能（来源徽标区分）。
-// 企业强制技能不可停用（按钮禁用并说明原因）；未就绪版本不可选择（AC08A/B）。
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  requestSkillActivation,
-  searchSkills,
-  setSkillEnabled,
-  type SkillRow,
-  type SkillSource,
-  type SkillState,
-} from "../lib/bridge";
+  activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
+  listTrialSkills, pinTrialSkill, readSkillFile, syncEnterpriseSkills,
+  type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState,
+} from "../lib/skillRuntime";
+import "./SkillsView.css";
 
-const TABS: { id: "enterprise" | "personal"; label: string; sources: SkillSource[] }[] = [
-  { id: "enterprise", label: "企业技能", sources: ["builtin", "enterprise"] },
-  { id: "personal", label: "我的技能", sources: ["personal"] },
-];
-
-const SOURCE_LABEL: Record<SkillSource, string> = {
-  builtin: "内置",
-  enterprise: "企业",
-  personal: "个人",
+type Props = {
+  onUse?: (skillId: string) => void;
+  onChange?: (rows: TrialSkill[]) => void;
+  managed?: boolean;
 };
-
-const STATE_LABEL: Record<SkillState, string> = {
-  installed: "已安装",
-  pending_activation: "待生效",
-  usable: "可使用",
-  quarantined: "已隔离",
-  disabled: "已停用",
+type InventoryLine = { filename: string; verdict: string; detail: string };
+type Review = {
+  item: TrialSkill;
+  current: TrialSkill | undefined;
+  upload?: SkillUpload;
+  duplicate?: boolean;
+  rollback?: boolean;
 };
+const sourceNames = { builtin: "内置", enterprise: "企业", personal: "个人" };
+const stateNames: Record<TrialSkillState, string> = {
+  active: "可使用", installed: "已安装", standby: "历史版本", disabled: "已停用",
+  pending_activation: "待生效", quarantined: "已隔离",
+};
+const actions = { weekly: "生成项目周报", recon: "核对流水与台账", minutes: "整理会议纪要" };
 
-function stateBadgeClass(state: SkillState): string {
-  switch (state) {
-    case "usable":
-      return "bg-emerald-100 text-emerald-700";
-    case "pending_activation":
-      return "bg-amber-100 text-amber-700";
-    case "quarantined":
-      return "bg-red-100 text-red-700";
-    case "disabled":
-      return "bg-slate-200 text-slate-500";
-    default:
-      return "bg-sky-100 text-sky-700";
-  }
+function Glyph({ icon }: { icon: SkillKind | "pin" | "search" | "add" }) {
+  const content = {
+    weekly: <><rect x="3" y="4" width="18" height="12" rx="1.5" /><path d="M12 16v5m-4 0 4-5 4 5M12 2v2" /></>,
+    recon: <><rect x="5" y="2.5" width="14" height="19" rx="2" /><path d="M8.5 6.5h7M8.5 11h.3m3 0h.3m3 0h.3m-6.9 3.5h.3m3 0h.3m3 0h.3m-6.9 3.5h.3m3 0h.3m3 0h.3" /></>,
+    minutes: <><rect x="9" y="2" width="6" height="13" rx="3" /><path d="M5.5 10a6.5 8 0 0 0 13 0M12 18v4m-4 0h8" /></>,
+    pin: <path d="m14 3 7 7-2 2-1.5-.5-4.2 4.2.2 3.1-1.3 1.3-8.3-8.3 1.3-1.3 3.1.2 4.2-4.2L12 5ZM8 16l-5 5" />,
+    search: <><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5" /></>,
+    add: <path d="M12 4v16M4 12h16" />,
+  };
+  return <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{content[icon]}</svg>;
 }
 
-function SkillsView() {
+function Meta({ row, before }: { row: TrialSkill; before?: TrialSkill }) {
+  const removed = before?.files.filter(([name]) => !row.files.some(([n]) => n === name)) ?? [];
+  return <div className="skill-meta">
+    <dl>
+      <dt>来源与许可</dt><dd>{sourceNames[row.source]} · {row.license}</dd>
+      <dt>本机动作</dt><dd>{actions[row.kind]} · 内置办公处理器</dd>
+      <dt>可读范围</dt><dd>本次任务选定的文件和技能包内文本</dd>
+      {row.title && <><dt>成果标题</dt><dd>{row.title}</dd></>}
+      {row.note && <><dt>附加备注</dt><dd className="skill-note">{row.note}</dd></>}
+      <dt>整包摘要</dt><dd><code>{row.digest}</code></dd>
+      {row.receipt && <>
+        <dt>装载回执</dt><dd>{row.receipt.executor} · {new Date(row.receipt.loaded_at).toLocaleString("zh-CN")}<br /><code>{row.receipt.request_id}</code></dd>
+      </>}
+    </dl>
+    {row.files.length > 0 && <details open={!!before}>
+      <summary>资源清单 · {row.files.length} 个文件</summary>
+      <ul>
+        {row.files.map(([name, size]) => {
+          const prior = before?.files.find(([n]) => n === name);
+          return <li key={name}>{name} · {size.toLocaleString("zh-CN")} 字节
+            {before && (!prior ? " · 新增" : prior[1] !== size ? " · 大小变化" : "")}
+          </li>;
+        })}
+        {removed.map(([name]) => <li key={name}>{name} · 移除</li>)}
+      </ul>
+    </details>}
+  </div>;
+}
+
+function newer(a: string, b: string) {
+  const parts = b.split(".").map(Number);
+  for (const [i, n] of a.split(".").map(Number).entries()) {
+    if (n !== parts[i]) return n > parts[i];
+  }
+  return false;
+}
+
+type CardProps = {
+  versions: TrialSkill[];
+  busy: boolean;
+  onUse?: Props["onUse"];
+  onReview: (review: Review) => void;
+  mutate: (operation: () => Promise<TrialSkill[]>, success: string) => void;
+};
+
+function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
+  const current = versions.find((v) => v.state === "active") ?? versions.find((v) => v.state === "disabled");
+  const row = current ?? versions[0];
+  const id = row.skill_id;
+  const pinText = row.pinned ? "取消固定" : "固定";
+  const enable = (item: TrialSkill) => mutate(() => activateTrialSkill(item), "技能已生效，可在新任务中选用");
+  return <li className="skill-card" data-testid={"skill-" + id}>
+    <div className="skill-card-head">
+      <span className="skill-glyph"><Glyph icon={row.kind} /></span>
+      <div className="skill-label">
+        <h2>{row.name}</h2>
+        <p>{row.description || actions[row.kind]}</p>
+      </div>
+      <button type="button" className="skill-pin" data-testid={"pin-" + id} disabled={busy}
+        aria-pressed={row.pinned} aria-label={pinText + row.name} title={pinText}
+        onClick={() => mutate(() => pinTrialSkill(row), row.pinned ? "已取消固定" : "已固定到列表前面")}>
+        <Glyph icon="pin" />
+      </button>
+    </div>
+    <div className="skill-line">
+      <span>{sourceNames[row.source]} · v{row.version}</span>
+      <span data-testid={"state-" + id} className={"skill-state is-" + row.state}>{stateNames[row.state]}</span>
+      {row.state === "active" && onUse && <button disabled={busy} className="skill-link" data-testid={"use-" + id}
+        onClick={() => onUse(id)}>选用</button>}
+      {row.state === "active" && <button data-testid={"toggle-" + id} disabled={busy || row.mandatory}
+        title={row.mandatory ? "企业强制技能不可停用，请联系管理员" : undefined}
+        onClick={() => mutate(() => disableTrialSkill(row), "技能已停用，原装载回执已撤销")}>停用</button>}
+      {row.state === "disabled" && <button disabled={busy} data-testid={"toggle-" + id} onClick={() => enable(row)}>启用</button>}
+      {row.state === "installed" && <button disabled={busy} className="skill-link" data-testid={"activate-" + id}
+        onClick={() => enable(row)}>申请生效</button>}
+      {row.state === "quarantined" && <button disabled={busy} onClick={() => onReview({ item: row, current })}>重新核验</button>}
+    </div>
+    {row.reason && <p className="skill-warning">{row.reason}</p>}
+    <details className="skill-details"><summary>权限与版本详情</summary><Meta row={row} /></details>
+    {versions.filter((v) => v !== row).map((v) => {
+      const rollback = !!current && newer(current.version, v.version);
+      return <div className="skill-history" key={v.digest}>
+        <div className="skill-line">
+          <span>v{v.version} · {stateNames[v.state]}</span>
+          <button disabled={busy || v.state === "pending_activation"} className="skill-link"
+            onClick={() => onReview({ item: v, current, rollback })}>
+            {rollback ? "回退到" : current ? "升级到" : "启用"} {v.version}
+          </button>
+        </div>
+        {v.reason && <p className="skill-warning">{v.reason}</p>}
+      </div>;
+    })}
+  </li>;
+}
+
+export default function SkillsView({ onUse, onChange, managed = false }: Props) {
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
-  // 保存完整目录，渲染时按当前 tab 与 query 过滤（修复 PR#8 / PR#11 三条 P2）
-  const [allSkills, setAllSkills] = useState<SkillRow[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [rows, setRows] = useState<TrialSkill[]>([]);
   const [busy, setBusy] = useState(false);
-  const reqGenRef = useRef(0);
-
-  const sources: SkillSource[] = TABS.find((t) => t.id === tab)!.sources;
-
-  async function reload() {
-    const gen = ++reqGenRef.current;
-    setError(null);
-    try {
-      const all = await searchSkills(null, "");
-      if (gen !== reqGenRef.current) return;
-      setAllSkills(all);
-    } catch (err) {
-      if (gen !== reqGenRef.current) return;
-      setError(String(err));
-    }
-  }
+  const [loading, setLoading] = useState(true);
+  const [inventory, setInventory] = useState<InventoryLine[]>([]);
+  const inventoryInput = useRef<HTMLInputElement>(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const generation = useRef(0);
+  const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
-    void reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab]);
+    const request = ++generation.current;
+    setLoading(true);
+    listTrialSkills().then((all) => {
+      if (request === generation.current) setRows(all);
+    }).catch((err) => {
+      if (request === generation.current) {
+        setRows([]);
+        setError(String(err));
+      }
+    }).finally(() => { if (request === generation.current) setLoading(false); });
+    return () => { generation.current++; };
+  }, [managed, refresh]);
 
-  async function withBusy(fn: () => Promise<SkillRow[]>) {
+  async function perform(task: () => Promise<void>) {
     if (busy) return;
-    const gen = ++reqGenRef.current;
     setBusy(true);
-    setError(null);
+    setNotice("");
+    setError("");
+    generation.current++;
+    setLoading(false);
     try {
-      const all = await fn();
-      if (gen !== reqGenRef.current) return;
-      setAllSkills(all);
+      await task();
     } catch (err) {
-      if (gen !== reqGenRef.current) return;
       setError(String(err));
-      await reload();
+      setReview(null);
+      setRefresh((n) => n + 1);
     } finally {
-      if (gen === reqGenRef.current) setBusy(false);
+      setBusy(false);
     }
   }
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return allSkills
-      .filter((s) => sources.includes(s.source))
-      .filter((s) => q === "" || s.name.toLowerCase().includes(q));
-  }, [allSkills, sources, query]);
+  function mutate(operation: () => Promise<TrialSkill[]>, success: string) {
+    void perform(async () => {
+      const all = await operation();
+      setRows(all);
+      setReview(null);
+      setNotice(success);
+      onChange?.(all);
+    });
+  }
 
-  return (
-    <div className="flex w-full max-w-2xl flex-col items-center pt-16">
-      <h1 data-testid="view-title" className="text-2xl font-semibold">本地技能</h1>
+  function select(file: File) {
+    void perform(async () => {
+      setReview(null);
+      const upload = await readSkillFile(file);
+      const { item, current_version, duplicate } = await inspectTrialSkill(upload);
+      const current = rows.find((r) => r.skill_id === item.skill_id && r.version === current_version);
+      setReview({ item, upload, current, duplicate });
+    });
+  }
 
-      <div className="mt-4 flex items-center gap-2">
-        {TABS.map((t) => (
-          <button
-            key={t.id}
-            data-testid={`tab-${t.id}`}
-            className={
-              "rounded-full px-4 py-1.5 text-sm " +
-              (tab === t.id ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600")
-            }
-            onClick={() => setTab(t.id)}
-          >
-            {t.label}
-          </button>
-        ))}
-        <input
-          data-testid="skill-search"
-          className="ml-4 w-52 rounded-xl border border-slate-200 px-3 py-1.5 text-sm outline-none"
-          placeholder="搜索技能"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-        />
-      </div>
+  function inspectBatch(files: File[]) {
+    void perform(async () => {
+      setInventory([]);
+      setReview(null);
+      if (files.length > 30) throw new Error("每次最多盘点 30 个技能包");
+      const results: InventoryLine[] = [];
+      for (const file of files) {
+        try {
+          const { item, duplicate } = await inspectTrialSkill(await readSkillFile(file));
+          const detail = [item.name, "v" + item.version, actions[item.kind], item.license, item.files.length + " 个文件"].join(" · ");
+          results.push({ filename: file.name, verdict: duplicate ? "已安装" : "可安装", detail });
+        } catch (err) {
+          const detail = String(err);
+          const adapt = ["适配", "依赖", "缺少", "请选择"].some((v) => detail.includes(v));
+          results.push({ filename: file.name, verdict: adapt ? "需适配" : "禁止导入", detail });
+        }
+      }
+      setInventory(results);
+    });
+  }
 
-      {error && (
-        <p data-testid="skills-error" className="mt-3 text-sm text-red-500">{error}</p>
-      )}
+  function confirm(r: Review) {
+    if (r.upload) {
+      const upload = r.upload;
+      setQuery("");
+      setTab("personal");
+      mutate(() => installTrialSkill(upload, r.item.digest), "已安装到我的技能。申请生效后才能选用。");
+    } else {
+      mutate(() => activateTrialSkill(r.item, r.rollback), "已生效，当前使用 v" + r.item.version);
+    }
+  }
 
-      <ul data-testid="skill-list" className="mt-6 grid w-full grid-cols-2 gap-3">
-        {filtered.map((s) => (
-          <li
-            key={s.skill_id}
-            data-testid={`skill-${s.skill_id}`}
-            className="rounded-2xl border border-slate-100 px-4 py-3"
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-sm font-medium text-slate-700">{s.name}</span>
-              <span
-                data-testid={`state-${s.skill_id}`}
-                className={"rounded-full px-2 py-0.5 text-[10px] " + stateBadgeClass(s.state)}
-              >
-                {STATE_LABEL[s.state]}
-              </span>
-            </div>
-            <div className="mt-1 flex items-center justify-between text-[10px] text-slate-400">
-              <span>
-                {SOURCE_LABEL[s.source]} · v{s.version}
-                {s.activation_request ? " · 回执待核" : ""}
-              </span>
-              <span className="flex gap-1">
-                {s.state === "installed" && (
-                  <button
-                    data-testid={`activate-${s.skill_id}`}
-                    className="rounded-lg bg-sky-600 px-2 py-1 text-[10px] text-white disabled:opacity-40"
-                    disabled={busy}
-                    onClick={() => void withBusy(() => requestSkillActivation(s.skill_id))}
-                  >
-                    请求生效
-                  </button>
-                )}
-                <button
-                  data-testid={`toggle-${s.skill_id}`}
-                  className="rounded-lg border border-slate-200 px-2 py-1 text-[10px] text-slate-600 disabled:opacity-40"
-                  disabled={busy || s.mandatory}
-                  title={
-                    s.mandatory
-                      ? "企业强制技能，不可停用；如有问题请联系企业管理员"
-                      : undefined
-                  }
-                  onClick={() =>
-                    void withBusy(() => setSkillEnabled(s.skill_id, s.state === "disabled"))
-                  }
-                >
-                  {s.state === "disabled" ? "启用" : "停用"}
-                </button>
-              </span>
-            </div>
-          </li>
-        ))}
-        {filtered.length === 0 && (
-          <li className="col-span-2 text-center text-xs text-slate-300">暂无技能</li>
-        )}
-      </ul>
+  const needle = query.trim().toLowerCase();
+  const groups = new Map<string, TrialSkill[]>();
+  for (const item of rows) {
+    if ((item.source === "personal") !== (tab === "personal")) continue;
+    const group = groups.get(item.skill_id) ?? [];
+    group.push(item);
+    groups.set(item.skill_id, group);
+  }
+  const visible = Array.from(groups.values()).filter((group) => group.some((s) =>
+    [s.name, s.description || actions[s.kind], s.version, sourceNames[s.source]].some((v) => v.toLowerCase().includes(needle)),
+  ));
+
+  return <section className="skills-page" aria-busy={busy || loading}>
+    <header className="skill-top">
+      <h1 data-testid="view-title">本地技能</h1>
+      <label className="skill-search"><Glyph icon="search" />
+        <input type="search" value={query} onChange={(e) => setQuery(e.target.value)}
+          data-testid="skill-search" aria-label="搜索技能" placeholder="搜索技能" />
+      </label>
+      <input hidden type="file" ref={input} accept=".zip,.md" data-testid="skill-file"
+        onChange={(e) => {
+          const file = e.currentTarget.files?.[0];
+          e.currentTarget.value = "";
+          if (file) select(file);
+        }} />
+      <button className="skill-primary" disabled={busy} onClick={() => input.current?.click()}>
+        <Glyph icon="add" />从本地导入
+      </button>
+    </header>
+    <div className="skill-tabs">
+      {(["enterprise", "personal"] as const).map((id) => <button key={id}
+        data-testid={"tab-" + id} aria-pressed={tab === id} disabled={busy}
+        onClick={() => { setTab(id); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
+        {id === "enterprise" ? "企业技能" : "我的技能"}
+      </button>)}
+      {managed && tab === "enterprise" && <button className="skill-sync" disabled={busy}
+        onClick={() => mutate(syncEnterpriseSkills, "已核对企业目录。新版本需申请生效。")}>同步企业技能</button>}
     </div>
-  );
+    {error && <div role="alert" data-testid="skills-error" className="skill-warning">
+      {error} <button disabled={busy} onClick={() => { setError(""); setRefresh((n) => n + 1); }}>刷新目录</button>
+    </div>}
+    {notice && <p role="status" className="skill-status">{notice}</p>}
+    {review && <section data-testid="skill-review" className="skill-review" aria-label="核对技能">
+      <h2>{review.item.name} · {review.current ? "v" + review.current.version + " → " : ""}v{review.item.version}</h2>
+      <p>{review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
+      <Meta row={review.item} before={review.current} />
+      <p>只读取声明的本机动作、标题和备注。不会运行脚本、访问外网或向模型发送技能参考文件。</p>
+      <div className="skill-review-actions">
+        <button disabled={busy} onClick={() => setReview(null)}>{review.duplicate ? "关闭" : "取消"}</button>
+        {!review.duplicate && <button className="skill-primary" disabled={busy} onClick={() => confirm(review)}>
+          {review.upload ? "确认安装" : review.rollback ? "确认回退" : "确认生效"}
+        </button>}
+      </div>
+    </section>}
+    <ul data-testid="skill-list" className="skill-grid">
+      {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy}
+        onUse={onUse} onReview={setReview} mutate={mutate} />)}
+      {!visible.length && !error && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
+        ? "当前分组没有匹配的技能" : tab === "personal"
+          ? "还没有个人技能。可从本地导入 ZIP 或独立的 SKILL.md。" : "当前没有可见技能，可从本地导入。"}</li>}
+    </ul>
+    {tab === "personal" && <section className="skill-inventory">
+      <input type="file" hidden multiple ref={inventoryInput} accept=".md,.zip" data-testid="skill-inventory-files"
+        onChange={(e) => {
+          const files = Array.from(e.currentTarget.files ?? []);
+          e.currentTarget.value = "";
+          if (files.length) inspectBatch(files);
+        }} />
+      <button disabled={busy} onClick={() => inventoryInput.current?.click()}>盘点现有技能包</button>
+      <p>每次最多选择 30 个包，逐个检查兼容性和依赖。只做预检，不会安装。</p>
+      {inventory.length > 0 && <ul data-testid="skill-inventory-results">
+        {inventory.map((row, i) => <li key={i}>
+          <strong>{row.filename} · {row.verdict}</strong><p>{row.detail}</p>
+        </li>)}
+      </ul>}
+    </section>}
+    <footer className="skill-help">
+      {tab === "personal" ? "只支持声明式办公技能。ZIP 或 SKILL.md 最大 16 MiB，不自动安装依赖。" :
+        managed ? "这里只显示当前岗位获准的技能。首次同步后，请核对版本并申请生效。" :
+          "当前显示随应用安装的技能。配对企业服务后可同步岗位技能。"}
+    </footer>
+  </section>;
 }
-
-export default SkillsView;

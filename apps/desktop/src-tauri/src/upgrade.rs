@@ -184,7 +184,7 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> R
 }
 
 /// 版本号比较：按数字段逐段比较（"1.10.0" > "1.2.0"）。
-fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+pub(crate) fn version_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let parse = |s: &str| -> Vec<u64> {
         s.split(['.', '-'])
             .map(|p| p.parse::<u64>().unwrap_or(0))

@@ -1,0 +1,791 @@
+//! 试用版技能中心。个人包仅声明本机办公动作和文本参数，不装载用户程序。
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
+
+mod managed;
+mod package;
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(u64::MAX, |d| d.as_millis() as u64)
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedSkillPolicy {
+    pub public_key_hex: String,
+    pub role: String,
+    pub allowed_skills: Vec<String>,
+    pub revocation_seq: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedSkill {
+    pub skill_id: String,
+    pub name: String,
+    pub version: String,
+    pub digest: String,
+    pub kind: String,
+    pub title: String,
+    pub note: String,
+    #[serde(default)]
+    pub activation_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrialSkill {
+    #[serde(flatten)]
+    skill: ResolvedSkill,
+    source: String,
+    state: String,
+    description: String,
+    license: String,
+    files: Vec<(String, u64)>,
+    mandatory: bool,
+    pinned: bool,
+    receipt: Option<LoadReceipt>,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    is_zip: bool,
+    #[serde(default)]
+    pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof: Option<managed::Proof>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LoadReceipt {
+    request_id: String,
+    executor: String,
+    digest: String,
+    skill_id: String,
+    version: String,
+    policy: String,
+    loaded_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Inspection {
+    item: TrialSkill,
+    current_version: Option<String>,
+    duplicate: bool,
+}
+
+mod catalog;
+use catalog::Catalog;
+use package::decode;
+
+const POLICY: &str = "office-data-only-v1";
+const EXECUTOR: &str = "ronghe-office-rust";
+
+async fn on_worker<T: Send + 'static>(
+    app: tauri::AppHandle,
+    work: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&crate::trial::root(&app)?))
+        .await
+        .map_err(|_| "技能操作没有完成，请刷新后重试".to_owned())?
+}
+
+#[tauri::command]
+pub async fn list_trial_skills(app: tauri::AppHandle) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, list).await
+}
+
+#[tauri::command]
+pub async fn inspect_trial_skill(
+    app: tauri::AppHandle,
+    filename: String,
+    payload: String,
+) -> Result<Inspection, String> {
+    on_worker(app, move |root| {
+        inspect(root, &filename, &decode(&payload)?)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn install_trial_skill(
+    app: tauri::AppHandle,
+    filename: String,
+    payload: String,
+    digest: String,
+) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, move |root| {
+        install(root, &filename, &decode(&payload)?, &digest)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn activate_trial_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    digest: String,
+    rollback: bool,
+) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, move |root| {
+        activate(root, &skill_id, &digest, rollback)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn disable_trial_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    digest: String,
+) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, move |root| disable(root, &skill_id, &digest)).await
+}
+
+#[tauri::command]
+pub async fn pin_trial_skill(
+    app: tauri::AppHandle,
+    skill_id: String,
+    pinned: bool,
+) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, move |root| pin(root, &skill_id, pinned)).await
+}
+
+#[tauri::command]
+pub async fn sync_enterprise_skills(app: tauri::AppHandle) -> Result<Vec<TrialSkill>, String> {
+    on_worker(app, sync).await
+}
+
+fn receipt(skill: &ResolvedSkill) -> LoadReceipt {
+    LoadReceipt {
+        request_id: skill.activation_id.clone(),
+        executor: EXECUTOR.into(),
+        digest: skill.digest.clone(),
+        skill_id: skill.skill_id.clone(),
+        version: skill.version.clone(),
+        policy: POLICY.into(),
+        loaded_at: now_ms(),
+    }
+}
+
+fn check_receipt(row: &TrialSkill) -> Result<(), String> {
+    let r = row.receipt.as_ref().ok_or("技能未取得执行器回执")?;
+    if r.request_id.is_empty()
+        || r.request_id != row.skill.activation_id
+        || r.skill_id != row.skill.skill_id
+        || r.version != row.skill.version
+        || r.digest != row.skill.digest
+        || r.policy != POLICY
+        || r.executor != EXECUTOR
+        || r.loaded_at == 0
+        || r.loaded_at > now_ms()
+        || row.pending.is_some()
+    {
+        return Err("执行器回执与版本、摘要或生效请求不符".into());
+    }
+    Ok(())
+}
+
+fn list(root: &Path) -> Result<Vec<TrialSkill>, String> {
+    Ok(Catalog::open(root)?.visible())
+}
+
+fn inspect(root: &Path, filename: &str, bytes: &[u8]) -> Result<Inspection, String> {
+    let item = package::parse("personal", filename, bytes)?;
+    let db = Catalog::open(root)?;
+    let duplicate = db.check_version(&item)?;
+    let current_version = db
+        .items
+        .iter()
+        .find(|row| row.skill.skill_id == item.skill.skill_id && row.state == "active")
+        .map(|row| row.skill.version.clone());
+    Ok(Inspection {
+        item,
+        current_version,
+        duplicate,
+    })
+}
+
+fn install(
+    root: &Path,
+    filename: &str,
+    bytes: &[u8],
+    digest: &str,
+) -> Result<Vec<TrialSkill>, String> {
+    let mut row = package::parse("personal", filename, bytes)?;
+    if row.skill.digest != digest {
+        return Err("文件与预检摘要不符，请重新选择文件".into());
+    }
+    let mut db = Catalog::open(root)?;
+    if db.check_version(&row)? {
+        return Ok(db.visible());
+    }
+    catalog::persist(root, &row, bytes)?;
+    catalog::verify(root, &row, db.policy.as_ref())?;
+    row.pinned = db
+        .items
+        .iter()
+        .any(|other| other.skill.skill_id == row.skill.skill_id && other.pinned);
+    db.items.push(row);
+    db.save()?;
+    Ok(db.visible())
+}
+
+fn pin(root: &Path, id: &str, pinned: bool) -> Result<Vec<TrialSkill>, String> {
+    let mut db = Catalog::open(root)?;
+    if !db
+        .items
+        .iter()
+        .any(|r| r.skill.skill_id == id && managed::allowed(r, db.policy.as_ref()))
+    {
+        return Err("没有可固定的获准技能".into());
+    }
+    for row in db.items.iter_mut().filter(|row| row.skill.skill_id == id) {
+        row.pinned = pinned;
+    }
+    db.save()?;
+    Ok(db.visible())
+}
+
+fn clear_receipt(row: &mut TrialSkill) {
+    row.receipt = None;
+    row.skill.activation_id.clear();
+    row.pending = None;
+}
+
+fn disable(root: &Path, id: &str, digest: &str) -> Result<Vec<TrialSkill>, String> {
+    let mut db = Catalog::open(root)?;
+    let i = db.locate(id, digest)?;
+    if db.items[i].mandatory {
+        return Err("企业强制技能不可停用".into());
+    }
+    if db.items[i].state != "active" {
+        return Err("生效版本已变化，请刷新技能列表".into());
+    }
+    for row in db.items.iter_mut().filter(|row| row.skill.skill_id == id) {
+        clear_receipt(row);
+        if row.state == "active" {
+            row.state = "disabled".into();
+        }
+    }
+    db.save()?;
+    Ok(db.visible())
+}
+
+fn quarantine(db: &mut Catalog, i: usize, reason: &str) -> Result<(), String> {
+    let row = &mut db.items[i];
+    clear_receipt(row);
+    row.state = "quarantined".into();
+    row.reason = reason.into();
+    db.save()
+}
+
+fn activate(
+    root: &Path,
+    id: &str,
+    digest: &str,
+    rollback: bool,
+) -> Result<Vec<TrialSkill>, String> {
+    let mut db = Catalog::open(root)?;
+    let i = db.locate(id, digest)?;
+    if db.items[i].state == "active" {
+        check_receipt(&db.items[i])?;
+        return Ok(db.visible());
+    }
+    let current = db
+        .items
+        .iter()
+        .find(|row| row.skill.skill_id == id && (row.state == "active" || row.state == "disabled"));
+    let downgrade = current.is_some_and(|active| {
+        crate::upgrade::version_cmp(&db.items[i].skill.version, &active.skill.version).is_lt()
+    });
+    if downgrade != rollback {
+        return Err("生效版本变化或回退未确认，请重新核对".into());
+    }
+    let request = crate::crypto::random_token("act")?;
+    db.items[i].pending = Some(request.clone());
+    db.save()?;
+    // 不向 WebView 暴露确认接口。只有本机固定动作解析器重读通过，才能签发生效回执。
+    if let Err(reason) = catalog::verify(root, &db.items[i], db.policy.as_ref()) {
+        quarantine(&mut db, i, &reason)?;
+        return Err(reason);
+    }
+    let current_policy = crate::trial::managed_skill_policy(root)?;
+    if !managed::allowed(&db.items[i], current_policy.as_ref()) {
+        return Err("技能授权已变化，请刷新目录".into());
+    }
+    for row in db.items.iter_mut().filter(|row| {
+        row.skill.skill_id == id && matches!(row.state.as_str(), "active" | "disabled")
+    }) {
+        row.state = "standby".into();
+    }
+    let row = &mut db.items[i];
+    row.skill.activation_id = request;
+    row.receipt = Some(receipt(&row.skill));
+    row.state = "active".into();
+    row.pending = None;
+    row.reason.clear();
+    check_receipt(row)?;
+    db.save()?;
+    Ok(db.visible())
+}
+
+pub fn resolve(root: &Path, skill_id: &str) -> Result<ResolvedSkill, String> {
+    resolve_inner(root, skill_id, None)
+}
+
+pub fn resolve_pinned(root: &Path, expected: &ResolvedSkill) -> Result<ResolvedSkill, String> {
+    resolve_inner(root, &expected.skill_id, Some(expected))
+}
+
+fn resolve_inner(
+    root: &Path,
+    id: &str,
+    pinned: Option<&ResolvedSkill>,
+) -> Result<ResolvedSkill, String> {
+    let mut db = Catalog::open(root)?;
+    let i = db
+        .items
+        .iter()
+        .position(|row| {
+            row.skill.skill_id == id
+                && managed::allowed(row, db.policy.as_ref())
+                && match pinned {
+                    Some(expected) => {
+                        matches!(row.state.as_str(), "active" | "standby") && &row.skill == expected
+                    }
+                    None => row.state == "active",
+                }
+        })
+        .ok_or("技能未生效、版本已撤销或未获授权，请重新选择")?;
+    let row = &db.items[i];
+    if let Err(reason) =
+        check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+    {
+        quarantine(&mut db, i, &reason)?;
+        return Err(reason);
+    }
+    let current = crate::trial::managed_skill_policy(root)?;
+    if !managed::allowed(row, current.as_ref()) {
+        return Err("技能授权已变化，已中止本次调用".into());
+    }
+    Ok(row.skill.clone())
+}
+
+fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {
+    let data = crate::trial::fetch_skill_packages(root)?;
+    let mut db = Catalog::open(root)?;
+    let policy = db.policy.as_ref().ok_or("请先配对企业服务")?;
+    if data.len() > package::KINDS.len() {
+        return Err("企业目录包含重复或未知技能".into());
+    }
+    let mut packages = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    for envelope in data {
+        let (item, bytes) = managed::verify_package(envelope, policy)?;
+        if !keys.insert(item.skill.skill_id.clone()) {
+            return Err("企业目录包含重复版本，请联系管理员".into());
+        }
+        db.check_version(&item)?;
+        packages.push((item, bytes));
+    }
+    // 只有完整目录验签通过后才更新可见性。已暂停和撤下的版本保留磁盘数据，撤销原回执。
+    for row in db.items.iter_mut().filter(|s| s.source == "enterprise") {
+        let current = packages
+            .iter()
+            .any(|(item, _)| item.skill.digest == row.skill.digest);
+        if !current || !managed::allowed(row, Some(policy)) {
+            clear_receipt(row);
+            if row.state == "active" {
+                row.state = "installed".into();
+            }
+        }
+        if let Some(proof) = &mut row.proof {
+            proof.published = current;
+        }
+    }
+    for (mut item, bytes) in packages {
+        catalog::persist(root, &item, &bytes)?;
+        catalog::verify(root, &item, Some(policy))?;
+        if let Some(row) = db
+            .items
+            .iter_mut()
+            .find(|s| s.source == "enterprise" && s.skill.digest == item.skill.digest)
+        {
+            row.proof = item.proof;
+        } else {
+            item.pinned = db
+                .items
+                .iter()
+                .any(|r| r.skill.skill_id == item.skill.skill_id && r.pinned);
+            db.items.push(item);
+        }
+    }
+    db.save()?;
+    Ok(db.visible())
+}
+
+#[tauri::command]
+pub async fn match_trial_skills(
+    app: tauri::AppHandle,
+    query: String,
+) -> Result<crate::skill_match::MatchResult, String> {
+    on_worker(app, move |root| matching(root, &query)).await
+}
+
+fn matching(root: &Path, query: &str) -> Result<crate::skill_match::MatchResult, String> {
+    use crate::skill_match::{MatchContext, SkillCandidate, match_skills};
+    let mut db = Catalog::open(root)?;
+    let mut candidates = Vec::new();
+    for i in 0..db.items.len() {
+        let row = &db.items[i];
+        if row.state != "active" || !managed::allowed(row, db.policy.as_ref()) {
+            continue;
+        }
+        if let Err(reason) =
+            check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+        {
+            quarantine(&mut db, i, &reason)?;
+            continue;
+        }
+        candidates.push(SkillCandidate {
+            skill_id: row.skill.skill_id.clone(),
+            name: row.skill.name.clone(),
+            description: row.description.clone(),
+            source: row.source.clone(),
+            version: row.skill.version.clone(),
+            state: crate::skills::STATE_USABLE.into(),
+            owner: "current".into(),
+            required_role: None,
+            projects: vec![],
+            mandatory: row.mandatory,
+        });
+    }
+    let ctx = MatchContext {
+        subject: "current".into(),
+        role: db
+            .policy
+            .as_ref()
+            .map(|p| p.role.clone())
+            .unwrap_or_default(),
+        project: String::new(),
+        query: query.chars().take(512).collect(),
+        revoked: vec![],
+    };
+    Ok(match_skills(&candidates, &ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+    use zip::write::SimpleFileOptions;
+
+    fn pack(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (path, bytes) in files {
+            z.start_file(*path, SimpleFileOptions::default()).unwrap();
+            z.write_all(bytes).unwrap();
+        }
+        z.finish().unwrap().into_inner()
+    }
+
+    fn md(version: &str, extra: &str) -> String {
+        format!(
+            "---\nname: 工程周报\nversion: {version}\nkind: weekly\nlicense: 内部自用\ndescription: 核对进度资料\n{extra}\n---\n这里只是本地说明。"
+        )
+    }
+
+    fn add(root: &Path, version: &str) -> ResolvedSkill {
+        let text = md(version, &format!("title: 本周研判 {version}"));
+        let info = inspect(root, "SKILL.md", text.as_bytes())
+            .unwrap()
+            .item
+            .skill;
+        install(root, "SKILL.md", text.as_bytes(), &info.digest).unwrap();
+        info
+    }
+
+    #[test]
+    fn builtins_are_available_without_a_model_and_can_be_pinned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(list(root).unwrap().len(), 3);
+        for kind in ["weekly", "recon", "minutes"] {
+            assert_eq!(
+                resolve(root, &format!("builtin-{kind}")).unwrap().kind,
+                kind
+            );
+        }
+        pin(root, "builtin-minutes", true).unwrap();
+        let rows = list(root).unwrap();
+        assert_eq!(rows[0].skill.skill_id, "builtin-minutes");
+        assert!(rows[0].pinned);
+        let old = resolve(root, "builtin-minutes").unwrap();
+        disable(root, &old.skill_id, &old.digest).unwrap();
+        assert!(resolve(root, &old.skill_id).is_err());
+        activate(root, &old.skill_id, &old.digest, false).unwrap();
+        assert!(resolve_pinned(root, &old).is_err());
+    }
+
+    #[test]
+    fn inspection_install_activation_and_rollback_are_distinct() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let one = add(root, "1.0.0");
+        let id = &one.skill_id;
+        assert_ne!(id, "builtin-weekly");
+        assert!(resolve(root, id).is_err());
+        add(root, "1.0.0");
+        assert_eq!(list(root).unwrap().len(), 4);
+        activate(root, id, &one.digest, false).unwrap();
+        let locked = resolve(root, id).unwrap();
+        assert!(!locked.activation_id.is_empty());
+        assert_eq!(locked.title, "本周研判 1.0.0");
+        let two = add(root, "2.0.0");
+        assert_eq!(id, &two.skill_id);
+        assert_eq!(resolve(root, id).unwrap(), locked);
+        assert!(activate(root, id, &two.digest, false).is_ok());
+        assert_eq!(resolve(root, id).unwrap().version, "2.0.0");
+        assert_eq!(resolve_pinned(root, &locked).unwrap(), locked);
+        assert!(activate(root, id, &one.digest, false).is_err());
+        activate(root, id, &one.digest, true).unwrap();
+        assert_eq!(resolve(root, id).unwrap().version, "1.0.0");
+        disable(root, id, &one.digest).unwrap();
+        assert!(resolve(root, id).is_err());
+        assert!(resolve_pinned(root, &locked).is_err());
+        assert!(resolve(root, "builtin-weekly").is_ok());
+    }
+
+    #[test]
+    fn no_unapproved_scope_or_unavailable_runtime_is_accepted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        for (extra, reason) in [
+            ("source: enterprise", "来源"),
+            ("source: builtin", "来源"),
+            ("script: deploy.sh", "禁止"),
+            ("tools: shell", "禁止"),
+            ("note: https://example.invalid/logo.png", "禁止"),
+            ("template: templates/missing.md", "缺少"),
+            ("requires: never-installed", "依赖"),
+            ("kind: recon", "重复"),
+            ("unknown: stuff", "适配"),
+        ] {
+            let err = inspect(root, "SKILL.md", md("1.0.0", extra).as_bytes()).unwrap_err();
+            assert!(err.contains(reason), "{extra}: {err}");
+        }
+        let text = md("1.0.0", "title: 盘点");
+        for file in [
+            "scripts/setup.sh",
+            "assets/x.exe",
+            "../outside.md",
+            "refs/a.vbs",
+        ] {
+            let bytes = pack(&[("SKILL.md", text.as_bytes()), (file, b"sample")]);
+            assert!(inspect(root, "trial.zip", &bytes).is_err(), "{file}");
+        }
+        assert_eq!(list(root).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn resource_changes_invalidate_approval_and_same_version_is_immutable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let text = md("1.0.0", "template: templates/summary.txt");
+        let bundle = |data: &[u8]| {
+            pack(&[
+                ("包/SKILL.md", text.as_bytes()),
+                ("包/templates/summary.txt", data),
+            ])
+        };
+        let a = bundle("原始备注".as_bytes());
+        let b = bundle("变化".as_bytes());
+        let info = inspect(root, "个人.zip", &a).unwrap().item.skill;
+        assert_eq!(info.note, "原始备注");
+        assert!(install(root, "个人.zip", &b, &info.digest).is_err());
+        install(root, "个人.zip", &a, &info.digest).unwrap();
+        assert!(inspect(root, "个人.zip", &b).is_err());
+        activate(root, &info.skill_id, &info.digest, false).unwrap();
+        let locked = resolve(root, &info.skill_id).unwrap();
+        let dir = root.join("skills/personal").join(&info.skill_id);
+        let file = fs::read_dir(dir).unwrap().next().unwrap().unwrap().path();
+        fs::write(file, b).unwrap();
+        assert!(resolve_pinned(root, &locked).is_err());
+        assert!(resolve(root, &info.skill_id).is_err());
+        let rows = list(root).unwrap();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.skill.skill_id == info.skill_id)
+                .unwrap()
+                .state,
+            "quarantined"
+        );
+    }
+    #[test]
+    fn zip_duplicate_names_fail_before_extraction() {
+        let mut bytes = pack(&[("a.txt", b"A"), ("b.txt", b"B")]);
+        for idx in 0..bytes.len() - 5 {
+            if &bytes[idx..idx + 5] == b"b.txt" {
+                bytes[idx] = b'a';
+            }
+        }
+        assert!(crate::skillpack::extract_zip_entries(&bytes, 1024).is_err());
+    }
+
+    #[test]
+    fn untrusted_zip_directories_rejected_before_extracting_any_files() {
+        let mut z = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        z.add_directory("/", SimpleFileOptions::default()).unwrap();
+        z.start_file("SKILL.md", SimpleFileOptions::default())
+            .unwrap();
+        z.write_all(md("1.0.0", "").as_bytes()).unwrap();
+        let bytes = z.finish().unwrap().into_inner();
+        assert!(crate::skillpack::extract_zip_entries(&bytes, 1024).is_err());
+    }
+    #[test]
+    fn task_matching_uses_only_effective_and_verified_versions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let text = md("1.0.0", "id: project-summary").replace("工程周报", "项目周报");
+        let id = inspect(root, "SKILL.md", text.as_bytes())
+            .unwrap()
+            .item
+            .skill;
+        install(root, "SKILL.md", text.as_bytes(), &id.digest).unwrap();
+        let matched = || matching(root, "生成项目周报").unwrap();
+        assert_eq!(matched().candidates[0].skill_id, "builtin-weekly");
+        assert!(
+            !matched()
+                .candidates
+                .iter()
+                .any(|c| c.skill_id == id.skill_id)
+        );
+        activate(root, &id.skill_id, &id.digest, false).unwrap();
+        let both = matched();
+        assert_eq!(
+            both.candidates.iter().filter(|c| c.name_conflict).count(),
+            2
+        );
+        assert!(both.local_only);
+        assert!(both.notice.unwrap().contains("显式"));
+        disable(root, &id.skill_id, &id.digest).unwrap();
+        assert!(
+            !matched()
+                .candidates
+                .iter()
+                .any(|c| c.skill_id == id.skill_id)
+        );
+    }
+
+    #[test]
+    fn interrupted_or_modified_activation_preserves_previously_loaded_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let one = add(root, "1.0.0");
+        let id = &one.skill_id;
+        activate(root, id, &one.digest, false).unwrap();
+        let two = add(root, "2.0.0");
+        let mut db = Catalog::open(root).unwrap();
+        let second = db.locate(id, &two.digest).unwrap();
+        db.items[second].pending = Some("interrupted".into());
+        db.save().unwrap();
+        drop(db);
+        assert_eq!(resolve(root, id).unwrap().version, "1.0.0");
+        let target = root.join("skills/personal").join(id).join(format!(
+            "{}.md",
+            crate::skillpack::digest_hex(&two.digest).unwrap()
+        ));
+        fs::write(target, md("2.0.0", "title: changed")).unwrap();
+        assert!(activate(root, id, &two.digest, false).is_err());
+        assert_eq!(resolve(root, id).unwrap().version, "1.0.0");
+    }
+
+    #[test]
+    fn direct_write_to_the_catalog_cannot_skip_receipt_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let one = add(root, "1.0.0");
+        let id = &one.skill_id;
+        activate(root, id, &one.digest, false).unwrap();
+        let mut db = Catalog::open(root).unwrap();
+        let i = db.locate(id, &one.digest).unwrap();
+        db.items[i].receipt.as_mut().unwrap().digest = "wrong".into();
+        db.save().unwrap();
+        drop(db);
+        assert!(resolve(root, id).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_install_directory_never_receives_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let outside = tempfile::tempdir().unwrap();
+        let text = md("1.0.0", "id: weekly");
+        let one = inspect(root, "SKILL.md", text.as_bytes())
+            .unwrap()
+            .item
+            .skill;
+        std::os::unix::fs::symlink(outside.path(), root.join("skills/personal")).unwrap();
+        assert!(install(root, "SKILL.md", text.as_bytes(), &one.digest).is_err());
+        assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    }
+    #[test]
+    fn bundled_synthetic_examples_reach_the_real_local_resolver() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../samples/trial-skills");
+        let mut weekly_id = String::new();
+        for (file, expected) in [
+            ("weekly-v1/SKILL.md", "weekly"),
+            ("weekly-v2.zip", "weekly"),
+            ("minutes/SKILL.md", "minutes"),
+            ("recon/SKILL.md", "recon"),
+        ] {
+            let path = samples.join(file);
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let bytes = fs::read(&path).unwrap();
+            let skill = inspect(root, name, &bytes).unwrap().item.skill;
+            install(root, name, &bytes, &skill.digest).unwrap();
+            activate(root, &skill.skill_id, &skill.digest, false).unwrap();
+            let loaded = resolve(root, &skill.skill_id).unwrap();
+            assert_eq!(loaded.kind, expected);
+            assert!(!loaded.note.is_empty());
+            assert!(!loaded.title.is_empty());
+            if file == "weekly-v1/SKILL.md" {
+                weekly_id = loaded.skill_id.clone();
+            }
+            if file == "weekly-v2.zip" {
+                assert_eq!(loaded.skill_id, weekly_id);
+                assert!(loaded.note.contains("纠偏"));
+                assert!(!loaded.note.contains("本地参考说明"));
+            }
+        }
+        let bytes = fs::read(samples.join("needs-adaptation.zip")).unwrap();
+        assert!(
+            inspect(root, "needs-adaptation.zip", &bytes)
+                .unwrap_err()
+                .contains("缺少依赖")
+        );
+    }
+}
+
+/// 仅由隔离的安装自检使用，实际重走预检、写入、激活和回执检查。
+pub(crate) fn smoke_personal(root: &Path) -> Result<ResolvedSkill, String> {
+    let bytes = include_bytes!("../../../../samples/trial-skills/weekly-v1/SKILL.md");
+    let item = inspect(root, "SKILL.md", bytes)?.item;
+    install(root, "SKILL.md", bytes, &item.skill.digest)?;
+    activate(root, &item.skill.skill_id, &item.skill.digest, false)?;
+    resolve(root, &item.skill.skill_id)
+}
+
+#[cfg(test)]
+pub(crate) fn smoke_enterprise(root: &Path, id: &str) -> Result<ResolvedSkill, String> {
+    let item = sync(root)?
+        .into_iter()
+        .find(|it| it.skill.skill_id == id)
+        .ok_or("同步后缺少授权技能")?;
+    activate(root, id, &item.skill.digest, false)?;
+    resolve(root, id)
+}

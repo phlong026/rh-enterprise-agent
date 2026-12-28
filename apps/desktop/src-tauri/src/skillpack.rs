@@ -21,7 +21,11 @@ pub fn extract_zip_entries(
 ) -> Result<Vec<PackEntry>, PackError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| PackError::Reject(format!("ZIP 容器损坏或格式无效: {e}")))?;
-    if archive.len() > MAX_ENTRIES * 2 {
+    // zip 按原始文件名建立索引，重复项可能已被合并，必须在读取索引前检查。
+    if archive.has_duplicate_names() {
+        return Err(PackError::Reject("ZIP 中存在重复条目".into()));
+    }
+    if archive.len() > MAX_ENTRIES {
         return Err(PackError::Reject(format!(
             "ZIP 条目数过多: {}",
             archive.len()
@@ -39,25 +43,20 @@ pub fn extract_zip_entries(
             .name()
             .map_err(|e| PackError::Reject(format!("ZIP 条目名无效: {e}")))?
             .into_owned();
-        // 跳过目录条目，但仍禁止危险路径
+        if file.is_symlink() || file.unix_mode().is_some_and(|mode| {
+            !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000)
+        }) {
+            return Err(PackError::Reject(format!("包内符号链接或特殊文件被拒绝: {raw_name}")));
+        }
         if file.is_dir() {
-            let trimmed = raw_name.trim_end_matches('/');
-            if !trimmed.is_empty() && is_dangerous_path(trimmed) {
-                return Err(PackError::Reject(format!("越界目录路径: {raw_name}")));
+            let trimmed = raw_name.strip_suffix('/').unwrap_or(&raw_name);
+            if is_dangerous_path(trimmed) || file.size() != 0 {
+                return Err(PackError::Reject(format!("越界或无效目录: {raw_name}")));
             }
             continue;
         }
         if is_dangerous_path(&raw_name) {
             return Err(PackError::Reject(format!("越界路径: {raw_name}")));
-        }
-        // Unix 符号链接检测（内置 is_symlink + S_IFLNK = 0o120000 双重拦截）
-        if file.is_symlink() {
-            return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
-        }
-        if let Some(mode) = file.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
-                return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
-            }
         }
 
         let lower = raw_name.to_lowercase();

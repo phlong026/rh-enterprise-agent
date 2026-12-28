@@ -1,0 +1,90 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type SkillKind = "weekly" | "recon" | "minutes";
+export type TrialSkillSource = "builtin" | "enterprise" | "personal";
+export type TrialSkillState = "installed" | "pending_activation" | "active" | "standby" | "disabled" | "quarantined";
+
+export interface TrialSkill {
+  skill_id: string;
+  name: string;
+  version: string;
+  digest: string;
+  kind: SkillKind;
+  title: string;
+  note: string;
+  activation_id: string;
+  source: TrialSkillSource;
+  state: TrialSkillState;
+  description: string;
+  license: string;
+  files: [string, number][];
+  mandatory: boolean;
+  pinned: boolean;
+  reason: string;
+  receipt: {
+    request_id: string;
+    executor: string;
+    digest: string;
+    skill_id: string;
+    version: string;
+    policy: string;
+    loaded_at: number;
+  } | null;
+}
+
+export interface SkillUpload {
+  filename: string;
+  payload: string;
+}
+
+export interface SkillInspection {
+  item: TrialSkill;
+  current_version: string | null;
+  duplicate: boolean;
+}
+
+// 永远不接收本机路径，也不在 WebView 解包或执行声明。
+export function readSkillFile(file: File): Promise<SkillUpload> {
+  if (file.size === 0 || file.size > 16 * 1024 * 1024) {
+    return Promise.reject(new Error("请选择非空且不超过 16 MiB 的技能文件"));
+  }
+  if (file.name.toLowerCase() !== "skill.md" && !file.name.toLowerCase().endsWith(".zip")) {
+    return Promise.reject(new Error("请选择 ZIP 或独立的 SKILL.md"));
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    const failed = () => reject(new Error("无法读取技能文件，请重新选择"));
+    reader.onerror = failed;
+    reader.onabort = failed;
+    reader.onload = () => {
+      const raw = reader.result;
+      if (typeof raw !== "string" || !raw.includes(",")) return failed();
+      resolve({ filename: file.name, payload: raw.slice(raw.indexOf(",") + 1) });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export const listTrialSkills = () => invoke<TrialSkill[]>("list_trial_skills");
+export const inspectTrialSkill = (file: SkillUpload) => invoke<SkillInspection>("inspect_trial_skill", { ...file });
+export const installTrialSkill = (file: SkillUpload, digest: string) =>
+  invoke<TrialSkill[]>("install_trial_skill", { ...file, digest });
+export const activateTrialSkill = (skill: TrialSkill, rollback = false) =>
+  invoke<TrialSkill[]>("activate_trial_skill", { skillId: skill.skill_id, digest: skill.digest, rollback });
+export const disableTrialSkill = (skill: TrialSkill) =>
+  invoke<TrialSkill[]>("disable_trial_skill", { skillId: skill.skill_id, digest: skill.digest });
+export const pinTrialSkill = (skill: TrialSkill) =>
+  invoke<TrialSkill[]>("pin_trial_skill", { skillId: skill.skill_id, pinned: !skill.pinned });
+export const syncEnterpriseSkills = () => invoke<TrialSkill[]>("sync_enterprise_skills");
+
+
+export interface TrialSkillMatch {
+  candidates: (Pick<TrialSkill, "skill_id" | "name" | "description" | "source" | "version"> & {
+    score: number;
+    name_conflict: boolean;
+  })[];
+  notice: string | null;
+  local_only: boolean;
+}
+
+export const matchTrialSkills = (query: string) => invoke<TrialSkillMatch>("match_trial_skills", { query });

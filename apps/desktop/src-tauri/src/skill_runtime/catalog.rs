@@ -1,0 +1,254 @@
+//! 每个主体有独立目录和 SQLite 元数据。文件名只取 Rust 生成的标识和摘要。
+use std::{
+    fs,
+    io::{ErrorKind, Read},
+    path::{Path, PathBuf},
+};
+
+use super::{ManagedSkillPolicy, ResolvedSkill, TrialSkill, managed, package, receipt};
+use crate::{skillpack, store::Store};
+
+const KEY: &str = "trial.skills.v1";
+
+fn reject_link(path: &Path) -> Result<Option<fs::Metadata>, String> {
+    let metadata = match path.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("无法检查技能目录".into()),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err("技能目录中禁止 Windows 重解析点".into());
+        }
+    }
+    if metadata.is_symlink() {
+        return Err("技能目录中禁止符号链接".into());
+    }
+    Ok(Some(metadata))
+}
+
+fn ensure_dir(path: &Path) -> Result<(), String> {
+    if reject_link(path)?.is_none() {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("无法创建技能目录".into()),
+        }
+    }
+    if !reject_link(path)?.is_some_and(|m| m.is_dir()) {
+        return Err("技能目录不可用".into());
+    }
+    Ok(())
+}
+
+fn path_for(root: &Path, item: &TrialSkill) -> Result<PathBuf, String> {
+    let id = &item.skill.skill_id;
+    if !(item.source == "personal" && id.starts_with("personal-")
+        || item.source == "enterprise" && id.starts_with("s-"))
+    {
+        return Err("技能来源和标识不一致".into());
+    }
+    let root = root.join("skills");
+    let dir = crate::source_isolation::source_install_dir(&root, &item.source, id)?;
+    ensure_dir(&root)?;
+    ensure_dir(&root.join(&item.source))?;
+    ensure_dir(&dir)?;
+    let hex = skillpack::digest_hex(&item.skill.digest)?;
+    let file = dir.join(format!("{hex}.{}", if item.is_zip { "zip" } else { "md" }));
+    if reject_link(&file)?.is_some_and(|m| !m.is_file()) {
+        return Err("技能文件已不是常规文件".into());
+    }
+    Ok(file)
+}
+
+pub(super) fn persist(root: &Path, item: &TrialSkill, bytes: &[u8]) -> Result<(), String> {
+    let file = path_for(root, item)?;
+    if !file.try_exists().map_err(|_| "无法检查安装目录")? {
+        crate::publish::write_new_verified(&file, bytes)?;
+    }
+    Ok(())
+}
+
+fn builtin(kind: &str) -> Result<TrialSkill, String> {
+    let (name, description) = match kind {
+        "weekly" => ("项目周报", "整理工程进度与风险，生成周报"),
+        "recon" => ("财务对账", "比对流水与收款记录，标出差异"),
+        "minutes" => ("会议纪要", "提取会议结论、责任人与待办"),
+        _ => return Err("未知的内置办公动作".into()),
+    };
+    let descriptor = format!("ronghe-office-1|{kind}|{name}|{description}");
+    let digest = crate::publish::content_digest(descriptor.as_bytes());
+    let skill = ResolvedSkill {
+        skill_id: format!("builtin-{kind}"),
+        version: "1.0.0".into(),
+        name: name.into(),
+        kind: kind.into(),
+        title: String::new(),
+        note: String::new(),
+        activation_id: format!("compiled-{kind}-v1"),
+        digest,
+    };
+    Ok(TrialSkill {
+        receipt: Some(receipt(&skill)),
+        skill,
+        source: "builtin".into(),
+        state: "active".into(),
+        description: description.into(),
+        license: "随应用内置".into(),
+        files: vec![],
+        mandatory: false,
+        pinned: false,
+        reason: String::new(),
+        is_zip: false,
+        pending: None,
+        proof: None,
+    })
+}
+
+/// 每次启用、调用和在途核验都从原始包重新解析。已存元数据不充当包内声明。
+pub(super) fn verify(
+    root: &Path,
+    item: &TrialSkill,
+    policy: Option<&ManagedSkillPolicy>,
+) -> Result<(), String> {
+    let mut checked = if item.source == "builtin" {
+        builtin(&item.skill.kind)?
+    } else {
+        let path = path_for(root, item)?;
+        let file = fs::File::open(path).map_err(|_| "已安装的技能文件缺失或不可读")?;
+        let mut bytes = Vec::new();
+        file.take(package::MAX_UPLOAD as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "无法读取技能文件")?;
+        let parsed = package::parse(
+            &item.source,
+            if item.is_zip { "skill.zip" } else { "SKILL.md" },
+            &bytes,
+        )?;
+        managed::check(item, &bytes, policy)?;
+        parsed
+    };
+    checked.skill.activation_id = item.skill.activation_id.clone();
+    if checked.skill != item.skill
+        || checked.files != item.files
+        || checked.license != item.license
+        || checked.description != item.description
+    {
+        return Err("技能或资源内容发生变化，请重新核对原包".into());
+    }
+    Ok(())
+}
+
+pub(super) struct Catalog {
+    _lock: fs::File,
+    db: Store,
+    pub items: Vec<TrialSkill>,
+    pub policy: Option<ManagedSkillPolicy>,
+}
+
+impl Catalog {
+    pub fn open(root: &Path) -> Result<Self, String> {
+        let skills = root.join("skills");
+        ensure_dir(&skills)?;
+        let path = skills.join(".catalog.lock");
+        if reject_link(&path)?.is_some_and(|m| !m.is_file()) {
+            return Err("技能目录锁不可用".into());
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|_| "无法打开技能目录锁")?;
+        // 所有入口均在后台线程运行。异常退出时 OS 会释放锁，下一次打开可恢复未完成的切换。
+        file.lock().map_err(|_| "无法锁定技能目录")?;
+        let policy = crate::trial::managed_skill_policy(root)?;
+        let db = Store::open(&root.join("db"), "local", "default").map_err(|e| e.to_string())?;
+        let items = match db.get_meta(KEY).map_err(|e| e.to_string())? {
+            Some(raw) => {
+                serde_json::from_str(&raw).map_err(|_| "技能目录损坏，请联系管理员恢复本机备份")?
+            }
+            None => package::KINDS
+                .into_iter()
+                .map(builtin)
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        let mut result = Self {
+            _lock: file,
+            db,
+            items,
+            policy,
+        };
+        let mut interrupted = false;
+        for row in &mut result.items {
+            if row.pending.take().is_some() {
+                row.reason = "上次生效中断，已保留原版本，请重试".into();
+                interrupted = true;
+            }
+        }
+        if interrupted {
+            result.save()?;
+        }
+        Ok(result)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let raw = serde_json::to_string(&self.items).map_err(|e| e.to_string())?;
+        self.db.set_meta(KEY, &raw).map_err(|e| e.to_string())
+    }
+
+    pub fn visible(&self) -> Vec<TrialSkill> {
+        let mut rows: Vec<_> = self
+            .items
+            .iter()
+            .filter(|s| managed::allowed(s, self.policy.as_ref()))
+            .cloned()
+            .collect();
+        for row in &mut rows {
+            row.proof = None; // 签名与清单岗位保留在宿主，界面仅展示本岗位可见项。
+        }
+        rows.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| a.skill.skill_id.cmp(&b.skill.skill_id))
+                .then_with(|| crate::upgrade::version_cmp(&b.skill.version, &a.skill.version))
+        });
+        rows
+    }
+
+    pub fn locate(&self, id: &str, digest: &str) -> Result<usize, String> {
+        self.items
+            .iter()
+            .position(|row| {
+                row.skill.skill_id == id
+                    && row.skill.digest == digest
+                    && managed::allowed(row, self.policy.as_ref())
+            })
+            .ok_or_else(|| "未找到获准版本，请刷新技能列表".into())
+    }
+
+    pub fn check_version(&self, item: &TrialSkill) -> Result<bool, String> {
+        if !managed::allowed(item, self.policy.as_ref()) {
+            return Err("当前身份未获准使用这个办公动作".into());
+        }
+        for other in self
+            .items
+            .iter()
+            .filter(|row| row.skill.skill_id == item.skill.skill_id)
+        {
+            if other.skill.kind != item.skill.kind {
+                return Err("同一技能不能更换办公动作，请使用新 id".into());
+            }
+            if other.skill.version == item.skill.version {
+                if other.skill.digest != item.skill.digest {
+                    return Err("同一版本内容已变更，请升级版本号再导入".into());
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
