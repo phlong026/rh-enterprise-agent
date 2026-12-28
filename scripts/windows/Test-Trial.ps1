@@ -90,6 +90,13 @@ foreach ($row in $report.artifacts) {
 }
 if ($expected.Count -ne 0) { throw '业务成果种类不完整。' }
 
+if ($env:GITHUB_ACTIONS -eq 'true') {
+    $qa = Join-Path $PSScriptRoot '..\check-installed\check_installed.py'
+    $evidence = Join-Path $output 'offline-audit'
+    & python -B $qa $dest --require-workflow --out $evidence
+    if ($LASTEXITCODE -ne 0) { throw '已安装程序在无全局 Node、缺件或两次冷启动验收中失败。' }
+}
+
 # 模拟安装后修改的文件、用户自行添加的文件。两者均须留在原地。
 $modified = Join-Path $dest 'runtime\LICENSE'
 $extra = Join-Path $dest '工作资料.txt'

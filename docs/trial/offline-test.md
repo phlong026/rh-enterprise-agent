@@ -1,0 +1,68 @@
+# 安装版离线验收
+
+[验收脚本](../../scripts/check-installed/check_installed.py)用于检查已构建的 Mac 应用和已安装的 Windows x64 试用版。它运行安装包里的 `--trial-smoke`，只使用随包合成资料。全程不打开桌面界面，不启动模型，不接触企业服务或业务工作区。
+
+## 准备
+
+- 在测试机上使用现成的 Python 3.9 或更高版本，仅用标准库。Python 供验收人员运行脚本，普通员工使用应用无须 Python。无需安装全局 Node。
+- 确定应用来源可信，并事先核对分发摘要。随包清单可检查一致性，不能单独证明发行人身份。
+- 在仓库根目录运行下文命令，也可把整个 [check-installed 目录](../../scripts/check-installed)放到验收机上，按实际位置调整命令中的脚本路径。临时目录需能存放约三个副本。请保留原始包，脚本只复制指定程序、清单、运行时与样例，不复制用户额外放入安装目录的文件。
+- `--out` 可指定安装目录外的**新目录**。上级目录需存在，已有结果不会被覆盖。省略时工具会打印新建的临时证据目录，长期留证请另行归档。
+
+## Mac
+
+在支持 `/usr/bin/sandbox-exec` 的 macOS 上运行下列命令。也可将应用路径换成已经安装到「应用程序」的副本。
+
+```sh
+python3 -B scripts/check-installed/check_installed.py \
+  "apps/desktop/src-tauri/target/release/bundle/macos/荣赫企业Agent.app" \
+  --deny-network --require-workflow
+```
+
+`--deny-network` 使用 macOS 本机提供的进程沙箱，规则为 `(version 1)(allow default)(deny network*)`。限制只施加于本次被测程序及其子进程。工具不更改防火墙、代理或网络接口。此系统工具已弃用，若不可用或当前环境不允许施加沙箱，该次验收失败。请改用已完成断网隔离的测试机另行验收。去掉该参数的结果只能证明无全局 Node 路径依赖，需另存环境隔离证据。
+
+## Windows x64
+
+先按 [Windows 安装说明](windows.md) 安装。输入包含 `enterprise-agent.exe`、`trial-install.json`、`trial-files.json` 和 `runtime` 的安装目录。脚本先校验安装回执指向的目录、清单摘要和实际程序文件。以下 PowerShell 示例使用默认路径。
+
+```powershell
+$installed = Join-Path $env:LOCALAPPDATA 'Programs\Ronghe Enterprise Agent Trial'
+python -B scripts/check-installed/check_installed.py $installed --require-workflow
+if ($LASTEXITCODE -ne 0) { throw '安装版验收未通过' }
+```
+
+Windows 使用系统 Job Object 单独跟踪本次启动器、应用和子进程。若设备策略阻止加入独立作业，该次检查失败。Windows 版本无进程级禁网选项，请在企业已隔离的测试机上运行并附上设备网络证据。安装、重复安装、快捷方式、卸载保护和损坏安装源另由 [Windows 安装脚本测试](../../scripts/windows/Test-Trial.ps1) 覆盖。
+
+## 通过条件
+
+脚本仅接受每次新建的临时工作目录。每次都把 `PATH` 指向空目录，将主目录、应用数据目录和临时目录变量绑定到本次工作区。两个完整运行使用同一安装副本和各自的全新数据目录，随后在两个额外副本中分别省略一个运行时文件。每个进程限时 180 秒。
+
+| 检查 | 成功标准 |
+| --- | --- |
+| 两次独立启动 | 两次退出码均为 0。各自的报告目录与实际进程号一致。平台、架构、三份成果、六个异常样例计数全部符合预期，模型字段为空 |
+| 收款核对 | XLSX 的差额合计公式与缓存值对应，合计净差为负 80 元 |
+| 项目周报 | PPTX 共有六页、两张 PNG 现场图片。完成率 74%，较计划落后 5 个百分点。严格模式还检查第 5 页的“现场复核”标题 |
+| 会议纪要 | DOCX 包含两项行动、责任人小林、截止日 2026-12-29、缺失信息的待补标记 |
+| 技能与回执 | 从原始 SKILL.md 复算个人技能标识和整包摘要。三类任务分别具备 7、8、5 个步骤回执，均有 2 条已确认的审核事项。安装自检自动按测试流程确认，员工实际试用仍需人工核对 |
+| 文件验证 | 逐文件比对 SHA-256，检查 ZIP 完整性、XML 可解析性、固定文件名和独立的成果回执。原件和副本内的 19 份合成资料均须保持原始摘要 |
+| 两项缺件 | 两个新副本分别缺少 Node 和办公宿主。退出码均应为 2，缺件不得被补齐，不得生成成功报告。能读取标准错误时必须出现对应的运行时缺件提示 |
+| 进程退出 | Mac 的专用进程组为空，Windows 的专用作业活动进程数为 0，完整运行还须观察到启动器、应用及子进程 |
+
+本轮验收应保留 `--require-workflow`。仅在对照早期版本时可省略它。早期包三类声明均未包含工作流时，工具按兼容模式校验基础成果和旧版个人周报。若部分缺失则拒绝。只要三类声明均带工作流，就会核对完整步骤和审核回执。
+
+## 读取报告
+
+- 命令退出码为 0 且 `audit.json` 中 `passed` 为 `true`、`phase` 为 `done`，表示上面的自动检查通过。失败时请保留已生成的证据，按 `phase` 和 `error` 定位，换新目录复测。
+- `first/` 与 `relaunch/` 各自保留应用生成的原始 `report.json`，以及 `com.ronghe.enterprise-agent/artifacts/` 下三份经二次校验的办公文件。可逐一打开核对版式。主报告记录各份文件摘要、运行时版本、进程号、退出码、耗时和原始安装文件摘要。`matching_artifacts` 展示两次同类成果的字节是否一致。
+- Mac 的 `max_rss_bytes` 来自本次被测进程的系统资源统计，单位为字节，不可用来推算桌面常驻总内存或多个子进程同时工作时的合计峰值。Windows 的 `processes` 是作业内累计启动的进程数。
+- Windows 图形子系统有时不返回标准错误。`explicit_error: false` 表示只验证了缺件退出状态、未补件和无成功报告，仍须人工检查界面提示。
+
+## 证据边界
+
+此检查覆盖 T41、T42 的部分自动化证据。进程级禁网可以验证受限条件下是否完成任务，不记录尝试发起过多少次网络请求。`network_requests` 保持 `null`。两次独立启动用于验证可重复执行，不证明旧工作区重启恢复。清洁机安装、中文界面首开、真实 Office 软件打开、员工操作、真实模型、许可过期与时钟异常、断网抓包及恢复演练仍需对应设备上的独立验收。脚本不会修改这些验收状态。
+
+可单独运行[脚本回归测试](../../scripts/check-installed/test_installed.py)。测试使用临时合成文件，不需要安装包。
+
+```sh
+python3 -B -m unittest discover -s scripts/check-installed -v
+```

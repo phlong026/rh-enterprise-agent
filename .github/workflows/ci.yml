@@ -26,6 +26,7 @@ jobs:
       - run: pnpm -r run test
       - run: pnpm --filter @rh/desktop build
       - run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs scripts/enterprise-kit/build.test.mjs
+      - run: python3 -B -m unittest discover -s scripts/check-installed -p 'test_installed.py'
 
   rust:
     name: Windows 宿主、安装与交付物核验
@@ -89,3 +90,6 @@ jobs:
             dist/Ronghe-Trial-windows-x64.zip
             dist/Ronghe-Trial-windows-x64.zip.sha256
             dist/report.json
+            dist/offline-audit/audit.json
+            dist/offline-audit/first/
+            dist/offline-audit/relaunch/report.json
