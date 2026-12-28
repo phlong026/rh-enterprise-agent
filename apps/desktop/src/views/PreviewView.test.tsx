@@ -533,3 +533,79 @@ it("AC30B 企业模型说明缺失时保留当前本地成果和原单，不开�
  expect(screen.getByRole("button",{name:"查询原请求"})).toBeTruthy();
  expect(screen.queryByText("另存为")).toBeNull();
 });
+
+it("V2-14 结构化内容失效即撤下另存与确认，恢复不能复用旧票据",async()=>{
+ const {api,replace}=setup();
+ fireEvent.click(screen.getByRole("button",{name:"另存为"}));
+ await screen.findByRole("dialog");
+ replace({...j,preview:{title:"无法渲染",actions:[{}]}});
+ expect(screen.getByText("无法安全预览")).toBeTruthy();
+ assertSaveBlocked();
+ expect(screen.queryByRole("dialog")).toBeNull();
+ replace(j);
+ expect(screen.getByRole("button",{name:"另存为"})).toBeTruthy();
+ expect(screen.queryByRole("dialog")).toBeNull();
+ replace({...j,preview:null});
+ assertSaveBlocked();
+ expect(api.confirm).not.toHaveBeenCalled();
+});
+
+it("V2-14 在途的另存选择若遇到预览故障，后续恢复时也需重新申请",async()=>{
+ const {api,replace}=setup();
+ let finish!:(value:typeof grant)=>void;
+ api.prepare.mockReturnValueOnce(new Promise(resolve=>{finish=resolve;}));
+ fireEvent.click(screen.getByRole("button",{name:"另存为"}));
+ replace({...j,preview:{invalid:true}});
+ replace(j);
+ await act(async()=>finish(grant));
+ expect(screen.queryByRole("dialog")).toBeNull();
+ expect(api.confirm).not.toHaveBeenCalled();
+ expect((screen.getByRole("button",{name:"另存为"}) as HTMLButtonElement).disabled).toBe(false);
+});
+
+function completeWeekly(){
+ const task=weeklyDraft(2);
+ const p=task.preview as {pages:{fields:Record<string,string>;photos:string[]}[]};
+ p.pages[3].photos=["照片 1","照片 2"];p.pages[3].fields.图片数量="2";
+ return task;
+}
+it("AC27b 从封面打开的周报要两图载入才允许另存，确认前解码失败收回票据",async()=>{
+ const {api,replace}=setup();
+ const task=completeWeekly();
+ api.photos.mockResolvedValueOnce([historicalPhoto,historicalPhoto]);
+ api.prepare.mockResolvedValueOnce({...grant,sha256:task.sha256});
+ replace(task);
+ assertSaveBlocked();
+ await waitFor(()=>expect(screen.getByTestId("office-preview").querySelectorAll("img")).toHaveLength(2));
+ const [a,b]=Array.from(screen.getByTestId("office-preview").querySelectorAll("img"));
+ fireEvent.load(a);assertSaveBlocked();
+ fireEvent.load(b);
+ fireEvent.click(await screen.findByRole("button",{name:"另存为"}));
+ await screen.findByRole("dialog");
+ fireEvent.error(b);
+ assertSaveBlocked();
+ expect(screen.queryByRole("dialog")).toBeNull();
+ expect(api.confirm).not.toHaveBeenCalled();
+});
+
+it("AC27b 读取周报原图失败时不能另存、确认清单或请求模型",async()=>{
+ const {api,replace}=setup(j,18638);
+ api.photos.mockRejectedValueOnce("无法读取已核验的图片");
+ replace({...completeWeekly(),batch});
+ await screen.findByText("无法读取已核验的图片");
+ assertSaveBlocked();
+ expect(firstItem().disabled).toBe(true);
+ expect(screen.queryByRole("button",{name:"生成复核建议"})).toBeNull();
+ expect(api.prepare).not.toHaveBeenCalled();
+});
+
+it("V2-14 预览失败后恢复时，不沿用故障前未提交的勾选",()=>{
+ const {replace}=setup(staged);
+ checkAll();
+ expect(approval().disabled).toBe(false);
+ replace({...staged,preview:{}});
+ assertSaveBlocked();
+ replace(staged);
+ expect(firstItem().checked).toBe(false);
+ expect(approval().disabled).toBe(true);
+});

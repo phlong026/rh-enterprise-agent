@@ -9,7 +9,7 @@ import RevisionDiff from "./RevisionDiff";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
 type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;revalidate?:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
-type Operation="current"|"history"|"revise"|"stop"|"model"|"query";
+type Operation="current"|"history"|"revise"|"stop"|"model"|"query"|"prepare";
 const generating="正在生成草稿";
 const labels:Record<string,string>={action_count:"行动项数",diff_cents:"净差（分）",actual_pct:"实际完成率（%）",plan_pct:"计划完成率（%）"};
 const editable=(j:Job):Draft=>({...blankDraft(),title:j.head.title,options:j.options,skill_id:j.skill?.skill_id??""});
@@ -63,6 +63,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const [old,setOld]=useState<Job|null>(null);
  const [page,setPage]=useState(1);
  const [photos,setPhotos]=useState<string[]>([]);
+ const [readyFor,setReadyFor]=useState<string|null>(null);
  const [draft,setDraft]=useState<Draft>(()=>editable(j));
  const [edit,setEdit]=useState(()=>needsEdit(j));
  const [busy,setBusy]=useState("");
@@ -74,6 +75,9 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const running=useRef<{kind:Operation;id:string;binding:string;stopScope:string}|null>(null);
  const latest=useRef(j);
  const version=old??j;
+ const binding=draftKey(j);
+ const previewBinding=draftKey(version);
+ const previewReady=!old&&!j.unavailable&&!!j.skill&&j.preview!=null&&readyFor===binding;
  const active=skills.find(s=>s.skill_id===j.skill?.skill_id);
  const pinnedProject=j.skill?.project??(active?.digest===j.skill?.digest?active?.project:undefined);
  const usingOriginal=!!j.skill&&draft.skill_id===j.skill.skill_id;
@@ -93,10 +97,9 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const missing=managed&&review?.route==="enterprise"&&review.status==="needs_review"&&
    review.revision===h.revision&&!!review.request_id&&review.cost_cents===null&&!review.output;
  const complete=!j.batch||(!j.batch.rejected&&j.batch.completed.length===j.batch.actions.length);
- const reviewable=!j.unavailable&&!old&&!edit&&(!locked||missing&&!inferring)&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
+ const reviewable=previewReady&&!edit&&(!locked||missing&&!inferring)&&h.status==="review"&&h.revision>0&&!!j.sha256&&j.can_finalize&&complete;
  const approve=reviewable&&(!j.batch?.checklist.length||j.batch.confirmed);
  const validTicket=approve&&ticket&&matches(ticket,j);
- const binding=draftKey(j);
  const stopScope=stopKey(j);
  const stop=!locked&&stopRequest?.key===stopScope&&(!stopRequest.digest||stopRequest.digest===j.batch?.digest);
  const canRevise=!old&&!locked&&h.status!=="preparing";
@@ -125,7 +128,13 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
       request.binding!==binding&&!(request.kind==="revise"&&h.status==="preparing"));
    if(obsolete){running.current=null;setBusy("");}
  },[h.generation,binding,stopScope,j.unavailable]);
- useLayoutEffect(()=>{if(!approve)setTicket(null);},[approve]);
+ useLayoutEffect(()=>{
+    if(!approve){
+      setTicket(null);
+      if(running.current?.kind==="prepare"){running.current=null;setBusy("");}
+    }
+    if(!previewReady)setConsent(false);
+ },[approve,previewReady]);
  useLayoutEffect(()=>{setStopRequest(null);},[stopScope]);
  useLayoutEffect(()=>{
    setEdit(needsEdit(j));setDraft(editable(j));setError("");setNotice("");
@@ -196,7 +205,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
      if(!matches(t,j))throw Error("另存确认与当前草稿不符，请重新选择位置。");
      if(t.expires_at<=Date.now())throw Error("另存确认已过期，请重新选择位置。");
      setTicket(t);
-   });
+   },"prepare");
  }
  function confirm(){
    if(!ticket||!validTicket)return;
@@ -257,8 +266,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    {old&&<p className="warning">历史版本只读，请返回当前任务后修改或另存。</p>}
    {old&&<RevisionDiff current={j} previous={old}/>}
    {version.warnings.map((w,n)=><p className="warning" key={n}>{w}</p>)}
-   {!version.unavailable&&version.preview!==null&&version.skill&&<OfficePreview kind={version.skill.kind} preview={version.preview} revision={version.head.revision} page={page} onPageChange={setPage} photos={photos}/>}
-   {version.batch&&<WorkflowChecklist key={JSON.stringify([draftKey(version),!!old,edit])} batch={version.batch}
+   {!version.unavailable&&version.preview!==null&&version.skill&&<OfficePreview key={previewBinding} kind={version.skill.kind} preview={version.preview}
+       revision={version.head.revision} page={page} onPageChange={setPage} photos={photos}
+       onReadyChange={ready=>setReadyFor(ready?previewBinding:null)}/>}
+   {version.batch&&<WorkflowChecklist key={JSON.stringify([previewBinding,!!old,edit,previewReady])} batch={version.batch}
       editable={reviewable} busy={!!busy} acknowledge={acknowledge}/>}
    {approve&&<div className="row end after-preview"><button className="link-btn" disabled={!!busy} onClick={()=>prepare(true)}><Icon name="projects" size={16}/>保存到本机成果目录</button></div>}
    {!old&&edit&&canRevise&&<section className="paper edit-block">

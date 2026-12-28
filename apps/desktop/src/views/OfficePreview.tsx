@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import "./OfficePreview.css";
 
 export interface OfficePreviewProps {
@@ -7,6 +7,7 @@ export interface OfficePreviewProps {
   revision: number;
   page: number;
   onPageChange: (page: number) => void;
+  onReadyChange?: (ready: boolean) => void;
   photos?: string[];
 }
 
@@ -72,11 +73,11 @@ function parse(kind: string, data: unknown): Book | Deck | Minutes | null {
   }
   if (kind === "recon" && Array.isArray(data.groups) && data.groups.length && data.groups.every(isGroup)) {
     const groups = data.groups;
-    const review = data.review_rows ?? [];
+    const review = data.review_rows === undefined ? [] : data.review_rows;
     if (!Array.isArray(review) || !review.every((r): r is ReviewRow => record(r)
       && Number.isSafeInteger(r.group_index) && Number(r.group_index) >= 0 && Number(r.group_index) < groups.length
       && (r.side === "流水" || r.side === "台账") && ordinal(r.row) && Number.isSafeInteger(r.amount_cents))) return null;
-    const pending = data.needs_review || review.length || groups.some(g => g.status === "needs_review");
+    const pending = data.needs_review !== false || review.length || groups.some(g => g.status === "needs_review");
     const net = !pending && typeof data.net_difference_cents === "number" && Number.isSafeInteger(data.net_difference_cents)
       ? data.net_difference_cents : null;
     const detailPages = Math.ceil(groups.length / rowLimit);
@@ -181,19 +182,37 @@ function Meter({ label, value }: { label: string; value: string }) {
   </div>;
 }
 
-function LocalPhoto({ index, src, provided }: { index: number; src?: string; provided: boolean }) {
-  const [failed, setFailed] = useState<string>();
-  const accepted = provided && text(src) && src !== failed && (src.startsWith("data:image/png;base64,iVBORw0KGgo")
+// 只接受宿主提取的 PNG/JPEG 字节。加载事件后仍可能解码失败，切换来源后不采信旧结果。
+function usePhoto(src?: string) {
+  const [result, setResult] = useState<{ src: string; ok: boolean }>();
+  const request = useRef(0);
+  useLayoutEffect(() => {
+    setResult(undefined);
+    return () => { request.current++; };
+  }, [src]);
+  const allowed = text(src) && (src.startsWith("data:image/png;base64,iVBORw0KGgo")
     || src.startsWith("data:image/jpeg;base64,/9j/") || src.startsWith("data:image/jpg;base64,/9j/"));
-  const name = "现场照片 " + index;
-  return <figure>
-    {accepted ? <img src={src} alt={name} onError={() => setFailed(src)} /> :
-      <p className="op-photo-missing">{name}{provided ? " 暂无法预览" : " 待补"}</p>}
-    {accepted && <figcaption>{name}</figcaption>}
-  </figure>;
+  const failed = src !== undefined && (!allowed || result?.src === src && !result.ok);
+  const ready = allowed && result?.src === src && result.ok;
+  const error = () => {
+    request.current++;
+    if (allowed) setResult({ src, ok: false });
+  };
+  const load = async (image: HTMLImageElement) => {
+    if (!allowed || ready) return;
+    const ticket = ++request.current;
+    const current = () => request.current === ticket && image.isConnected;
+    try {
+      if (image.decode) await image.decode();
+      if (current()) setResult({ src, ok: true });
+    } catch {
+      if (current()) error();
+    }
+  };
+  return { src: allowed && !failed ? src : undefined, ready, failed, error, load };
 }
 
-function SlidePage({ slide, photos }: { slide: Slide; photos?: string[] }) {
+function SlidePage({ slide, pictures }: { slide: Slide; pictures: ReactNode }) {
   const { fields: f, kind, title } = slide;
   const names = Array.from({ length: 8 }, (_, i) => "分项" + (i + 1)).filter(key => f[key + "名称"]);
   return <div className={"op-slide op-" + kind}>
@@ -220,7 +239,7 @@ function SlidePage({ slide, photos }: { slide: Slide; photos?: string[] }) {
       {!names.length && <p>分项待补</p>}
     </div>}
     {kind === "photos" && <>
-      <div className="op-images">{[0, 1].map(i => <LocalPhoto key={i} src={photos?.[i]} index={i+1} provided={i < slide.photos.length} />)}</div>
+      {pictures}
       {f.缺项 && <p className="op-alert">{f.缺项}</p>}
     </>}
     {kind === "deviation" && <>
@@ -255,10 +274,36 @@ function Pager({ page, total, change }: { page: number; total: number; change: (
   </nav>;
 }
 
-export default function OfficePreview({ kind, preview, revision, page, onPageChange, photos }: OfficePreviewProps) {
+export default function OfficePreview(props: OfficePreviewProps) {
+  return <PreviewContent key={props.kind + "-" + props.revision} {...props} />;
+}
+
+function PreviewContent({ kind, preview, revision, page, onPageChange, onReadyChange, photos }: OfficePreviewProps) {
   const doc = useMemo(() => parse(kind, preview), [kind, preview]);
   const total = doc?.total ?? 1;
   const current = Number.isSafeInteger(page) ? Math.min(total, Math.max(1, page)) : 1;
+  const sheet = doc?.format === "PPTX" ? doc.slides[3] : null;
+  const first = usePhoto(sheet?.photos[0] ? photos?.[0] : undefined);
+  const second = usePhoto(sheet?.photos[1] ? photos?.[1] : undefined);
+  const pair = [first, second];
+  const complete = sheet?.photos.length === 2 && sheet.fields.图片数量 === "2" && photos?.length === 2;
+  const ready = !!doc && (doc.format === "PPTX" ? complete && first.ready && second.ready :
+    doc.format === "XLSX" ? doc.net !== null : true);
+  const reported = useRef<boolean | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (onReadyChange && ready !== reported.current) {
+      reported.current = ready;
+      onReadyChange(ready);
+    }
+  }, [ready, onReadyChange]);
+  const pictures = sheet && <div className="op-images">{pair.map((photo, i) => {
+    const name = "现场照片 " + (i + 1);
+    return <figure key={i}>
+      {photo.src ? <img src={photo.src} alt={name} onLoad={e => void photo.load(e.currentTarget)} onError={photo.error} />
+        : current === 4 && <p className="op-photo-missing">{name}{sheet.photos[i] ? " 暂无法预览" : " 待补"}</p>}
+      {photo.src && current === 4 && <figcaption>{name}</figcaption>}
+    </figure>;
+  })}</div>;
   useEffect(() => {
     if (doc && current !== page) onPageChange(current);
   }, [doc, current, page, onPageChange]);
@@ -278,10 +323,15 @@ export default function OfficePreview({ kind, preview, revision, page, onPageCha
     <article className="op-paper" key={kind + "-" + revision + "-" + current}>
       {doc?.format === "XLSX" && <Ledger book={doc} page={current} change={onPageChange} />}
       {doc?.format === "DOCX" && <MinutesPage doc={doc} page={current} />}
-      {doc?.format === "PPTX" && <SlidePage slide={doc.slides[current - 1]} photos={photos} />}
+      {doc?.format === "PPTX" && <SlidePage slide={doc.slides[current - 1]} pictures={pictures} />}
       {!doc && <div className="op-empty" role="status"><h2>无法安全预览</h2>
         <p>{["weekly", "recon", "minutes"].includes(kind) ? "没有完整的结构化内容，请重新选择原件生成草稿。" : "此文件不支持本地结构化预览，未读取外部内容。"}</p></div>}
     </article>
+    {onReadyChange && sheet && current !== 4 && <div hidden>{pictures}</div>}
+    {onReadyChange && sheet && !ready && <p className="op-alert" role="status">
+      {pair.some(p => p.failed) ? "现场照片无法预览，请核对第 4 页并重新选择照片。" :
+        complete ? "正在核对两张现场照片，载入完成后可继续。" : "周报需有两张可预览的现场照片，请等待载入或核对第 4 页。"}
+    </p>}
     <div className="op-controls">
       <span>结构化预览</span>
       {doc && <Pager page={current} total={total} change={onPageChange} />}

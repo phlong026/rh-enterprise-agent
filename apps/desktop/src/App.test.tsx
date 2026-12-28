@@ -229,7 +229,9 @@ it("从项目与搜索新建时不会恢复离开项目时失效的技能",async
 
 it("窗口重新聚焦时在任务号和版本均未改变的情况下撤下已失效的预览",async()=>{
  const original=vi.mocked(invoke).getMockImplementation()!;
- const ready={...job,can_finalize:true,sha256:"draft",extension:"xlsx",head:{...head,status:"review",revision:1}};
+ const ready={...job,can_finalize:true,sha256:"draft",extension:"xlsx",head:{...head,status:"review",revision:1},
+   preview:{groups:[{store:"试用",date:"2026-12-01",doc_no:"001",flow_rows:[2],ledger_rows:[2],flow_cents:100,
+     ledger_cents:100,diff_cents:0,status:"matched"}],needs_review:false,net_difference_cents:0}};
  let revoked=false;
  rows=[ready.head];
  vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>{

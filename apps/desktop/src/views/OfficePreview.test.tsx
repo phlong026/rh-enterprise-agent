@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { expect, it, vi } from "vitest";
 import OfficePreview from "./OfficePreview";
@@ -168,4 +168,142 @@ it("宿主传来的照片不是字符串时仅显示无法预览", () => {
   render(<OfficePreview {...props} page={4} photos={[{} as string, 42 as unknown as string]} />);
   expect(screen.queryByRole("img")).toBeNull();
   expect(screen.getAllByText(/暂无法预览/)).toHaveLength(2);
+});
+
+const localPhotos = ["data:image/png;base64,iVBORw0KGgoAAAAA", "data:image/jpeg;base64,/9j/AAAA"];
+
+it("T27 仅在结构可渲染且没有待复核金额时就绪，同版翻页和回调换引用不重复通知", () => {
+  const changed = vi.fn();
+  const frame = (preview: unknown, page = 1) => <OfficePreview {...props} kind="recon" page={page}
+    preview={preview} onReadyChange={ready => changed(ready)} />;
+  const { rerender } = render(frame({ groups: [null] }));
+  expect(changed.mock.calls).toEqual([[false]]);
+  rerender(frame({ ...workbook, needs_review: true }));
+  expect(changed.mock.calls).toEqual([[false]]);
+  rerender(frame(workbook));
+  rerender(frame({ ...workbook }, 2));
+  expect(changed.mock.calls).toEqual([[false], [true]]);
+  rerender(frame({}));
+  expect(changed).toHaveBeenLastCalledWith(false);
+  rerender(<OfficePreview {...props} kind="minutes" onReadyChange={changed}
+    preview={{ title: "例会", decisions: ["排定工期"], actions: [] }} />);
+  expect(changed).toHaveBeenLastCalledWith(true);
+  rerender(<OfficePreview {...props} kind="minutes" onReadyChange={changed}
+    preview={{ title: "例会", decisions: [], actions: [] }} />);
+  expect(changed).toHaveBeenLastCalledWith(false);
+});
+
+it("T27b 即使停留在封面，也等待两张本机照片实际解码。翻页后图片出错会撤销就绪", async () => {
+  const changed = vi.fn();
+  const { container, rerender } = render(<OfficePreview {...props} onReadyChange={changed} />);
+  expect(changed.mock.calls).toEqual([[false]]);
+  rerender(<OfficePreview {...props} photos={localPhotos} onReadyChange={changed} />);
+  expect(screen.queryByRole("img")).toBeNull();
+  const images = container.querySelectorAll("img");
+  expect(images).toHaveLength(2);
+  let release!: () => void;
+  images[1].decode = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+  fireEvent.load(images[0]);
+  fireEvent.load(images[1]);
+  expect(images[1].decode).toHaveBeenCalledOnce();
+  expect(changed.mock.calls).toEqual([[false]]);
+  await act(async () => release());
+  expect(changed.mock.calls).toEqual([[false], [true]]);
+  rerender(<OfficePreview {...props} page={4} photos={[...localPhotos]} onReadyChange={changed} />);
+  const visible = screen.getAllByRole("img");
+  expect(container.querySelectorAll("img")).toHaveLength(2);
+  expect(changed.mock.calls).toHaveLength(2);
+  fireEvent.error(visible[1]);
+  expect(changed.mock.calls).toEqual([[false], [true], [false]]);
+  expect(screen.getByText(/照片 2 暂无法预览/)).toBeTruthy();
+});
+
+it("T27b 图片解码失败时保留错误信息，后续翻页不会恢复就绪", async () => {
+  const changed = vi.fn();
+  const { container, rerender } = render(<OfficePreview {...props} photos={localPhotos} onReadyChange={changed} />);
+  const images = container.querySelectorAll("img");
+  expect(images).toHaveLength(2);
+  images[0].decode = vi.fn(async () => { throw Error("损坏的合成相片"); });
+  await act(async () => { fireEvent.load(images[0]); fireEvent.load(images[1]); });
+  expect(screen.getByRole("status").textContent).toContain("无法预览");
+  rerender(<OfficePreview {...props} photos={localPhotos} page={4} onReadyChange={changed} />);
+  expect(screen.getByText(/照片 1 暂无法预览/)).toBeTruthy();
+  expect(changed.mock.calls).toEqual([[false]]);
+});
+
+it("T27b 不允许缺图、外链和照片数量不符的周报就绪", () => {
+  const changed = vi.fn();
+  const { container, rerender } = render(<OfficePreview {...props} photos={localPhotos.slice(0,1)} onReadyChange={changed} />);
+  for (const img of container.querySelectorAll("img")) fireEvent.load(img);
+  rerender(<OfficePreview {...props} photos={[localPhotos[0], "https://example.org/f.jpg"]} onReadyChange={changed} />);
+  expect(container.querySelector('img[src^="https:"]')).toBeNull();
+  const missing = { pages: pages.map(p => p.kind !== "photos" ? p : { ...p, photos: ["现场照片 1"] }) };
+  rerender(<OfficePreview {...props} preview={missing} photos={localPhotos} onReadyChange={changed} />);
+  for (const img of container.querySelectorAll("img")) fireEvent.load(img);
+  expect(changed.mock.calls).toEqual([[false]]);
+});
+
+it("T27b 换版后不接受旧照片的迟到解码或失败，不能复用同名图片的就绪结果", async () => {
+  const changed = vi.fn();
+  const { container, rerender } = render(<OfficePreview {...props} photos={localPhotos} onReadyChange={changed} />);
+  const old = container.querySelectorAll("img");
+  expect(old).toHaveLength(2);
+  let finish!: () => void;
+  old[1].decode = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
+  fireEvent.load(old[0]);
+  fireEvent.load(old[1]);
+  rerender(<OfficePreview {...props} revision={3} photos={localPhotos} onReadyChange={changed} />);
+  const now = container.querySelectorAll("img");
+  expect(now[0]).not.toBe(old[0]);
+  fireEvent.load(now[0]);
+  await act(async () => finish());
+  expect(changed).not.toHaveBeenCalledWith(true);
+  fireEvent.load(now[1]);
+  fireEvent.error(old[0]);
+  expect(changed).toHaveBeenLastCalledWith(true);
+  rerender(<OfficePreview {...props} revision={4} photos={localPhotos} onReadyChange={changed} />);
+  expect(changed).toHaveBeenLastCalledWith(false);
+});
+
+it("T27b 同版重新读取时，上一组字节的解码失败不影响新图", async () => {
+  const changed = vi.fn();
+  const { container, rerender } = render(<OfficePreview {...props} photos={localPhotos} onReadyChange={changed} />);
+  const image = container.querySelector("img")!;
+  let reject!: () => void;
+  image.decode = vi.fn(() => new Promise<void>((_, fail) => { reject = () => fail(Error("旧图")); }));
+  fireEvent.load(image);
+  rerender(<OfficePreview {...props} photos={[localPhotos[0] + "AAAA", localPhotos[1]]} onReadyChange={changed} />);
+  const next = container.querySelectorAll("img");
+  next[0].decode = vi.fn(async () => {});
+  await act(async () => { fireEvent.load(next[0]); fireEvent.load(next[1]); });
+  expect(changed.mock.calls).toEqual([[false], [true]]);
+  await act(async () => reject());
+  expect(changed.mock.calls).toEqual([[false], [true]]);
+  rerender(<OfficePreview {...props} photos={[]} onReadyChange={changed} />);
+  expect(changed.mock.calls).toEqual([[false], [true], [false]]);
+});
+
+it("T27b 照片加载已报错时，迟到的解码成功不能重新开放另存", async () => {
+  const changed = vi.fn();
+  const { container } = render(<OfficePreview {...props} photos={localPhotos} onReadyChange={changed} />);
+  const images = container.querySelectorAll("img");
+  let release!: () => void;
+  images[0].decode = vi.fn(() => new Promise<void>(resolve => { release = resolve; }));
+  fireEvent.load(images[0]);
+  fireEvent.load(images[1]);
+  fireEvent.error(images[0]);
+  await act(async () => release());
+  expect(screen.getByRole("status").textContent).toContain("无法预览");
+  expect(changed.mock.calls).toEqual([[false]]);
+});
+
+it("T27a 只有明确无需复核的对账表可以另存，空值不能替代省略的空数组",()=>{
+  const ready=vi.fn();
+  const frame=(preview:unknown)=><OfficePreview {...props} kind="recon" preview={preview} onReadyChange={ready}/>;
+  const {rerender}=render(frame({...workbook,needs_review:undefined}));
+  expect(ready).toHaveBeenLastCalledWith(false);
+  rerender(frame({...workbook,review_rows:null}));
+  expect(ready).toHaveBeenLastCalledWith(false);
+  rerender(frame(workbook));
+  expect(ready).toHaveBeenLastCalledWith(true);
 });
