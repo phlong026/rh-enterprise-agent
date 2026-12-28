@@ -5,6 +5,7 @@ mod commands;
 mod deck_publish;
 mod distribution;
 mod deck_review;
+mod deploy;
 mod egress;
 mod gateway;
 mod grant;
