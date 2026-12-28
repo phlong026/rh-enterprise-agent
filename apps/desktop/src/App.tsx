@@ -178,10 +178,10 @@ function Workbench({identity,switchTo}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView onUse={id=>onNew(draft.options.project,id)} onChange={setSkills} managed={!!identity}/>}
+       {view==="skills"&&<SkillsView onUse={id=>onNew(draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline}/>}
        {view==="timers"&&<ScheduleView managed={!!identity}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
-       {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} skills={active} update={applyJob} refresh={refresh}
+       {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}
           onSettings={()=>navigate("settings")} dropped={dropped} onDropHandled={()=>setDropped([])}/>}
        {view==="job"&&!job&&<button className="soft-btn" onClick={()=>navigate("settings")}>核对账号与设备</button>}
      </main>

@@ -7,6 +7,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Mutex;
+mod lease;
 
 #[cfg(test)]
 mod tests {
@@ -129,6 +130,7 @@ pub struct Identity {
     expires_at: u64,
     port: u16,
     pub scope: String,
+    pub offline: bool,
 }
 
 #[derive(Clone)]
@@ -137,6 +139,7 @@ struct Session {
     identity: Identity,
     token: String,
     key: String,
+    lease: Option<lease::Lease>,
 }
 
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
@@ -158,7 +161,7 @@ pub(super) fn active_root(local: PathBuf) -> Result<PathBuf, String> {
 pub(super) fn scope(root: &Path) -> Result<String, String> {
     let state = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
     match state.as_ref() {
-        Some(s) if s.root == root && s.identity.expires_at > now() => Ok(s.identity.scope.clone()),
+        Some(s) if s.root == root && s.valid() => Ok(s.identity.scope.clone()),
         None if !is_managed(root) => Ok("local".into()),
         _ => Err(SESSION_ERR.into()),
     }
@@ -172,7 +175,15 @@ pub(crate) fn with_current<T>(
 ) -> Result<T, String> {
     let state = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
     let ok = match state.as_ref() {
-        Some(s) => s.root == root && s.identity.scope == expected && s.identity.expires_at > now(),
+        Some(s) => {
+            if s.root != root || s.identity.scope != expected || !s.valid() {
+                return Err(SESSION_ERR.into());
+            }
+            if s.lease.is_some() {
+                s.policy()?;
+            }
+            true
+        }
         None => !is_managed(root) && expected == "local",
     };
     if !ok {
@@ -207,21 +218,36 @@ fn verify_and_remember(root: &Path, key: &str, role: &str, p: &RolePolicy) -> Re
     if role != p.role || p.valid_until <= now() {
         return Err(SESSION_ERR.into());
     }
+    verify_policy(key, p, now(), 0)?;
+    remember_sequence(root, p.revocation_seq, false)
+}
+
+fn remember_sequence(root: &Path, seq: u64, strict: bool) -> Result<(), String> {
+    use rusqlite::{OptionalExtension, TransactionBehavior};
     let _write = POLICY_WRITE.lock().map_err(|_| SESSION_ERR)?;
-    let store = Store::open(&root.join("db"), "local", "default").map_err(|e| e.to_string())?;
-    let old = store
-        .get_meta("trusted_sequence")
-        .map_err(|e| e.to_string())?
+    let mut store = Store::open(&root.join("db"), "local", "default").map_err(|_| SESSION_ERR)?;
+    let tx = store
+        .conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|_| SESSION_ERR)?;
+    let old = tx
+        .query_row(
+            "SELECT value FROM meta WHERE key='trusted_sequence'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|_| SESSION_ERR)?
         .map(|s| s.parse::<u64>())
         .transpose()
         .map_err(|_| SESSION_ERR)?;
-    verify_policy(key, p, now(), old.unwrap_or(0))?;
-    if old != Some(p.revocation_seq) {
-        store
-            .set_meta("trusted_sequence", &p.revocation_seq.to_string())
-            .map_err(|e| e.to_string())?;
+    if old.is_some_and(|v| v > seq || (strict && v == seq)) {
+        return Err("已收到更新的企业策略，旧授权不能继续使用".into());
     }
-    Ok(())
+    if old != Some(seq) {
+        tx.execute("INSERT INTO meta(key,value) VALUES('trusted_sequence',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[seq.to_string()]).map_err(|_|SESSION_ERR)?;
+    }
+    tx.commit().map_err(|_| SESSION_ERR.into())
 }
 
 fn session_for(root: &Path) -> Result<Session, String> {
@@ -229,18 +255,33 @@ fn session_for(root: &Path) -> Result<Session, String> {
         .lock()
         .map_err(|_| SESSION_ERR)?
         .as_ref()
-        .filter(|s| s.root == root && s.identity.expires_at > now())
+        .filter(|s| s.root == root && s.valid())
         .cloned()
         .ok_or_else(|| SESSION_ERR.into())
 }
 
 impl Session {
+    fn valid(&self) -> bool {
+        let wall = now();
+        wall < self.identity.expires_at
+            && self.lease.as_ref().is_none_or(|lease| lease.valid_at(wall))
+    }
     fn fetch(&self, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        if self.lease.is_some() {
+            return Err(lease::OFFLINE.into());
+        }
         transport::request(self.identity.port, path, Some(&self.token), body, 6, || {
             false
         })
     }
     fn policy(&self) -> Result<RolePolicy, String> {
+        if let Some(lease) = &self.lease {
+            if !self.valid() {
+                return Err(SESSION_ERR.into());
+            }
+            verify_and_remember(&self.root, &self.key, &self.identity.role, &lease.policy)?;
+            return Ok(lease.policy.clone());
+        }
         let mut body = self.fetch("/v1/policy", None)?;
         let p: RolePolicy =
             serde_json::from_value(body["policy"].take()).map_err(|_| SESSION_ERR)?;
@@ -394,6 +435,9 @@ pub(super) fn infer(
 ) -> Result<Value, String> {
     let s = session_for(root)?;
     s.policy()?;
+    if s.lease.is_some() {
+        return Err(lease::OFFLINE.into());
+    }
     let body = json!({"request_id":id,"model":model,"confidential":true,"summary_fields":fields});
     let result = transport::request(
         s.identity.port,
@@ -448,12 +492,14 @@ pub(super) fn pair(local: &Path, info: Pairing) -> Result<Identity, String> {
         expires_at: issued["expires_at"].as_u64().ok_or(BIND_ERR)?,
         port: info.port,
         scope: crate::crypto::random_token("workspace")?,
+        offline: false,
     };
     let session = Session {
         identity: identity.clone(),
         root,
         token: required(&issued, "credential_token")?.into(),
         key: info.public_key_hex,
+        lease: None,
     };
     session.policy()?;
     let mut active = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
@@ -480,7 +526,7 @@ pub fn current_identity() -> Result<Option<Identity>, String> {
 
 pub(super) fn sign_out() -> Result<(), String> {
     let active = ACTIVE.lock().map_err(|_| SESSION_ERR)?.take();
-    if let Some(s) = active {
+    if let Some(s) = active.filter(|s| s.lease.is_none()) {
         s.fetch("/v1/auth/logout", Some(&json!({})))
             .map_err(|_| "本机已退出。企业服务未确认注销，请管理员核对该设备会话".to_owned())?;
     }
@@ -490,4 +536,14 @@ pub(super) fn sign_out() -> Result<(), String> {
 #[tauri::command]
 pub async fn logout_workspace() -> Result<(), String> {
     super::blocking(sign_out).await
+}
+
+#[tauri::command]
+pub async fn enter_offline_workspace(scope: String) -> Result<Identity, String> {
+    super::blocking(move || lease::enter(&scope)).await
+}
+
+#[tauri::command]
+pub async fn import_revocation(scope: String, media: String) -> Result<u64, String> {
+    super::blocking(move || lease::apply(&scope, &media)).await
 }

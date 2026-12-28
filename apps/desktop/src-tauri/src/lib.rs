@@ -131,6 +131,8 @@ pub fn run() {
             skill_runtime::sync_enterprise_skills,
             trial::session::pair_workspace,
             trial::session::current_identity,
+            trial::session::enter_offline_workspace,
+            trial::session::import_revocation,
             trial::session::logout_workspace,
             skill_runtime::match_trial_skills,
             trial::jobs::sample_attachments,

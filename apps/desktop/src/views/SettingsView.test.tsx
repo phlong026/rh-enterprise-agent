@@ -33,3 +33,34 @@ it("注销须再次确认且切回本机工作区",async()=>{
  fireEvent.click(screen.getByRole("button",{name:"确认退出"}));
  await waitFor(()=>expect(props.onIdentity).toHaveBeenCalledWith(null));
 });
+
+it("离线切换需确认，按当前会话换取受限的新授权",async()=>{
+ const result={...identity,offline:true,scope:"offline-paired"};
+ vi.mocked(invoke).mockImplementation((async(name:string)=>name==="enter_offline_workspace"?result:{data_root:"/tmp/trial"}) as typeof invoke);
+ render(<SettingsView {...props} identity={identity}/>);
+ fireEvent.click(screen.getByRole("button",{name:"申请离线工作"}));
+ expect(invoke).not.toHaveBeenCalledWith("enter_offline_workspace",expect.anything());
+ fireEvent.click(screen.getByRole("button",{name:"确认切换离线"}));
+ await waitFor(()=>expect(props.onIdentity).toHaveBeenCalledWith(result));
+ expect(invoke).toHaveBeenCalledWith("enter_offline_workspace",{scope:"paired"});
+});
+it("离线导入撤权介质只提交给宿主，验签失败保留会话，成功后退出",async()=>{
+ const identity2={...identity,offline:true,scope:"offline"};
+ render(<SettingsView {...props} identity={identity2}/>);
+ expect(screen.queryByText(/127.0.0.1/)).toBeNull();
+ expect(screen.queryByRole("button",{name:"申请离线工作"})).toBeNull();
+ const field=screen.getByLabelText("撤权介质");
+ const apply=screen.getByRole("button",{name:"核验并执行撤权"});
+ expect((apply as HTMLButtonElement).disabled).toBe(true);
+ vi.mocked(invoke).mockRejectedValueOnce("签名或时效不符");
+ fireEvent.change(field,{target:{value:"expired"}});
+ fireEvent.click(apply);
+ expect(await screen.findByRole("alert")).toHaveProperty("textContent","签名或时效不符");
+ expect(props.onIdentity).not.toHaveBeenCalled();
+ vi.mocked(invoke).mockResolvedValueOnce(7);
+ fireEvent.change(field,{target:{value:"signed-media"}});
+ fireEvent.click(apply);
+ await waitFor(()=>expect(props.onIdentity).toHaveBeenCalledWith(null));
+ expect(invoke).toHaveBeenCalledWith("import_revocation",{scope:"offline",media:"signed-media"});
+ expect(JSON.stringify(localStorage)).not.toContain("signed-media");
+});

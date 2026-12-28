@@ -1,7 +1,7 @@
 import {invoke} from "@tauri-apps/api/core";
 import type {TrialSkill,SkillKind} from "./skillRuntime";
 
-export type Identity={tenant_id:string;subject:string;device_id:string;role:string;expires_at:number;port:number;scope:string};
+export type Identity={tenant_id:string;subject:string;device_id:string;role:string;expires_at:number;port:number;scope:string;offline?:boolean};
 export type Pairing={tenant_id:string;subject:string;device_id:string;pairing_code:string;public_key_hex:string;port?:number};
 export type FileInfo={name:string;size:number;sha256:string};
 export type Attachment=FileInfo & {id:string;expires_at:number};
@@ -47,6 +47,8 @@ export function combined(before:Attachment[],next:Attachment[]){
 }
 export const currentIdentity=()=>invoke<Identity|null>("current_identity");
 export const pair=(info:Pairing)=>invoke<Identity>("pair_workspace",{info});
+export const enterOffline=(scope:string)=>invoke<Identity>("enter_offline_workspace",{scope});
+export const importRevocation=(scope:string,media:string)=>invoke<number>("import_revocation",{scope,media});
 export const logout=()=>invoke<void>("logout_workspace");
 export const pickFiles=()=>invoke<Attachment[]>("pick_business_files");
 export const workspace=()=>invoke<{identifier:string;data_root:string;subdirs:string[]}>("workspace_info");

@@ -6,7 +6,7 @@ import type {TrialSkill} from "../lib/skillRuntime";
 import OfficePreview from "./OfficePreview";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
-type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;refresh:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
+type Props={api:TrialApi;job:Job;skills:TrialSkill[];update:(j:Job)=>void;port:number|null;managed:boolean;offline?:boolean;refresh:()=>void;onSettings:()=>void;dropped?:Attachment[];onDropHandled?:()=>void};
 type Operation="current"|"history"|"revise"|"stop";
 const generating="正在生成草稿";
 const labels:Record<string,string>={action_count:"行动项数",diff_cents:"净差（分）",actual_pct:"实际完成率（%）",plan_pct:"计划完成率（%）"};
@@ -55,7 +55,7 @@ function Approval({ticket:t,j,confirm,close,busy}:{ticket:Ticket;j:Job;confirm:(
  </dialog>;
 }
 
-export default function PreviewView({api,job:j,skills,update,port,managed,refresh,onSettings,dropped,onDropHandled}:Props){
+export default function PreviewView({api,job:j,skills,update,port,managed,offline,refresh,onSettings,dropped,onDropHandled}:Props){
  const h=j.head;
  const [old,setOld]=useState<Job|null>(null);
  const [page,setPage]=useState(1);
@@ -238,9 +238,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,refres
        <small>{review.status==="settled"?"已结算":pending?"待核对":"未完成"}{review.tokens!==null?" · "+review.tokens+" tokens":""}{review.cost_cents!==null?(managed?" · "+review.cost_cents+" 试用积分":" · 本机执行"):""}</small>
        <details><summary>请求记录</summary><div className="facts"><span>请求号</span><code>{review.request_id}</code>
          <span>模型标识</span><code>{review.model||"旧版本未记录"}</code></div></details>
-       {pending&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"))} disabled={!!busy}>{managed?"查询原请求":"停止等待本机模型"}</button>}
+       {pending&&!offline&&<button className="soft-btn" onClick={()=>run("正在核对请求",()=>api.action(h,"check_model"))} disabled={!!busy}>{managed?"查询原请求":"停止等待本机模型"}</button>}
      </>}
-     {reviewable&&(!review||["failed","cancelled"].includes(review.status))&&<>
+     {offline&&<p>离线期间暂停模型复核和查单。重新配对后可继续查询原请求。</p>}
+     {!offline&&reviewable&&(!review||["failed","cancelled"].includes(review.status))&&<>
        <p>只发送下列数字，建议单独展示，不写入成果。</p>
        <div className="row">{Object.entries(j.approved_fields??{}).map(([field,value])=><strong key={field}>{labels[field]} {value}</strong>)}</div>
        {managed||port?<><p>{managed?"企业试用网关 · 按测试积分结算":"本机 127.0.0.1:"+port}</p>

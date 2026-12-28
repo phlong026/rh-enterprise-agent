@@ -58,6 +58,8 @@ jobs:
           node scripts/verify-managed.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/verify-managed.mjs --default-route
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/verify-managed.mjs --offline
       - name: 打包同一运行时并校验脚本
         run: node --test scripts/windows/scripts.test.mjs scripts/build-trial.test.mjs
       - name: 构建 Windows x64 试用程序

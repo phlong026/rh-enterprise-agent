@@ -10,6 +10,7 @@ type Props = {
   onUse?: (skillId: string) => void;
   onChange?: (rows: TrialSkill[]) => void;
   managed?: boolean;
+  offline?: boolean;
 };
 type InventoryLine = { filename: string; verdict: string; detail: string };
 type Review = {
@@ -175,7 +176,7 @@ export default function SkillsView(props: Props) {
   return <SkillCatalog key={props.managed ? "managed" : "local"} {...props} />;
 }
 
-function SkillCatalog({ onUse, onChange, managed = false }: Props) {
+function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Props) {
   const [showExamples, setShowExamples] = useState(false);
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
@@ -314,7 +315,7 @@ function SkillCatalog({ onUse, onChange, managed = false }: Props) {
         onClick={() => { setTab(id); setShowExamples(false); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
         {id === "enterprise" ? "企业技能" : "我的技能"}
       </button>)}
-      {managed && tab === "enterprise" && <button className="skill-sync" disabled={busy}
+      {managed && !offline && tab === "enterprise" && <button className="skill-sync" disabled={busy}
         onClick={() => mutate(syncEnterpriseSkills, "已核对企业目录。新版本需申请生效。")}>同步企业技能</button>}
     </div>
     {!managed && tab === "personal" && <section className="skill-samples">
@@ -382,6 +383,7 @@ function SkillCatalog({ onUse, onChange, managed = false }: Props) {
     </section>}
     <footer className="skill-help">
       {tab === "personal" ? "只支持声明式办公技能。ZIP 或 SKILL.md 最大 16 MiB，不自动安装依赖。" :
+        offline ? "已离线，仅可使用切换前已经同步并生效的获准技能。" :
         managed ? "这里只显示当前岗位获准的技能。首次同步后，请核对版本并申请生效。" :
           "当前显示随应用安装的技能。配对企业服务后可同步岗位技能。"}
     </footer>

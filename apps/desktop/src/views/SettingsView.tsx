@@ -1,5 +1,5 @@
 import {useEffect,useState} from "react";
-import {pair,workspace,logout,timeText,type Pairing,type Identity} from "../lib/trial";
+import {enterOffline,importRevocation,pair,workspace,logout,timeText,type Pairing,type Identity} from "../lib/trial";
 type Props={identity:Identity|null;port:number|null;onPort:(port:number|null)=>void;onIdentity:(value:Identity|null)=>void};
 export default function SettingsView({identity,port,onPort,onIdentity}:Props){
  const [number,setNumber]=useState(String(port??18638));
@@ -9,6 +9,8 @@ export default function SettingsView({identity,port,onPort,onIdentity}:Props){
  const [root,setRoot]=useState("");
  const [busy,setBusy]=useState(false);
  const [exit,setExit]=useState(false);
+ const [offlinePrompt,setOfflinePrompt]=useState(false);
+ const [media,setMedia]=useState("");
  useEffect(()=>{let current=true;workspace().then(v=>{if(current)setRoot(v.data_root);}).catch(e=>{if(current)setError(String(e));});return()=>{current=false;};},[identity]);
  function save(){
     const value=Number(number);setMessage("");
@@ -31,14 +33,41 @@ export default function SettingsView({identity,port,onPort,onIdentity}:Props){
     catch(e){window.alert(String(e));}
     finally{setBusy(false);setJson("");onIdentity(null);}
  }
+ async function switchOffline(){
+    if(!identity||busy||identity.offline)return;
+    setBusy(true);setError("");
+    try{onIdentity(await enterOffline(identity.scope));}
+    catch(e){setError(String(e));}
+    finally{setOfflinePrompt(false);setBusy(false);}
+ }
+ async function applyMedia(){
+    if(!identity?.offline||busy||!media.trim())return;
+    setBusy(true);setError("");
+    try{
+      await importRevocation(identity.scope,media.trim());
+      setMedia("");onIdentity(null);
+    }catch(e){setError(String(e));}finally{setBusy(false);}
+ }
  return <section className="settings page-width">
     <h1 data-testid="view-title">账号与设置</h1>
     <div className="paper settings-block">
        <h2>{identity?"企业工作区":"本机工作区"}</h2>
        {identity?<><p>{identity.tenant_id} · {identity.subject} · {identity.role}</p>
         <p>设备 {identity.device_id}　会话有效至 {timeText(identity.expires_at)}</p>
-        <p>企业服务 127.0.0.1:{identity.port}　模型由企业管理台指定。仅在复核时发送获准的数字汇总。</p>
-        {!exit?<button className="soft-btn" onClick={()=>setExit(true)}>退出企业</button>:
+        {identity.offline?<><p>离线工作中。仅可使用已获准并在本机生效的技能。到期、退出或重启后需要重新配对。</p>
+          <label className="stack">撤权介质<input value={media} autoComplete="off" maxLength={2048} onChange={e=>setMedia(e.target.value)} placeholder="粘贴管理员签发的撤权 JSON"/></label>
+          <p>核验通过后立即退出旧会话。未完成的另存审批将失效。</p>
+          <button className="soft-btn" onClick={applyMedia} disabled={busy||!media.trim()}>核验并执行撤权</button>
+        </>:<>
+          <p>企业服务 127.0.0.1:{identity.port}　模型由企业管理台指定。仅在复核时发送获准的数字汇总。</p>
+          {!offlinePrompt?<button className="soft-btn" disabled={busy||exit} onClick={()=>setOfflinePrompt(true)}>申请离线工作</button>:
+           <div role="alertdialog" aria-label="切换离线工作">
+            <p>请先同步并启用所需的企业技能。切换会清除当前输入和在线凭据，停止模型与同步服务。授权最长 30 分钟，回到在线模式需重新配对。</p>
+            <div className="row"><button className="dark-btn" onClick={switchOffline} disabled={busy}>确认切换离线</button>
+            <button className="soft-btn" disabled={busy} onClick={()=>setOfflinePrompt(false)}>取消</button></div>
+           </div>}
+        </>}
+        {!exit?<button className="soft-btn" disabled={busy||offlinePrompt} onClick={()=>setExit(true)}>退出企业</button>:
         <div role="alertdialog" aria-label="退出企业"><p>本机将清除当前会话、临时选择和未提交的输入。企业任务保留在独立工作区。</p>
         <div className="row"><button className="dark-btn" disabled={busy} onClick={disconnect}>确认退出</button><button className="soft-btn" onClick={()=>setExit(false)}>取消</button></div></div>}</>:
         <><p>当前可用本机文件、技能和离线办公。原件只读，每次另存都要确认。</p>

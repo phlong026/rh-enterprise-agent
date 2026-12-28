@@ -15,7 +15,7 @@ export default function Sidebar({active,identity,onSelect,onOpen,rows,current,co
       {rows.slice(0,18).map(h=><button key={h.id} aria-current={active==="job"&&current===h.id?"page":undefined} title={h.title} onClick={()=>onOpen(h.id)}>{h.title}</button>)}
     </section>}
     <button className="rail-user" aria-label="账号与设置" onClick={()=>onSelect("settings")} aria-current={active==="settings"?"page":undefined}>
-      <span className="portrait"><Icon name="user" size={17}/></span><span>{identity?.subject??"本机用户"}</span>
+      <span className="portrait"><Icon name="user" size={17}/></span><span>{identity?.offline?"离线 · ":""}{identity?.subject??"本机用户"}</span>
       <Icon name="settings" size={17}/>
     </button>
   </aside>;
