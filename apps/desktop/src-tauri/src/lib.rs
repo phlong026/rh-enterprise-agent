@@ -8,6 +8,7 @@ mod migration;
 mod paths;
 mod preview;
 mod progress;
+mod recovery;
 mod skill_guard;
 mod skill_match;
 mod skillpack;
