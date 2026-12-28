@@ -3,6 +3,7 @@ mod index;
 mod paths;
 mod preview;
 mod progress;
+mod skill_match;
 mod skillpack;
 mod settings;
 mod sidecar;
