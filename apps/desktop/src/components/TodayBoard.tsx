@@ -24,12 +24,14 @@ function Section({
   cards,
   testId,
   onAdvance,
+  onPreview,
   busy = false,
 }: {
   title: string;
   cards: TaskCard[];
   testId: string;
   onAdvance?: (title: string, kind: string) => void;
+  onPreview?: (taskId: string) => void;
   busy?: boolean;
 }) {
   return (
@@ -72,6 +74,15 @@ function Section({
                     {action.label}
                   </button>
                 )}
+                {onPreview && (
+                  <button
+                    data-testid={`preview-${card.task_id}`}
+                    className="rounded-lg border border-slate-200 px-2 py-1 text-[10px] text-slate-600"
+                    onClick={() => onPreview(card.task_id)}
+                  >
+                    预览
+                  </button>
+                )}
               </span>
             </li>
           );
@@ -82,7 +93,7 @@ function Section({
   );
 }
 
-function TodayBoardView() {
+function TodayBoardView({ onPreview }: { onPreview?: (taskId: string) => void }) {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -124,9 +135,10 @@ function TodayBoardView() {
         cards={board.waiting_confirm}
         testId="group-waiting"
         onAdvance={handleAdvance}
+        onPreview={onPreview}
         busy={busy}
       />
-      <Section title="处理中" cards={board.running} testId="group-running" onAdvance={handleAdvance} busy={busy} />
+      <Section title="处理中" cards={board.running} testId="group-running" onAdvance={handleAdvance} onPreview={onPreview} busy={busy} />
       <Section title="已完成" cards={board.done} testId="group-done" />
     </div>
   );

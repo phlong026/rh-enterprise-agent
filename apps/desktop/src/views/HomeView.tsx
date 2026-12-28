@@ -13,6 +13,7 @@ interface HomeViewProps {
   submitting: boolean;
   receipt: TaskSubmission | null;
   error: string | null;
+  onPreview: (taskId: string) => void;
 }
 
 function HomeView(props: HomeViewProps) {
@@ -45,7 +46,7 @@ function HomeView(props: HomeViewProps) {
         </p>
       )}
 
-      <TodayBoardView />
+      <TodayBoardView onPreview={props.onPreview} />
 
       <p className="mt-6 text-sm text-slate-400">
         继续整理项目周报 →（恢复最近任务在 T07 打通）

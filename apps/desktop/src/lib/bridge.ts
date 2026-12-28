@@ -111,3 +111,24 @@ export const setSkillEnabled = (
 export const requestSkillActivation = (
   skillId: string,
 ): Promise<SkillRow[]> => invoke("request_skill_activation", { skillId });
+
+// ---- 预览框架与请求隔离（T09）----
+
+export interface RenderedPage {
+  request_id: string;
+  subject: string;
+  task_id: string;
+  artifact_id: string;
+  revision: number;
+  page: number;
+  total_pages: number;
+  content: string;
+}
+
+export const previewPage = (taskId: string, page: number): Promise<RenderedPage> =>
+  invoke("preview_page", { taskId, page });
+
+export const finalizePreview = (presentedRevision: number): Promise<string> =>
+  invoke("finalize_preview", { presentedRevision });
+
+export const replaceSampleFile = (): Promise<number> => invoke("replace_sample_file");

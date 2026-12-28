@@ -2,7 +2,7 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
-import { advanceTask, fetchWorkspace, listProjects, listSamples, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
+import { advanceTask, fetchWorkspace, finalizePreview, listProjects, listSamples, previewPage, replaceSampleFile, searchSkills, searchLocal, submitTask, todayBoard } from "./lib/bridge";
 
 vi.mock("./lib/bridge", () => ({
   fetchWorkspace: vi.fn(),
@@ -15,6 +15,9 @@ vi.mock("./lib/bridge", () => ({
   searchSkills: vi.fn(),
   setSkillEnabled: vi.fn(),
   requestSkillActivation: vi.fn(),
+  previewPage: vi.fn(),
+  finalizePreview: vi.fn(),
+  replaceSampleFile: vi.fn(),
 }));
 
 const workspaceFixture = {
@@ -37,6 +40,18 @@ function setupBridge() {
   vi.mocked(todayBoard).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
   vi.mocked(advanceTask).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
   vi.mocked(searchSkills).mockResolvedValue([]);
+  vi.mocked(previewPage).mockResolvedValue({
+    request_id: "pv-x",
+    subject: "local",
+    task_id: "t-x",
+    artifact_id: "sample-weekly",
+    revision: 1,
+    page: 1,
+    total_pages: 6,
+    content: "样例内容 第 1/6 页 · v1",
+  });
+  vi.mocked(finalizePreview).mockResolvedValue("定稿通过（v1）");
+  vi.mocked(replaceSampleFile).mockResolvedValue(2);
 }
 
 function typeDraft(text: string) {
