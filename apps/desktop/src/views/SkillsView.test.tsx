@@ -355,3 +355,46 @@ it("安装前逐项显示用户声明的资源许可与项目限制", async()=>{
     expect(block.textContent).toContain(label);
   }
 });
+
+it("按需检查本机扫描器，停机后可以重试，不能把恢复误当成已激活", async () => {
+  let healthy = false;
+  call.mockImplementation(async cmd => {
+    if (cmd === "trial_skill_scan_health") return {ready:healthy,engine:"local-v1",policy_digest:"f".repeat(64),checked_at:1690000000000,reason:healthy?"":"扫描暂停，技能仅可隔离待审"};
+    return catalog;
+  });
+  render(<SkillsView/>);
+  await screen.findByTestId("skill-builtin-weekly");
+  fireEvent.click(screen.getByRole("button", {name:"检查扫描器"}));
+  expect((await screen.findByTestId("scan-status")).textContent).toContain("仅可隔离待审");
+  healthy = true;
+  fireEvent.click(screen.getByRole("button", {name:"重新检查"}));
+  await waitFor(() => expect(screen.getByTestId("scan-status").textContent).toContain("扫描器可用"));
+  expect(screen.getByTestId("scan-status").textContent).toContain("local-v1");
+  expect(screen.getByTestId("scan-status").textContent).not.toContain("仅可隔离待审");
+  expect(call.mock.calls.map(([cmd]) => cmd)).toEqual(["list_trial_skills","trial_skill_scan_health","trial_skill_scan_health"]);
+});
+
+it("核验中断时单包和批量盘点都说明待审，不会承诺可安装或自动启用", async () => {
+  const pending = {...personal, state:"quarantined", reason:"扫描器未响应，暂不可用"};
+  let saved = false;
+  call.mockImplementation(async cmd => {
+    if (cmd === "inspect_trial_skill") return {item:pending,current_version:null,duplicate:false};
+    if (cmd === "install_trial_skill") { saved=true;throw "已保存待审，扫描器恢复后请重新核验"; }
+    return saved?[pending]:[];
+  });
+  render(<SkillsView/>);
+  personalTab();
+  const files = [new File(["sample"], "sample.zip")];
+  fireEvent.change(await screen.findByTestId("skill-inventory-files"), {target:{files}});
+  const results = await screen.findByTestId("skill-inventory-results");
+  expect(results.textContent).toContain("隔离待审");
+  expect(results.textContent).not.toContain("可安装");
+  fireEvent.change(screen.getByTestId("skill-file"), {target:{files}});
+  const review = await screen.findByTestId("skill-review");
+  expect(review.textContent).toContain(pending.reason);
+  expect(review.textContent).not.toContain("预检通过");
+  fireEvent.click(within(review).getByRole("button", {name:"仅保存待审"}));
+  expect((await screen.findByRole("alert")).textContent).toContain("重新核验");
+  expect(await screen.findByRole("button", {name:"重新核验"})).toBeTruthy();
+  expect(call.mock.calls.some(([cmd]) => cmd==="activate_trial_skill")).toBe(false);
+});

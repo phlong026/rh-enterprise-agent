@@ -94,6 +94,14 @@ export function readSkillFile(file: File): Promise<SkillUpload> {
 }
 
 export const listTrialSkills = () => invoke<TrialSkill[]>("list_trial_skills");
+export interface ScanHealth {
+  ready: boolean;
+  engine: string;
+  policy_digest: string;
+  checked_at: number;
+  reason: string;
+}
+export const scanHealth = () => invoke<ScanHealth>("trial_skill_scan_health");
 export const sampleSkillPackage = (kind: SampleSkillKind) => invoke<SkillUpload>("sample_skill_package", { kind });
 export const inspectTrialSkill = (file: SkillUpload) => invoke<SkillInspection>("inspect_trial_skill", { ...file });
 export const installTrialSkill = (file: SkillUpload, digest: string) =>

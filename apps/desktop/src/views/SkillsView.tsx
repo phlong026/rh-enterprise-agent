@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
-  listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, syncEnterpriseSkills,
+  listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, scanHealth, syncEnterpriseSkills,
+  type ScanHealth,
   type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
 import "./SkillsView.css";
@@ -201,6 +202,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [scan, setScan] = useState<ScanHealth | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const generation = useRef(0);
   const [refresh, setRefresh] = useState(0);
@@ -271,7 +273,9 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
         try {
           const { item, duplicate } = await inspectTrialSkill(await readSkillFile(file));
           const detail = [item.name, "v" + item.version, actions[item.kind], item.license, item.files.length + " 个文件", (item.workflow?.length ?? 0) + " 个步骤"].join(" · ");
-          results.push({ filename: file.name, verdict: duplicate ? "已安装" : "可安装", detail });
+          results.push(item.state === "quarantined"
+            ? { filename: file.name, verdict: "隔离待审", detail: item.reason || "请在扫描器可用后重新核验。" }
+            : { filename: file.name, verdict: duplicate ? "已安装" : "可安装", detail });
         } catch (err) {
           const detail = String(err);
           const adapt = ["适配", "依赖", "缺少", "请选择"].some((v) => detail.includes(v));
@@ -287,7 +291,8 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
       const upload = r.upload;
       setQuery("");
       setTab("personal");
-      mutate(() => installTrialSkill(upload, r.item.digest), "已安装到我的技能。申请生效后才能选用。");
+      mutate(() => installTrialSkill(upload, r.item.digest), r.item.state === "quarantined"
+        ? "已保存到我的技能。请核对状态并重新核验。" : "已安装到我的技能。申请生效后才能选用。");
     } else {
       mutate(() => activateTrialSkill(r.item, r.rollback), "已生效，当前使用 v" + r.item.version);
     }
@@ -330,7 +335,15 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
       </button>)}
       {managed && !offline && tab === "enterprise" && <button className="skill-sync" disabled={busy}
         onClick={() => mutate(syncEnterpriseSkills, "已核对企业目录。新版本需申请生效。")}>同步企业技能</button>}
+      <button className="skill-sync" disabled={busy || loading} onClick={() => void perform(async () => {
+        setScan(null);
+        setScan(await scanHealth());
+      })}>{scan ? "重新检查" : "检查扫描器"}</button>
     </div>
+    {scan && <p data-testid="scan-status" role="status" className={scan.ready ? "skill-status" : "skill-warning"}>
+      {scan.ready ? "扫描器可用。已隔离的技能需逐个重新核验。" : scan.reason || "扫描器暂不可用，技能仅可隔离待审。"}
+      <span title={scan.policy_digest}> {scan.engine} · {new Date(scan.checked_at).toLocaleTimeString("zh-CN")}</span>
+    </p>}
     {!managed && tab === "personal" && <section className="skill-samples">
       <button type="button" data-testid="bundled-skills" className="skill-samples-toggle"
         disabled={busy} aria-expanded={showExamples} aria-controls="skill-examples"
@@ -359,14 +372,17 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false }: Pro
     {notice && <p role="status" className="skill-status">{notice}</p>}
     {review && <section data-testid="skill-review" className="skill-review" aria-label="核对技能">
       <h2>{review.item.name} · {review.current ? "v" + review.current.version + " → " : ""}v{review.item.version}</h2>
-      <p>{review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
+      <p>{review.item.state === "quarantined" ? review.upload
+        ? review.item.reason || "暂时只能隔离待审，不能启用。" : "重新核验通过后才能生效，若失败将继续隔离。"
+        : review.duplicate ? "此版本已安装，未重复写入。" : review.upload ? "本机预检通过。安装后仍需申请生效。" : "切换后，新任务将使用所选版本。"}</p>
       <Meta row={review.item} before={review.current} />
       <p>只运行列出的本机动作和获准步骤，不执行脚本或访问外网。</p>
       <div className="skill-review-actions">
         <button disabled={busy} onClick={() => setReview(null)}>{review.duplicate ? "关闭" : "取消"}</button>
         {!review.duplicate && <button className="skill-primary" data-testid={review.upload ? "confirm-install" : "confirm-version"}
           disabled={busy} onClick={() => confirm(review)}>
-          {review.upload ? "确认安装" : review.rollback ? "确认回退" : "确认生效"}
+          {review.item.state === "quarantined" ? (review.upload ? "仅保存待审" : "确认重新核验")
+            : review.upload ? "确认安装" : review.rollback ? "确认回退" : "确认生效"}
         </button>}
       </div>
     </section>}
