@@ -566,3 +566,5 @@ fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
         v2.batch.as_ref().unwrap().digest
     );
 }
+
+mod egress;
