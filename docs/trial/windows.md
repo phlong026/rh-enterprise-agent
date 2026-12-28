@@ -39,3 +39,7 @@ Install.cmd -Silent -InstallDir "%LOCALAPPDATA%\Programs\Ronghe Trial Next" -NoS
 - [Windows 验收脚本](../../scripts/windows/Test-Trial.ps1)使用带中文及空格的独立临时目录。先验证非空目录拒绝、安装和重复安装保护，再运行**安装后的可执行文件**并传入 `--trial-smoke`。在 GitHub Actions 环境中还校验当前用户的开始菜单快捷方式。脚本要求进程成功退出、报告显示 Windows x64、三类成果各一份、六个异常样例拦截，并逐个复算工作目录下 XLSX、PPTX 和 DOCX 的 SHA-256。
 - 脚本还验证卸载后改动的文件、新增资料和业务成果均保留，清洁安装可完整卸载，缺损安装源会被拒绝。全程成功才把应用原始报告复制到 ZIP 所在目录的 `report.json`。验收命令使用独立的合成资料，不覆盖当前用户真实工作区。
 - 非 Windows 节点可以运行 `node --test scripts/windows/scripts.test.mjs` 检查入口、编码与验收脚本中的必要断言。该结果不能证明 Windows 安装成功。实际交付以对应提交的 Windows CI 状态和上传制品为准。WebView2 图形交互、真实企业设备安全策略、长时间运行及打印效果仍需设备试用。
+
+## 安装后模型协议对照
+
+Windows CI 使用试装目录内的 Node 运行 [独立观察器](../../scripts/probe-local-model/installed.mjs)。临时服务先独占 127.0.0.1 的 18638 端口，再以 `--trial-ui-model` 打开一份隔离的已安装界面。如果端口已被其他程序使用，验收立即中止。观察器仅对三种合成材料分别接受一次规划、一次复核。返回的计数各不相同，须与相应界面回执逐笔吻合。证据文件 `ui-loopback-fixture.json` 中的 `real_model` 固定为 false。这一项能验证安装后的请求内容和交互，不能说明 Windows 上已有模型或模型推理质量。真实回环试验另见[本机模型复验](local-model-test.md)。

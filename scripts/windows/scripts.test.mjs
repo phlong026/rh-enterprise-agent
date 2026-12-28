@@ -88,3 +88,11 @@ test("在 Windows 已安装程序中驱动三类技能与预览界面并核对�
   const ci=load("../../.github/workflows/ci.yml");
   assert.ok(ci.includes("dist/ui-report.json"));
 });
+
+test("安装版在独立测试端点核对六次协议请求，随包 Node 驱动且证据单列",()=>{
+  const script=load("Test-Trial.ps1");
+  assert.ok(script.includes("probe-local-model\\installed.mjs"));
+  assert.ok(script.includes("--fixture"));
+  assert.ok(script.includes("ui-loopback-fixture.json"));
+  assert.ok(load("../../.github/workflows/ci.yml").includes("dist/ui-loopback-fixture.json"));
+});

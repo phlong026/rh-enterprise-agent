@@ -116,6 +116,10 @@ foreach ($item in $ui.artifacts) {
 Write-Host '已在安装后的 WebView 实测中文首屏、技能导入、激活、传入材料、预览核对、清单确认及另存回执。'
 
 if ($env:GITHUB_ACTIONS -eq 'true') {
+    $observer = Join-Path $PSScriptRoot '..\probe-local-model\installed.mjs'
+    $fixture = Join-Path $output 'ui-loopback-fixture.json'
+    & (Join-Path $dest 'runtime\node.exe') $observer --fixture $app $fixture
+    if ($LASTEXITCODE -ne 0 -or -not [IO.File]::Exists($fixture)) { throw '安装版的六次本机协议对照未完成。' }
     $qa = Join-Path $PSScriptRoot '..\check-installed\check_installed.py'
     $evidence = Join-Path $output 'offline-audit'
     & python -B $qa $dest --require-workflow --out $evidence

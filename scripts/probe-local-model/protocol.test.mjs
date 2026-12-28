@@ -56,3 +56,33 @@ test("双任务可互换顺序，重复、缺项、越序或模拟停止后请�
   for(const calls of [[],success.slice(0,5),["minutes.plan","minutes.plan",...success.slice(2)],
     ["weekly.plan",...success.slice(1)],[...success,"minutes.plan"]])assert.throws(()=>checkSchedule(calls));
 });
+
+test("双端安装版的协议对照须实收六次请求并逐笔对到界面回执",async()=>{
+  const {installedObserver}=await import("./installed.mjs");
+  const items=[
+    ["weekly",{documents:0,images:2,tables:1},{actual_pct:74,plan_pct:79}],
+    ["recon",{documents:0,images:0,tables:2},{diff_cents:-8000}],
+    ["minutes",{documents:1,images:0,tables:0},{action_count:2}],
+  ];
+  const probe=installedObserver();
+  const report={os:"windows",arch:"x86_64",source:"packaged_webview",verified:true,model_calls:6,artifacts:[]};
+  assert.throws(()=>probe.verify(report));
+  for(const [kind,counts,fields] of items){
+    const a=probe.receive(body(plan,counts)), b=probe.receive(body(advice,fields));
+    report.artifacts.push({kind,model:{planning:{kind,tokens:inspectResponse(kind+".plan",a)},
+      review:{fields,status:"settled",route:"local",tokens:inspectResponse(kind+".review",b)}}});
+  }
+  const result=probe.verify(report);
+  assert.equal(result.real_model,false);
+  assert.equal(result.confirmed_requests,6);
+  assert.throws(()=>probe.verify({...report,model_calls:0}));
+  assert.throws(()=>probe.verify({...report,artifacts:report.artifacts.slice(0,2)}));
+  const changed=structuredClone(report);
+  changed.artifacts[2].model.review.tokens=changed.artifacts[0].model.review.tokens;
+  assert.throws(()=>probe.verify(changed));
+  assert.throws(()=>probe.receive(body(plan,items[0][1])));
+  assert.throws(()=>probe.verify(report));
+  const wrong=installedObserver();
+  assert.throws(()=>wrong.receive(body(advice,items[0][2])));
+  assert.throws(()=>wrong.receive(body(plan,items[0][1])));
+});

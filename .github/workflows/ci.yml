@@ -99,6 +99,7 @@ jobs:
             dist/Ronghe-Trial-windows-x64.zip.sha256
             dist/report.json
             dist/ui-report.json
+            dist/ui-loopback-fixture.json
             dist/offline-audit/audit.json
             dist/offline-audit/first/
             dist/offline-audit/relaunch/report.json
