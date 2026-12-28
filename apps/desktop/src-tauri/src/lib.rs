@@ -15,6 +15,7 @@ mod migration;
 mod memory;
 mod minutes;
 mod netcheck;
+mod offline_install;
 mod org;
 mod paths;
 mod policy;
