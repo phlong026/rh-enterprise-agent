@@ -426,26 +426,91 @@ fn parse_entries(dtos: Vec<PackEntryDto>) -> Result<Vec<crate::skillpack::PackEn
         .collect()
 }
 
-/// 离线导入技能包：整包校验-暂存-原子安装（AC11A/B、V2-02）。拒绝原因原文返回。
+/// 逐包许可登记（T12 / V2-03）。
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+pub struct LicenseRecordDto {
+    #[serde(default)]
+    pub root_license: String,
+    #[serde(default)]
+    pub local_clauses: Vec<String>,
+    #[serde(default)]
+    pub fonts: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub distribution: String,
+    #[serde(default)]
+    pub evidence: String,
+}
+
+/// 离线导入技能包：来源验签 → 许可准入 → 整包校验-暂存-原子安装（AC11A/B、AC12A/B、V2-02/03）。
 #[tauri::command]
 pub fn import_skill_pack(
     app: tauri::AppHandle,
     entries: Vec<PackEntryDto>,
+    source: String,
+    signature: Option<String>,
+    license: Option<LicenseRecordDto>,
 ) -> Result<crate::skillpack::ImportReceipt, String> {
     use tauri::Manager;
     let parsed = parse_entries(entries)?;
+    let license_record = license
+        .map(|l| crate::source_isolation::LicenseRecord {
+            root_license: l.root_license,
+            local_clauses: l.local_clauses,
+            fonts: l.fonts,
+            dependencies: l.dependencies,
+            distribution: l.distribution,
+            evidence: l.evidence,
+            unlicensed_paths: Vec::new(),
+        })
+        .unwrap_or_else(|| crate::source_isolation::LicenseRecord {
+            root_license: String::new(),
+            local_clauses: Vec::new(),
+            fonts: Vec::new(),
+            dependencies: Vec::new(),
+            distribution: "internal-only".into(),
+            evidence: String::new(),
+            unlicensed_paths: Vec::new(),
+        });
+
+    // 许可准入（V2-03）：无许可归属的资源不入包
+    let partition = crate::source_isolation::partition_by_license(&parsed, &license_record);
+    let included: Vec<crate::skillpack::PackEntry> = parsed
+        .into_iter()
+        .filter(|e| partition.included_paths.contains(&e.path))
+        .collect();
+
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
     let store = crate::store::Store::open(&root.join("db"), LOCAL_TENANT, "default")
         .map_err(|e| e.to_string())?;
-    crate::skillpack::import(
+
+    // 企业来源验签（AC12B）：必须先于安装
+    let plan = crate::skillpack::validate(
+        &included,
+        crate::skillpack::MAX_TEMPLATE_BYTES,
+    )
+    .map_err(|e| e.to_string())?;
+    crate::source_isolation::guard_source_claim(&source, &plan.digest, signature.as_deref())
+        .map_err(|e| e.to_string())?;
+
+    let receipt = crate::skillpack::import(
         &store,
         &root.join("skills"),
         &root.join("tmp").join("skillpack-staging"),
-        &parsed,
+        &included,
         crate::skillpack::MAX_TEMPLATE_BYTES,
+        &source,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    // 逐包许可登记（V2-03）：归属与分发权留档
+    let license_json = serde_json::to_string(&license_record).map_err(|e| e.to_string())?;
+    store
+        .set_meta(&format!("license:{}", receipt.skill_id), &license_json)
+        .map_err(|e| e.to_string())?;
+    Ok(receipt)
 }
 
 #[cfg(test)]

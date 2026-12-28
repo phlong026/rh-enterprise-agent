@@ -7,6 +7,7 @@ mod skillpack;
 mod settings;
 mod sidecar;
 mod skills;
+mod source_isolation;
 mod store;
 mod task_state;
 
