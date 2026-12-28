@@ -1,0 +1,11 @@
+{
+  "name": "@rh/enterprise-server",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "荣赫企业 Agent 内网受控服务（身份凭证、Ed25519 策略签发与撤权、技能分发、最小网关、预算与脱敏审计）",
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test"
+  }
+}

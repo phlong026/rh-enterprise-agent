@@ -28,23 +28,27 @@
    - 新增 `apps/desktop/src-tauri/src/ooxml.rs`（ECMA-376 标准 OOXML 打包）：生成真实 `.xlsx`（含明细与 `=SUM(F2:F5)` 公式与缓存值 `-80.0`，样例 B 待复核留空）、真实 6 页 `.pptx`、真实 `.docx`（含「待补」标记），`deck_publish.rs::compose_deck_bytes` 已彻底替换为真实 `.pptx` 生成（不再输出 JSON）。
    - IPC 新增 `match_skills_local`（T14）与 `export_office_artifact`（T21 + T25–T29），`ProjectsView.tsx` 已接入 4 个导出按钮并展示回执与 SHA-256。
    - 新增 `apps/desktop/src-tauri/examples/export_samples.rs`、`scripts/verify-ooxml.py`（`openpyxl` + `ElementTree` 独立交叉校验）与 `scripts/prepare-offline-bundle.sh`（严格 fail-closed，缺随包 Node/字体/公钥即报错）。
+6. **第 2 项：企业内网服务端 + 管理台 + 部署交付清单（T18/T19/T22/T31–T36）**
+   - 新增 `services/enterprise-server`（真实 HTTP 服务，接入 `pnpm-workspace.yaml`）：提供 `/health`、`/v1/auth/issue`（256 位 CSPRNG 凭证）、`/v1/policy`（Ed25519 签发策略）、`/v1/skills/catalog`（按岗位过滤与签名）、`/v1/gateway/infer`（白名单重构载荷、禁止标记零命中、保密任务禁公网、按 `request_id` 幂等预占结算、额度库停机 503 冻结）、`/v1/budget/query`、`/v1/admin/*`（普通令牌 403、脱敏审计日志）。
+   - 新增 **Node ↔ Rust 跨语言 Ed25519 验签互通测试**（`crypto.rs::跨语言互通_node_enterprise_server签发ed25519策略可被rust验签`）。
+   - 新增 `services/enterprise-server/deploy/`：`schema.sql`（PostgreSQL 16 DDL）、`docker-compose.yml`、`Caddyfile`（TLS 反代模板）、`HANDOVER.md`（独立双流水备份恢复演练与交接清单）。
+   - 新增 `apps/admin-web`（严格 CSP 管理台前端，联调撤权、额度库冻结、总览与脱敏审计）。
 
 ## 实测验证结果
 
-- `cargo test --lib`：**195 passed, 0 failed**（`dead_code` 告警由 369 降至 311）
-- `pnpm test`：Vitest **38 passed, 0 failed** + `agent-host` (`node --test`) **5 passed, 0 failed**
+- `cargo test --lib`：**196 passed, 0 failed**（含 Node ↔ Rust 跨语言 Ed25519 验签互通测试）
+- `pnpm test`：Vitest **38 passed, 0 failed** + `agent-host` **5 passed** + `enterprise-server` **2 passed** + `admin-web` **1 passed**（共 **46 passed, 0 failed**）
 - `pnpm --filter @rh/desktop build`：**通过**（保留既有 Tailwind v4 + Vite 8/lightningcss `@theme`/`@tailwind` 告警）
 - `cargo run --example export_samples` + `python3 scripts/verify-ooxml.py`：**4 份真实 OOXML 文件全部通过独立校验**（样例 A `.xlsx` 公式 `=SUM(F2:F5)` / 缓存 `-80.0`；样例 B `.xlsx` 标注「待复核（净差留空）」；样例 C `.pptx` 6 页 21 个 XML 部件；样例 D `.docx` 5 个 XML 部件）
 - `scripts/prepare-offline-bundle.sh`：验证缺项时严格 fail-closed 返回非零
 
-## 仍未完成、需后续阶段真实落地的项
+## 仍未完成、需现场环境/外部物料完成（第 3 项：真机取证与生产接入）
 
 | 范围 | 缺口 |
 |---|---|
-| T02 / T41 打包 | 需备齐随包 Node 二进制、获准离线中文字体与企业 Ed25519 公钥，运行 `scripts/prepare-offline-bundle.sh` 并完成 `tauri build` 清洁机断网首开验证 |
-| T13 / T15–T16 | 将 `upgrade`/`skill_guard` 接入宿主 IPC 与真实扫描器；填报 Excel《技能迁移盘点》S01–S30 |
-| T17–T20 / T22–T23 | 将授权/网关/外发控制/批审/路由接入宿主与 SQLite、构建本地模拟 HTTP 网关服务 |
-| T26–T30 图片与签认 | 补齐样例 C 两张真实合成照片嵌入 PPTX、`openpyxl` 样式表补齐默认样式（消 warning）、完成 Windows/macOS 双端 Microsoft Office / WPS 实际打开与人工签认 |
-| T31–T36 企业服务 | 建设独立 `NestJS + PostgreSQL` 内网服务与 React 管理台、Docker/TLS 部署脚本与备份恢复演练 |
-| T37–T39 扩展 | 持久化检索索引、可控记忆落库与 UI、真实定时器与 MCP 连接器 |
+| T02 / T41 离线安装包 | 备齐目标平台随包 Node 二进制、获准离线中文字体与企业 Ed25519 公钥后，运行 `scripts/prepare-offline-bundle.sh` + `tauri build` 完成清洁机无网首开取证 |
+| T13 / T15–T16 | 接入真实风险扫描器并将 `upgrade`/`skill_guard` 挂入宿主 IPC；填报 Excel《技能迁移盘点》S01–S30 |
+| T31–T36 生产持久化 | 为 `enterprise-server` 接入生产 `pg` 连接池对接 `deploy/schema.sql`、替换企业 CA 证书与 KMS/Vault 密钥托管，在受管测试环境完成真实部署复验 |
+| T26–T30 图片与签认 | 补齐样例 C 两张真实合成照片嵌入 PPTX、完成 Windows/macOS 双端 Microsoft Office / WPS 打开录像与业务签认 |
+| T37–T39 扩展 | 持久化检索索引、可控记忆落库与 UI、真实系统定时器与 MCP 连接器 |
 | T40 / T42 隔离交付 | 真实 `vLLM` / `llama.cpp` 硬件推理适配实验、真机隔离环境冷启/重启/禁网抓包取证 |

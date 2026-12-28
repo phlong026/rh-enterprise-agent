@@ -125,4 +125,14 @@ mod tests {
         assert!(t1.starts_with("tok-"));
         assert_eq!(t1.len(), "tok-".len() + 64);
     }
+
+    #[test]
+    fn 跨语言互通_node_enterprise_server签发ed25519策略可被rust验签() {
+        // 由 services/enterprise-server/src/crypto.mjs 实际签发
+        let pub_hex = "8528c05298918111d007d25332a724d78ffbe1d3362b194d4cb22b01fab65831";
+        let msg = "rh-policy-v1|2026.12-工程-r1|工程|list_local_files,read_template_summary|s-weekly|2000000000000|1|1999999999000";
+        let sig_hex = "5d4df021d8e4283f1e3af3ee8081762648ec704a2fd10ee87d0790a81feeea098aa94cf48239e69ca07597448830e78f51cd71c265ee82ef9b487501b69f4801";
+        assert!(ed25519_verify_hex(pub_hex, msg.as_bytes(), sig_hex).is_ok());
+        assert!(ed25519_verify_hex(pub_hex, format!("{msg}!").as_bytes(), sig_hex).is_err());
+    }
 }

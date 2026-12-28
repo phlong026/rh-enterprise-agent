@@ -1,0 +1,10 @@
+{
+  "name": "@rh/admin-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "荣赫企业 Agent 内网管理台（对接 @rh/enterprise-server 管理 API：身份/设备、撤权序列、预算冻结、脱敏审计）",
+  "scripts": {
+    "test": "node --test"
+  }
+}
