@@ -2,7 +2,13 @@ use super::*;
 use crate::{skill_runtime, store::Store};
 use rusqlite::params;
 
-fn put(root: &Path, store: &Store, rt: &Runtime, weekly: bool, stopped: bool) {
+fn put(
+    root: &Path,
+    store: &Store,
+    rt: &Runtime,
+    weekly: bool,
+    stopped: bool,
+) -> Option<jobs::preparation::Preparing> {
     let (kind, sample, status, events) = if weekly {
         let mut events = vec!["draft.started", "model.planning"];
         if stopped {
@@ -59,6 +65,8 @@ fn put(root: &Path, store: &Store, rt: &Runtime, weekly: bool, stopped: bool) {
         "checklist":[],"digest":"batch","started":1,"rejected":"","confirmed":false}))
         .unwrap(),
     );
+    let guard = (weekly && !stopped)
+        .then(|| jobs::preparation::Preparing::begin(store, &mut job.head).unwrap());
     let data = json!({"job":job,"sources":sources,"request_hash":"synthetic"}).to_string();
     let summary = json!(job.head).to_string();
     if stopped {
@@ -110,6 +118,7 @@ fn put(root: &Path, store: &Store, rt: &Runtime, weekly: bool, stopped: bool) {
             )
             .unwrap();
     }
+    guard
 }
 
 #[test]
@@ -118,7 +127,7 @@ fn snapshot_requires_two_independent_runs_one_unpublished_draft_and_ordered_stop
     let root = paths::ensure_data_layout(dir.path()).unwrap();
     let rt = Runtime::development().unwrap();
     let store = jobs::open(&root).unwrap();
-    put(&root, &store, &rt, true, false);
+    let _active = put(&root, &store, &rt, true, false);
     assert!(fingerprint(&root, &rt, false).is_err());
     put(&root, &store, &rt, false, false);
     let before = fingerprint(&root, &rt, false).unwrap();
@@ -163,7 +172,7 @@ fn extra_writes_changed_drafts_and_substituted_events_are_not_accepted() {
         let dir = tempfile::tempdir().unwrap();
         let root = paths::ensure_data_layout(dir.path()).unwrap();
         let store = jobs::open(&root).unwrap();
-        put(&root, &store, &rt, true, false);
+        let _active = put(&root, &store, &rt, true, false);
         put(&root, &store, &rt, false, false);
         let before = fingerprint(&root, &rt, false).unwrap();
         put(&root, &store, &rt, true, true);

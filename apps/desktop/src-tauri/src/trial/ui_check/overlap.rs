@@ -56,7 +56,9 @@ fn fingerprint(root: &Path, rt: &Runtime, stopped: bool) -> Result<String, Strin
         let job = &record.job;
         let skill = job.skill.as_ref().ok_or(BAD)?;
         let batch = job.batch.as_ref().ok_or(BAD)?;
-        if json!(&head) != json!(job.head)
+        let mut visible = job.head.clone();
+        visible.preparation = None;
+        if json!(&head) != json!(visible)
             || job.receipt.is_some()
             || job.inference.is_some()
             || job.planning.is_some()

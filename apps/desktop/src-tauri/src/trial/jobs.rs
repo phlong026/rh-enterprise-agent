@@ -20,6 +20,7 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 pub(super) mod installed;
+pub(super) mod preparation;
 mod progress;
 pub(crate) use progress::observe_changes;
 use progress::{Progress, Reviewing};
@@ -62,6 +63,8 @@ pub struct NewJob {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Header {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) preparation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<Progress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +231,9 @@ pub(super) fn list(store: &Store) -> Result<Vec<Header>, String> {
         .map(|r| serde_json::from_str(&r.map_err(|_| DB)?).map_err(|_| INVALID.to_owned()))
         .collect::<Result<Vec<Header>, String>>()?;
     Reviewing::display(store, &mut heads)?;
+    for head in &mut heads {
+        preparation::display(store, head)?;
+    }
     Ok(heads)
 }
 
@@ -258,6 +264,9 @@ fn persist(
     let prior = record.job.head.generation;
     record.job.head.generation += 1;
     record.job.head.status = status.to_owned();
+    if status != "preparing" {
+        record.job.head.preparation = None;
+    }
     record.job.head.progress = Progress::committed(&record.job, status, event);
     record.job.head.fee_pending = record
         .job
@@ -490,6 +499,9 @@ fn revise_request(root: &Path, rt: &Runtime, request: RevisionRequest) -> Result
     let store = open(root)?;
     let mut record = load(&store, &request.id)?;
     record.check(request.generation)?;
+    if record.job.head.status == "preparing" && preparation::live(&store, &record.job.head)? {
+        return Err("原任务仍在处理中，请等待或先停止该任务".into());
+    }
     if record.locked() {
         return Err(LOCKED.into());
     }
@@ -598,6 +610,7 @@ fn run(
         })?;
         return Ok(r.job.clone());
     }
+    let _preparing = preparation::Preparing::begin(store, &mut r.job.head)?;
     session::with_current(root, scope, || {
         persist(
             store,
@@ -1380,7 +1393,12 @@ fn read_view(root: &Path, id: &str, revision: Option<u32>) -> Result<Job, String
     }
     let current = &record.job;
     if current.sha256.is_empty() && current.preview.is_null() {
-        return Ok(record.job);
+        let mut job = record.job;
+        preparation::display(&store, &mut job.head)?;
+        if job.head.status == "interrupted" {
+            job.error = preparation::INTERRUPTED.into();
+        }
+        return Ok(job);
     }
     let check =
         verify_preview(root, &record, current).and_then(|_| artifact(&store, current).map(|_| ()));

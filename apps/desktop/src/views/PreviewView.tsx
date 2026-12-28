@@ -15,7 +15,7 @@ const generating="正在生成草稿";
 const labels:Record<string,string>={action_count:"行动项数",diff_cents:"净差（分）",actual_pct:"实际完成率（%）",plan_pct:"计划完成率（%）"};
 const editable=(j:Job):Draft=>({...blankDraft(),title:j.head.title,options:j.options,skill_id:j.skill?.skill_id??""});
 const terminal=(j:Job)=>["done","cancelled","publishing"].includes(j.head.status);
-const needsEdit=(j:Job)=>j.head.status==="awaiting"||j.head.status==="failed"||j.head.status==="review"&&!j.can_finalize;
+const needsEdit=(j:Job)=>j.head.status==="interrupted"||j.head.status==="awaiting"||j.head.status==="failed"||j.head.status==="review"&&!j.can_finalize;
 const draftKey=(j:Job)=>JSON.stringify([j.head.id,j.head.revision,j.sha256,j.skill?.digest,j.batch?.digest,j.batch?.started,j.batch?.checklist]);
 // 预审和每步回执都会推进 generation。首个 preparing 版本即该批次的 started。
 const stopKey=(j:Job)=>JSON.stringify([j.head.id,j.head.revision,j.head.status,
@@ -247,7 +247,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    <section className="task-source">
     <div className="row">{version.head.files.map((f,i)=><span key={i} className="source-file" title={f.name}><Icon name="file" size={15}/><span>{f.name}</span></span>)}</div>
     {version.skill&&<div className="row"><Icon name="skills" size={16}/><strong>{version.skill.name}</strong><small>v{version.skill.version}</small></div>}
-    {version.steps.length>0&&<p className="latest"><Icon name={version.head.status==="failed"?"info":"check"} size={16}/>{version.steps[version.steps.length-1].label}</p>}
+    {version.head.status!=="interrupted"&&version.steps.length>0&&<p className="latest"><Icon name={version.head.status==="failed"?"info":"check"} size={16}/>{version.steps[version.steps.length-1].label}</p>}
     {progress&&<div className="task-running" role="group" aria-label="任务进度" data-testid="task-progress">
       <TaskProgress progress={progress}/>
       <div className="progress-actions">{inferring?checkModel:controls}</div>
@@ -276,7 +276,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
       editable={reviewable} busy={!!busy} acknowledge={acknowledge}/>}
    {approve&&<div className="row end after-preview"><button className="link-btn" disabled={!!busy} onClick={()=>prepare(true)}><Icon name="projects" size={16}/>保存到本机成果目录</button></div>}
    {!old&&edit&&canRevise&&<section className="paper edit-block">
-      <h2>{j.sha256?"修改并生成新版本":"补充任务材料"}</h2>
+      <h2>{j.sha256?"修改并生成新版本":h.status==="interrupted"?"核对材料后重新生成":"补充任务材料"}</h2>
       <label className="stack">使用技能
       <select value={replacement?.error?"":draft.skill_id} onChange={e=>selectSkill(e.target.value)}>
         <option value="">请选择已生效的技能</option>

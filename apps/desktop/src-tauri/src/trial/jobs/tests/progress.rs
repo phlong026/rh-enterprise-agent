@@ -32,6 +32,7 @@ fn ac07a_events_show_committed_steps_and_distinct_jobs_even_after_cancel() {
         request_hash: "isolated".into(),
         denied_inputs: vec![],
     };
+    let _processing = preparation::Preparing::begin(&store, &mut r.job.head).unwrap();
     persist(&store, &mut r, "preparing", "draft.started", "开始", None).unwrap();
     let start = summary(&root, &id);
     assert_eq!(start["progress"]["phase"], "checking");
@@ -111,4 +112,172 @@ fn ac07b_older_summary_and_unsettled_review_are_not_live_work() {
     assert_eq!(reopened["status"], "review");
     assert!(reopened.get("progress").is_none());
     assert!(load(&store, id).unwrap().locked());
+}
+
+#[test]
+fn ac07b_dropped_planning_owner_is_interrupted_without_replay_or_event_rewrite() {
+    let (_temp, root, rt) = demo();
+    let mut request = req("minutes");
+    let id = request.id.clone();
+    request.files.clear();
+    let initial = create(&root, &rt, request, vec![]).unwrap();
+    let store = open(&root).unwrap();
+    let mut r = load(&store, &id).unwrap();
+    r.sources = sample(&rt, "D");
+    r.job.head.files = r.sources.iter().map(|s| s.info.clone()).collect();
+    persist(&store, &mut r, "preparing", "draft.started", "开始", None).unwrap();
+    r.job.batch = Some(workflow::Batch {
+        started: r.job.head.generation,
+        actions: vec!["读取记录".into(), "生成文档".into()],
+        ..Default::default()
+    });
+    persist(
+        &store,
+        &mut r,
+        "preparing",
+        "model.planning",
+        "等待模型",
+        None,
+    )
+    .unwrap();
+    assert_eq!(initial.head.status, "awaiting");
+    assert_eq!(r.job.head.status, "preparing");
+    let events = store.list_events(&id).unwrap().len();
+    let before = encoded(&r).unwrap();
+    drop(store);
+    for _ in 0..2 {
+        let display = summary(&root, &id);
+        assert_eq!(display["status"], "interrupted");
+        assert!(display.get("progress").is_none());
+        let view = read_view(&root, &id, None).unwrap();
+        assert!(view.error.contains("上次生成中断"));
+        assert_eq!(view.head.files.len(), 1);
+        assert_eq!(view.steps.len(), r.job.steps.len());
+        let store = open(&root).unwrap();
+        assert_eq!(store.list_events(&id).unwrap().len(), events);
+        assert_eq!(encoded(&load(&store, &id).unwrap()).unwrap(), before);
+    }
+    let next = revise(
+        &root,
+        &rt,
+        &id,
+        r.job.head.generation,
+        "builtin-minutes",
+        Default::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(next.head.status, "review");
+    assert_eq!(next.head.revision, 1);
+    assert!(next.planning.is_none() && next.inference.is_none() && next.receipt.is_none());
+}
+
+#[test]
+fn ac07b_second_process_recognizes_only_live_draft_owner_even_after_crash() {
+    use std::{
+        fs,
+        process::Command,
+        thread,
+        time::{Duration, Instant},
+    };
+    const CHILD: &str = "RH_TEST_OFFICE_PREPARATION_CHILD";
+    if let Some(id) = std::env::var_os(CHILD) {
+        let root = crate::paths::ensure_data_layout(&std::env::current_dir().unwrap()).unwrap();
+        let store = open(&root).unwrap();
+        let mut r = load(&store, id.to_str().unwrap()).unwrap();
+        let _guard = preparation::Preparing::begin(&store, &mut r.job.head).unwrap();
+        persist(
+            &store,
+            &mut r,
+            "preparing",
+            "draft.started",
+            "检查材料",
+            None,
+        )
+        .unwrap();
+        r.job.batch = Some(workflow::Batch {
+            started: r.job.head.generation,
+            actions: vec!["读取".into()],
+            ..Default::default()
+        });
+        persist(
+            &store,
+            &mut r,
+            "preparing",
+            "model.planning",
+            "等待模型",
+            None,
+        )
+        .unwrap();
+        fs::write("ready", b"").unwrap();
+        thread::sleep(Duration::from_secs(45));
+        panic!("未在时限内完成中断测试");
+    }
+    let (dir, root, rt) = demo();
+    let initial = create(&root, &rt, req("minutes"), vec![]).unwrap();
+    let id = &initial.head.id;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            concat!(
+                module_path!(),
+                "::ac07b_second_process_recognizes_only_live_draft_owner_even_after_crash"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+        ])
+        .current_dir(dir.path())
+        .env(CHILD, id)
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !dir.path().join("ready").exists() && start.elapsed() < Duration::from_secs(20) {
+        assert!(child.try_wait().unwrap().is_none(), "准备进程未能启动");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let during = summary(&root, id);
+    let generation = during["generation"].as_u64().unwrap();
+    let files = files::issue(&root, "local", rt.sample_files("D").unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>();
+    let retry = || {
+        revise_request(
+            &root,
+            &rt,
+            RevisionRequest {
+                id: id.clone(),
+                generation,
+                skill_id: "builtin-minutes".into(),
+                skill_pin: None,
+                skill_digest: None,
+                options: Default::default(),
+                files: files.clone(),
+                model_port: None,
+            },
+        )
+    };
+    let early = retry();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(during["status"], "preparing");
+    assert_eq!(during["progress"]["phase"], "planning");
+    assert!(early.unwrap_err().contains("处理中"));
+    let after = summary(&root, id);
+    assert_eq!(after["status"], "interrupted");
+    assert_eq!(after["generation"], generation);
+    let resumed = retry().unwrap();
+    assert!(resumed.can_finalize);
+    assert_eq!(resumed.head.revision, 1);
+    assert_eq!(resumed.head.status, "review");
+    assert!(resumed.planning.is_none() && resumed.inference.is_none());
+    assert!(
+        fs::read_dir(root.join("artifacts"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }

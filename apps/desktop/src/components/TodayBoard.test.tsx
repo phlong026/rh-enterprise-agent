@@ -85,3 +85,13 @@ it("AC30B 文件已有回执但企业费用未明时，整项待确认直到原�
  expect(screen.getByTestId("board-done").textContent).toContain(row.title);
  expect(screen.getByTestId("board-confirm").textContent).not.toContain(row.title);
 });
+
+it("AC07B 重启后中断的草稿在待确认中提示，保留原任务入口",()=>{
+ const row=head("interrupted");
+ render(<TodayBoard {...props} rows={[row]}/>);
+ const board=screen.getByTestId("board-confirm");
+ expect(within(board).getByText("已中断")).toBeTruthy();
+ fireEvent.click(within(board).getByText(row.title));
+ expect(props.onOpen).toHaveBeenCalledWith(row.id);
+ expect(screen.getByTestId("board-working").textContent).not.toContain(row.title);
+});

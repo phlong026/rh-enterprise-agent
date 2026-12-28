@@ -636,3 +636,21 @@ it.each([{version:"2.0.0"},{digest:"changed"},{activation_id:"reactivated"}])("A
    skill_id:next.skill_id,skill_pin:next.activation_id,skill_digest:next.digest,
  })}));
 });
+
+it("AC07B 改稿准备时若客户端中断，保留原件和步骤，由用户重新生成",async()=>{
+ const job:Job={...j,head:{...j.head,status:"preparing",revision:0,
+   files:[{name:"会议.txt",sha256:"abc",size:56}],
+   progress:{phase:"planning",label:"等待本机模型",completed:0,total:3}},
+   sha256:"",preview:null,can_finalize:false,steps:[{at:1,label:"材料预审通过，向本机模型核对处理方案",revision:0}]};
+ const {api,replace}=setup(job);
+ expect(screen.getByTestId("task-progress")).toBeTruthy();
+ replace({...job,head:{...job.head,status:"interrupted",progress:undefined},error:"上次生成中断，请核对后手动生成。"});
+ expect(screen.queryByTestId("task-progress")).toBeNull();
+ expect(screen.getByText("已中断")).toBeTruthy();
+ expect(screen.getByRole("alert").textContent).toContain("上次生成中断");
+ expect(screen.getByText("会议.txt")).toBeTruthy();
+ expect(api.revise).not.toHaveBeenCalled();
+ expect(screen.queryByRole("button",{name:"另存为"})).toBeNull();
+ await act(async()=>{fireEvent.click(screen.getByRole("button",{name:"生成草稿"}));});
+ expect(api.revise).toHaveBeenCalledTimes(1);
+});

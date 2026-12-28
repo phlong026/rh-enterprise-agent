@@ -157,11 +157,11 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
    const id=job.head.id;
    const next=rows.find(r=>r.id===id);
    if(next&&(next.generation>job.head.generation||
-     next.generation===job.head.generation&&next.progress?.phase!==job.head.progress?.phase))reread(id);
+     next.generation===job.head.generation&&(next.progress?.phase!==job.head.progress?.phase||next.status!==job.head.status)))reread(id);
    const poll=job.head.status==="preparing"||job.inference?.status==="pending";
    const timer=poll?setInterval(()=>{reread(id);void refresh();},1800):undefined;
    return()=>clearInterval(timer);
- },[view,job?.head.id,job?.head.generation,rows,refresh,reread]);
+ },[view,job?.head.id,job?.head.generation,job?.head.status,job?.inference?.status,rows,refresh,reread]);
  useEffect(()=>{
    let active=true;
    const unsubs=[
@@ -293,7 +293,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
     if(!p)change({...draftRef.current,useModel:false});
  }
  const projects={scope,onOpen:openJob,onNew};
- const recent=rows.find(r=>["awaiting","preparing","review","publishing"].includes(r.status));
+ const recent=rows.find(r=>["awaiting","interrupted","preparing","review","publishing"].includes(r.status));
  return <div className={"shell view-"+view+(compact?" compact":"")+(board?" board-open":"")}>
    {!compact&&<Sidebar active={view} identity={identity} onSelect={navigate} onOpen={openJob} rows={rows} current={job?.head.id} collapse={()=>setCompact(true)}/>}
    <div className="stage">

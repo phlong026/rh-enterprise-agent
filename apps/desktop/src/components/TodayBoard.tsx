@@ -3,7 +3,7 @@ import TaskProgress,{activeProgress,displayPhase} from "./TaskProgress";
 import {phases,type Header,type Phase} from "../lib/trial";
 type Props={rows:Header[];onOpen:(id:string)=>void;onClose:()=>void;refresh:()=>void;loading:boolean;error:string};
 const sections:[string,string,Phase[]][]=[
- ["confirm","待确认",["review","publishing","awaiting"]],["working","处理中",["preparing"]],["done","已完成",["done"]]
+ ["confirm","待确认",["review","publishing","awaiting","interrupted"]],["working","处理中",["preparing"]],["done","已完成",["done"]]
 ];
 export default function TodayBoard({rows,onOpen,onClose,refresh,loading,error}:Props){
  const date=new Date().toDateString();
@@ -22,7 +22,7 @@ export default function TodayBoard({rows,onOpen,onClose,refresh,loading,error}:P
              <span className="board-title">{h.title}</span>
              {progress&&<TaskProgress progress={progress} compact/>}
            </span>
-           {(h.status==="publishing"||h.status==="awaiting")&&<small>{phases[h.status]}</small>}
+           {(h.status==="publishing"||h.status==="awaiting"||h.status==="interrupted")&&<small>{phases[h.status]}</small>}
            {h.fee_pending&&displayPhase(h)==="review"&&<small>费用待核对</small>}
            <Icon name="right" size={13}/>
          </button>;
