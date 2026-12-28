@@ -63,6 +63,26 @@ fn entries(filename: &str, bytes: &[u8]) -> Result<(Vec<PackEntry>, bool), Strin
     Ok((files, true))
 }
 
+pub(super) const BLOCKED_TEXT: &[&str] = &[
+    "http:",
+    "https:",
+    "ftp:",
+    "file:",
+    "javascript:",
+    "data:",
+    "<script",
+    "<iframe",
+    "<img",
+    "<object",
+    "<embed",
+    "<svg",
+    "<link",
+    "<style",
+    "url(//",
+    "](//",
+    "://",
+];
+
 pub(super) fn safe_text(text: &str) -> Result<(), String> {
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
@@ -71,21 +91,7 @@ pub(super) fn safe_text(text: &str) -> Result<(), String> {
         return Err("禁止控制字符或隐藏文字方向".into());
     }
     let lower = text.to_ascii_lowercase();
-    if [
-        "http:",
-        "https:",
-        "ftp:",
-        "file:",
-        "javascript:",
-        "data:",
-        "<script",
-        "<iframe",
-        "](//",
-        "://",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
-    {
+    if BLOCKED_TEXT.iter().any(|s| lower.contains(s)) {
         return Err("禁止联网、活动内容和外部资源，请改用包内纯文本".into());
     }
     Ok(())

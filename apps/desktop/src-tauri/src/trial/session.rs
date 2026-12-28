@@ -303,6 +303,7 @@ pub fn managed_skill_policy(root: &Path) -> Result<Option<ManagedSkillPolicy>, S
         public_key_hex: s.key,
         role: p.role,
         allowed_skills: p.allowed_skills,
+        allowed_tools: p.allowed_tools,
         revocation_seq: p.revocation_seq,
         expires_at_ms: p.valid_until.min(s.identity.expires_at),
     }))

@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
+mod inspection;
+#[cfg(test)]
+pub(crate) mod inspection_tests;
 mod managed;
 mod package;
 #[cfg(test)]
@@ -21,6 +24,7 @@ pub struct ManagedSkillPolicy {
     pub public_key_hex: String,
     pub role: String,
     pub allowed_skills: Vec<String>,
+    pub allowed_tools: Vec<String>,
     pub revocation_seq: u64,
     pub expires_at_ms: u64,
 }
@@ -76,6 +80,10 @@ struct LoadReceipt {
     skill_id: String,
     version: String,
     policy: String,
+    #[serde(default)]
+    scan_policy: String,
+    #[serde(default)]
+    revocation_seq: Option<u64>,
     loaded_at: u64,
 }
 
@@ -89,6 +97,17 @@ pub struct Inspection {
 mod catalog;
 use catalog::Catalog;
 use package::decode;
+
+pub(crate) fn start_inspection() {
+    inspection::start();
+}
+
+#[tauri::command]
+pub async fn trial_skill_scan_health() -> Result<inspection::Health, String> {
+    tauri::async_runtime::spawn_blocking(inspection::health)
+        .await
+        .map_err(|_| inspection::UNAVAILABLE.to_owned())
+}
 
 const POLICY: &str = "office-data-only-v1";
 const EXECUTOR: &str = "ronghe-office-rust";
@@ -176,12 +195,17 @@ fn receipt(skill: &ResolvedSkill) -> LoadReceipt {
         skill_id: skill.skill_id.clone(),
         version: skill.version.clone(),
         policy: POLICY.into(),
+        scan_policy: inspection::policy_digest(),
+        revocation_seq: None,
         loaded_at: now_ms(),
     }
 }
 
 fn check_receipt(row: &TrialSkill) -> Result<(), String> {
     let r = row.receipt.as_ref().ok_or("技能未取得执行器回执")?;
+    if r.scan_policy != inspection::policy_digest() {
+        return Err("扫描规则已更新，请重新核验并申请生效".into());
+    }
     if r.request_id.is_empty()
         || r.request_id != row.skill.activation_id
         || r.skill_id != row.skill.skill_id
@@ -203,8 +227,8 @@ fn list(root: &Path) -> Result<Vec<TrialSkill>, String> {
 }
 
 fn inspect(root: &Path, filename: &str, bytes: &[u8]) -> Result<Inspection, String> {
-    let item = package::parse("personal", filename, bytes)?;
     let db = Catalog::open(root)?;
+    let item = inspection::candidate("personal", filename, bytes, db.policy.as_ref())?;
     let duplicate = db.check_version(&item)?;
     let current_version = db
         .items
@@ -224,28 +248,51 @@ fn install(
     bytes: &[u8],
     digest: &str,
 ) -> Result<Vec<TrialSkill>, String> {
-    let mut row = package::parse("personal", filename, bytes)?;
+    let mut db = Catalog::open(root)?;
+    let mut row = inspection::candidate("personal", filename, bytes, db.policy.as_ref())?;
     if row.skill.digest != digest {
         return Err("文件与预检摘要不符，请重新选择文件".into());
     }
-    let mut db = Catalog::open(root)?;
     if db.check_version(&row)? {
         // 同摘要重装也要核查已落盘的副本，不能用新传入的原包替它背书。
         let i = db.locate(&row.skill.skill_id, digest)?;
-        if let Err(reason) = catalog::verify(root, &db.items[i], db.policy.as_ref()) {
+        if let Err(reason) =
+            catalog::verify(root, &db.items[i], db.policy.as_ref(), inspection::BEFORE)
+        {
             quarantine(&mut db, i, &reason)?;
             return Err(reason);
         }
         return Ok(db.visible());
     }
     catalog::persist(root, &row, bytes)?;
-    catalog::verify(root, &row, db.policy.as_ref())?;
+    if row.state == "quarantined" {
+        if catalog::read(root, &row)? != bytes {
+            return Err("隔离副本与选定文件不符".into());
+        }
+    } else if let Err(reason) = catalog::verify(root, &row, db.policy.as_ref(), inspection::BEFORE)
+    {
+        row.state = "quarantined".into();
+        row.reason = reason;
+    }
     row.pinned = db
         .items
         .iter()
         .any(|other| other.skill.skill_id == row.skill.skill_id && other.pinned);
+    let blocked = (row.state == "quarantined").then(|| row.reason.clone());
     db.items.push(row);
     db.save()?;
+    db.audit(
+        inspection::BEFORE,
+        digest,
+        if blocked.is_some() {
+            "quarantined"
+        } else {
+            "installed"
+        },
+    )?;
+    if let Some(reason) = blocked {
+        return Err(reason);
+    }
     Ok(db.visible())
 }
 
@@ -295,7 +342,17 @@ fn quarantine(db: &mut Catalog, i: usize, reason: &str) -> Result<(), String> {
     clear_receipt(row);
     row.state = "quarantined".into();
     row.reason = reason.into();
-    db.save()
+    let digest = row.skill.digest.clone();
+    db.save()?;
+    db.audit(
+        "quarantine",
+        &digest,
+        if reason == inspection::UNAVAILABLE {
+            "scanner_unavailable"
+        } else {
+            "rejected"
+        },
+    )
 }
 
 fn activate(
@@ -308,8 +365,8 @@ fn activate(
     let i = db.locate(id, digest)?;
     if db.items[i].state == "active" {
         let row = &db.items[i];
-        if let Err(reason) =
-            check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+        if let Err(reason) = check_receipt(row)
+            .and_then(|_| catalog::verify(root, row, db.policy.as_ref(), inspection::RUNTIME))
         {
             quarantine(&mut db, i, &reason)?;
             return Err(reason);
@@ -330,12 +387,16 @@ fn activate(
     db.items[i].pending = Some(request.clone());
     db.save()?;
     // 不向 WebView 暴露确认接口。只有本机固定动作解析器重读通过，才能签发生效回执。
-    if let Err(reason) = catalog::verify(root, &db.items[i], db.policy.as_ref()) {
+    if let Err(reason) = catalog::verify(root, &db.items[i], db.policy.as_ref(), inspection::BEFORE)
+    {
         quarantine(&mut db, i, &reason)?;
         return Err(reason);
     }
     let current_policy = crate::trial::managed_skill_policy(root)?;
-    if !managed::allowed(&db.items[i], current_policy.as_ref()) {
+    if !managed::allowed(&db.items[i], current_policy.as_ref())
+        || current_policy.as_ref().map(|p| p.revocation_seq)
+            != db.policy.as_ref().map(|p| p.revocation_seq)
+    {
         return Err("技能授权已变化，请刷新目录".into());
     }
     for row in db.items.iter_mut().filter(|row| {
@@ -345,11 +406,14 @@ fn activate(
     }
     let row = &mut db.items[i];
     row.skill.activation_id = request;
-    row.receipt = Some(receipt(&row.skill));
+    let mut loaded = receipt(&row.skill);
+    loaded.revocation_seq = current_policy.as_ref().map(|p| p.revocation_seq);
+    row.receipt = Some(loaded);
     row.state = "active".into();
     row.pending = None;
     row.reason.clear();
     check_receipt(row)?;
+    db.audit("activation", digest, "rescan_approved")?;
     db.save()?;
     Ok(db.visible())
 }
@@ -373,29 +437,34 @@ fn resolve_inner(
     pinned: Option<&ResolvedSkill>,
 ) -> Result<TrialSkill, String> {
     let mut db = Catalog::open(root)?;
-    let i = db
-        .items
-        .iter()
-        .position(|row| {
-            row.skill.skill_id == id
-                && managed::allowed(row, db.policy.as_ref())
-                && match pinned {
-                    Some(expected) => {
-                        matches!(row.state.as_str(), "active" | "standby") && &row.skill == expected
-                    }
-                    None => row.state == "active",
+    let i = db.items.iter().position(|row| {
+        row.skill.skill_id == id
+            && managed::allowed(row, db.policy.as_ref())
+            && match pinned {
+                Some(expected) => {
+                    matches!(row.state.as_str(), "active" | "standby") && &row.skill == expected
                 }
-        })
-        .ok_or("技能未生效、版本已撤销或未获授权，请重新选择")?;
+                None => row.state == "active",
+            }
+    });
+    let Some(i) = i else {
+        let digest = pinned.map(|s| s.digest.as_str()).unwrap_or_default();
+        db.audit(inspection::RUNTIME, digest, "not_authorized")?;
+        return Err("技能未生效、版本已撤销或未获授权，请重新选择".into());
+    };
     let row = &db.items[i];
-    if let Err(reason) =
-        check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+    if let Err(reason) = check_receipt(row)
+        .and_then(|_| catalog::verify(root, row, db.policy.as_ref(), inspection::RUNTIME))
     {
         quarantine(&mut db, i, &reason)?;
         return Err(reason);
     }
     let current = crate::trial::managed_skill_policy(root)?;
-    if !managed::allowed(row, current.as_ref()) {
+    if !managed::allowed(row, current.as_ref())
+        || current.as_ref().map(|p| p.revocation_seq)
+            != db.policy.as_ref().map(|p| p.revocation_seq)
+    {
+        db.audit(inspection::RUNTIME, &row.skill.digest, "not_authorized")?;
         return Err("技能授权已变化，已中止本次调用".into());
     }
     Ok(row.clone())
@@ -435,7 +504,7 @@ fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {
     }
     for (mut item, bytes) in packages {
         catalog::persist(root, &item, &bytes)?;
-        catalog::verify(root, &item, Some(policy))?;
+        catalog::verify(root, &item, Some(policy), inspection::BEFORE)?;
         if let Some(row) = db
             .items
             .iter_mut()
@@ -482,9 +551,13 @@ pub(crate) fn matching(
         if row.state != "active" || !managed::allowed(row, db.policy.as_ref()) {
             continue;
         }
-        if let Err(reason) =
-            check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+        if let Err(reason) = check_receipt(row)
+            .and_then(|_| catalog::verify(root, row, db.policy.as_ref(), inspection::RUNTIME))
         {
+            if reason == inspection::UNAVAILABLE {
+                db.audit("matching", &row.skill.digest, "scanner_unavailable")?;
+                return Err(reason);
+            }
             quarantine(&mut db, i, &reason)?;
             continue;
         }

@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{ManagedSkillPolicy, ResolvedSkill, TrialSkill, managed, package, receipt};
+use super::{ManagedSkillPolicy, ResolvedSkill, TrialSkill, inspection, managed, package, receipt};
 use crate::{skillpack, store::Store};
 
 const KEY: &str = "trial.skills.v1";
@@ -71,7 +71,7 @@ pub(super) fn persist(root: &Path, item: &TrialSkill, bytes: &[u8]) -> Result<()
     Ok(())
 }
 
-fn builtin(kind: &str) -> Result<TrialSkill, String> {
+pub(super) fn builtin(kind: &str) -> Result<TrialSkill, String> {
     let (name, description) = match kind {
         "weekly" => ("项目周报", "整理工程进度与风险，生成周报"),
         "recon" => ("财务对账", "比对流水与收款记录，标出差异"),
@@ -111,29 +111,34 @@ fn builtin(kind: &str) -> Result<TrialSkill, String> {
     })
 }
 
+pub(super) fn read(root: &Path, item: &TrialSkill) -> Result<Vec<u8>, String> {
+    let path = path_for(root, item)?;
+    let file = fs::File::open(path).map_err(|_| "已安装的技能文件缺失或不可读")?;
+    let mut bytes = Vec::new();
+    file.take(package::MAX_UPLOAD as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "无法读取技能文件")?;
+    if bytes.len() > package::MAX_UPLOAD {
+        return Err("已安装技能超过大小限制".into());
+    }
+    Ok(bytes)
+}
+
 /// 每次启用、调用和在途核验都从原始包重新解析。已存元数据不充当包内声明。
 pub(super) fn verify(
     root: &Path,
     item: &TrialSkill,
     policy: Option<&ManagedSkillPolicy>,
+    stage: &'static str,
 ) -> Result<(), String> {
-    let mut checked = if item.source == "builtin" {
-        builtin(&item.skill.kind)?
+    let data = if item.source == "builtin" {
+        None
     } else {
-        let path = path_for(root, item)?;
-        let file = fs::File::open(path).map_err(|_| "已安装的技能文件缺失或不可读")?;
-        let mut bytes = Vec::new();
-        file.take(package::MAX_UPLOAD as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "无法读取技能文件")?;
-        let parsed = package::parse(
-            &item.source,
-            if item.is_zip { "skill.zip" } else { "SKILL.md" },
-            &bytes,
-        )?;
+        let bytes = read(root, item)?;
         managed::check(item, &bytes, policy)?;
-        parsed
+        Some(bytes)
     };
+    let mut checked = inspection::installed(item, data, policy, stage)?;
     checked.skill.activation_id = item.skill.activation_id.clone();
     if checked.skill != item.skill
         || checked.workflow != item.workflow
@@ -205,6 +210,38 @@ impl Catalog {
     pub fn save(&self) -> Result<(), String> {
         let raw = serde_json::to_string(&self.items).map_err(|e| e.to_string())?;
         self.db.set_meta(KEY, &raw).map_err(|e| e.to_string())
+    }
+
+    /// 隔离记录不能随重新生效而消失。仅写入本主体最近 64 条摘要和结果，不存正文或路径。
+    pub fn audit(&self, stage: &str, digest: &str, result: &str) -> Result<(), String> {
+        const KEY: &str = "trial.skills.inspection.v1";
+        let mut events: Vec<serde_json::Value> =
+            match self.db.get_meta(KEY).map_err(|_| "扫描记录不可读")? {
+                Some(raw) => serde_json::from_str(&raw).map_err(|_| "扫描记录无法核验")?,
+                None => Vec::new(),
+            };
+        let digest = if skillpack::digest_hex(digest).is_ok() {
+            digest
+        } else {
+            ""
+        };
+        let tools = self
+            .items
+            .iter()
+            .find(|row| row.skill.digest == digest)
+            .map(inspection::tools)
+            .unwrap_or_default();
+        events.push(serde_json::json!({
+            "at":super::now_ms(),"stage":stage,"digest":digest,"result":result,"tools":tools,
+            "policy":inspection::policy_digest(),"sequence":self.policy.as_ref().map(|p|p.revocation_seq)
+        }));
+        events.drain(..events.len().saturating_sub(64));
+        self.db
+            .set_meta(
+                KEY,
+                &serde_json::to_string(&events).map_err(|_| "扫描记录无法编码")?,
+            )
+            .map_err(|_| "扫描记录写入失败".to_owned())
     }
 
     pub fn visible(&self) -> Vec<TrialSkill> {

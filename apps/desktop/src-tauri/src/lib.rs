@@ -106,6 +106,7 @@ pub fn run() {
         .setup(|app| {
             // 冷启动即建立独立数据根；隔离自检失败则拒绝启动（AC01B）。
             trial::local_root(app.handle())?;
+            skill_runtime::start_inspection();
             planner::start(app.handle().clone())?;
             Ok(())
         })
@@ -123,6 +124,7 @@ pub fn run() {
             library::save_project_memory,
             library::remove_project_memory,
             skill_runtime::list_trial_skills,
+            skill_runtime::trial_skill_scan_health,
             skill_runtime::inspect_trial_skill,
             skill_runtime::install_trial_skill,
             skill_runtime::activate_trial_skill,

@@ -62,7 +62,7 @@ fn check_reason(caps: &SkillCapabilities, policy: &ExecutionPolicy) -> Option<St
         ));
     }
     // 2) 租期：过期即拒绝（离线场景）
-    if policy.now_ms > policy.lease_expires_at {
+    if policy.now_ms >= policy.lease_expires_at {
         return Some(format!(
             "离线租期已过期（now={}，到期={}）",
             policy.now_ms, policy.lease_expires_at
@@ -70,14 +70,11 @@ fn check_reason(caps: &SkillCapabilities, policy: &ExecutionPolicy) -> Option<St
     }
     // 3) 未授权脚本
     if !caps.scripts.is_empty() {
-        return Some(format!("未授权脚本拒绝执行: {}", caps.scripts.join(", ")));
+        return Some("未授权脚本拒绝执行".into());
     }
     // 4) 联网资源（联网图片）
     if !caps.network_resources.is_empty() {
-        return Some(format!(
-            "未授权联网资源拒绝执行（外联零次）: {}",
-            caps.network_resources.join(", ")
-        ));
+        return Some("未授权联网资源拒绝执行".into());
     }
     // 5) 许可工具
     for tool in &caps.tools {
@@ -139,126 +136,22 @@ pub fn verify_capabilities(
     }
 }
 
-/// 已批准本地解析器的输出字段（开发期受控解析占位；真实解析器在 T24 接入）。
-fn local_parser_fields(tool: &str) -> Vec<String> {
-    match tool {
-        "xlsx_parser" => vec!["门店".into(), "日期".into(), "金额".into()],
-        "csv_parser" => vec!["单号".into(), "金额".into(), "币种".into()],
-        other => vec![format!("{other}:字段")],
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct ExecutionOutcome {
-    pub allowed: bool,
-    /// 返回所需字段（仅来自许可的本地解析器）
-    pub fields: Vec<String>,
-    /// 实际拉起的进程（只应包含已批准本地解析器）
-    pub spawned_processes: Vec<String>,
-    /// 未批准进程计数（拦截保证恒为零）
-    pub unapproved_processes: u32,
-    /// 外联尝试计数（拒绝或本地解析均恒为零）
-    pub outbound_attempts: u32,
-    pub error: Option<String>,
-}
-
-/// 执行已审技能：先做实际执行点复核，再只调用许可的本地解析器。
-/// 任何未授权脚本或联网资源在拉起进程/发起外联之前即被拒绝（AC15A、AC15B）。
-pub fn execute_skill(
-    caps: &SkillCapabilities,
-    policy: &ExecutionPolicy,
-    log: &mut GuardAuditLog,
-) -> ExecutionOutcome {
-    if let Err(reason) = verify_capabilities(caps, policy, "runtime", log) {
-        return ExecutionOutcome {
-            allowed: false,
-            fields: Vec::new(),
-            spawned_processes: Vec::new(),
-            unapproved_processes: 0,
-            outbound_attempts: 0,
-            error: Some(reason),
-        };
-    }
-    // 复核通过：仅允许许可的本地解析器逐一执行（进程均为已批准）
-    let mut fields = Vec::new();
-    let mut spawned = Vec::new();
-    for tool in &caps.tools {
-        spawned.push(tool.clone());
-        fields.extend(local_parser_fields(tool));
-    }
-    ExecutionOutcome {
-        allowed: true,
-        fields,
-        spawned_processes: spawned,
-        unapproved_processes: 0,
-        outbound_attempts: 0,
-        error: None,
-    }
-}
-
-// ---- 风险扫描（V2-07）----
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RiskScanner {
-    pub available: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub enum ScanDecision {
-    /// 扫描通过，可进入授权/生效回执流程
-    Approved,
-    /// 扫描服务不可用或扫描发现风险：隔离待审，不可运行
-    QuarantinedPendingReview(String),
-}
-
-/// 安装/启动前风险扫描：扫描服务不可用时只可隔离待审；
-/// 扫描可用时发现脚本或联网资源同样隔离待审（AC15B 的扫描侧）。
-pub fn scan_before_install(scanner: &RiskScanner, caps: &SkillCapabilities) -> ScanDecision {
-    if !scanner.available {
-        return ScanDecision::QuarantinedPendingReview(
-            "风险扫描服务不可用：技能隔离待审，不可安装或启动".into(),
-        );
-    }
-    if !caps.scripts.is_empty() {
-        return ScanDecision::QuarantinedPendingReview(format!(
-            "扫描发现未授权脚本: {}",
-            caps.scripts.join(", ")
-        ));
-    }
-    if !caps.network_resources.is_empty() {
-        return ScanDecision::QuarantinedPendingReview(format!(
-            "扫描发现联网资源请求: {}",
-            caps.network_resources.join(", ")
-        ));
-    }
-    ScanDecision::Approved
-}
-
-/// 扫描恢复后的重扫 + 授权与生效回执复核：
-/// 只有扫描通过 + 有效授权 + 生效回执三齐备才可运行（V2-07）。
-pub fn rescan_and_authorize(
-    scanner: &RiskScanner,
-    caps: &SkillCapabilities,
-    has_authorization: bool,
-    has_activation_receipt: bool,
-) -> Result<(), String> {
-    match scan_before_install(scanner, caps) {
-        ScanDecision::QuarantinedPendingReview(reason) => Err(reason),
-        ScanDecision::Approved => {
-            if !has_authorization {
-                return Err("重扫通过但仍无有效授权，不可运行".into());
-            }
-            if !has_activation_receipt {
-                return Err("缺少生效回执，不可运行".into());
-            }
-            Ok(())
-        }
-    }
-}
+// 风险扫描由 skill_runtime::inspection 的独立线程实际执行。业务解析由
+// trial::jobs::workflow 在复核成功后运行，此处不构造解析结果或进程计数。
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_end_is_exclusive_at_both_guard_stages() {
+        let mut current = policy();
+        current.now_ms = current.lease_expires_at;
+        let mut log = GuardAuditLog::default();
+        for stage in ["pre_distribute", "runtime"] {
+            assert!(verify_capabilities(&approved_caps(), &current, stage, &mut log).is_err());
+        }
+    }
 
     fn approved_caps() -> SkillCapabilities {
         SkillCapabilities {
@@ -282,45 +175,44 @@ mod tests {
     }
 
     #[test]
-    fn ac15a_已审技能只调用许可本地解析器且未批准进程为零() {
+    fn ac15a_已审技能仅使用批准的本地解析器核对真实表头() {
         let mut log = GuardAuditLog::default();
-        let out = execute_skill(&approved_caps(), &policy(), &mut log);
-
-        assert!(out.allowed, "已审技能应可执行: {:?}", out.error);
-        assert_eq!(out.fields, vec!["门店", "日期", "金额"]);
-        assert_eq!(out.spawned_processes, vec!["xlsx_parser"]);
-        assert_eq!(out.unapproved_processes, 0, "未批准进程为零");
-        assert_eq!(out.outbound_attempts, 0, "外联次数为零");
-        // 审计记录：分发前与实际执行点均通过
-        assert!(log.records.iter().any(|r| r.stage == "runtime" && r.allowed));
+        let mut caps = approved_caps();
+        caps.tools = vec!["inspect_table_header".into()];
+        let mut policy = policy();
+        policy.approved_tools = caps.tools.clone();
+        for stage in ["pre_distribute", "runtime"] {
+            verify_capabilities(&caps, &policy, stage, &mut log).unwrap();
+        }
+        let file = include_str!("../../../../samples/A_流水.csv");
+        let table = crate::table::parse_csv("流水.csv", file).unwrap();
+        for name in ["门店", "日期", "金额"] {
+            assert!(table.header.iter().any(|h| h == name));
+        }
+        assert_eq!(log.records.len(), 2);
+        assert!(log.records.iter().all(|r| r.allowed));
     }
 
     #[test]
-    fn ac15b_签名有效但请求未授权脚本被拒且外联为零() {
-        let mut caps = approved_caps();
-        caps.scripts = vec!["scripts/collect.sh".into()];
+    fn ac15b_未授权脚本或外部图片在执行之前拒绝且不记录正文() {
         let mut log = GuardAuditLog::default();
-        let out = execute_skill(&caps, &policy(), &mut log);
-
-        assert!(!out.allowed, "未授权脚本必须拒绝");
-        assert!(out.error.as_deref().unwrap().contains("未授权脚本"));
-        assert!(out.spawned_processes.is_empty(), "拒绝时零进程");
-        assert_eq!(out.unapproved_processes, 0);
-        assert_eq!(out.outbound_attempts, 0, "外联次数为零");
-        assert!(log.records.iter().any(|r| !r.allowed && r.stage == "runtime"));
-    }
-
-    #[test]
-    fn ac15b_请求联网图片被拒且外联次数为零() {
-        let mut caps = approved_caps();
-        caps.network_resources = vec!["https://cdn.example.com/photo.jpg".into()];
-        let mut log = GuardAuditLog::default();
-        let out = execute_skill(&caps, &policy(), &mut log);
-
-        assert!(!out.allowed);
-        assert!(out.error.as_deref().unwrap().contains("联网资源"));
-        assert!(out.spawned_processes.is_empty());
-        assert_eq!(out.outbound_attempts, 0, "外联零执行");
+        for is_script in [true, false] {
+            let mut caps = approved_caps();
+            if is_script {
+                caps.scripts.push("private-file".into());
+            } else {
+                caps.network_resources.push("private-url".into());
+            }
+            let reason = verify_capabilities(&caps, &policy(), "runtime", &mut log).unwrap_err();
+            assert!(reason.contains(if is_script {
+                "未授权脚本"
+            } else {
+                "联网资源"
+            }));
+            assert!(!reason.contains("private"));
+        }
+        assert_eq!(log.records.len(), 2);
+        assert!(log.records.iter().all(|r| !r.allowed));
     }
 
     #[test]
@@ -333,7 +225,11 @@ mod tests {
         assert!(verify_capabilities(&caps, &managed, "pre_distribute", &mut log).is_err());
         assert!(verify_capabilities(&caps, &managed, "runtime", &mut log).is_err());
         assert_eq!(log.records.len(), 2);
-        assert!(log.records.iter().all(|r| !r.allowed && r.reason.contains("撤销序列")));
+        assert!(
+            log.records
+                .iter()
+                .all(|r| !r.allowed && r.reason.contains("撤销序列"))
+        );
 
         // 离线档：租期过期 → 两处均拒绝
         let mut offline = policy();
@@ -341,7 +237,11 @@ mod tests {
         let mut log2 = GuardAuditLog::default();
         assert!(verify_capabilities(&caps, &offline, "pre_distribute", &mut log2).is_err());
         assert!(verify_capabilities(&caps, &offline, "runtime", &mut log2).is_err());
-        assert!(log2.records.iter().all(|r| !r.allowed && r.reason.contains("租期")));
+        assert!(
+            log2.records
+                .iter()
+                .all(|r| !r.allowed && r.reason.contains("租期"))
+        );
 
         // 资源根越界 → 两处均拒绝
         let mut bad_root = caps.clone();
@@ -349,7 +249,11 @@ mod tests {
         let mut log3 = GuardAuditLog::default();
         assert!(verify_capabilities(&bad_root, &policy(), "pre_distribute", &mut log3).is_err());
         assert!(verify_capabilities(&bad_root, &policy(), "runtime", &mut log3).is_err());
-        assert!(log3.records.iter().all(|r| !r.allowed && r.reason.contains("资源根")));
+        assert!(
+            log3.records
+                .iter()
+                .all(|r| !r.allowed && r.reason.contains("资源根"))
+        );
 
         // 未许可工具 → 两处均拒绝
         let mut bad_tool = caps.clone();
@@ -357,47 +261,16 @@ mod tests {
         let mut log4 = GuardAuditLog::default();
         assert!(verify_capabilities(&bad_tool, &policy(), "pre_distribute", &mut log4).is_err());
         assert!(verify_capabilities(&bad_tool, &policy(), "runtime", &mut log4).is_err());
-        assert!(log4.records.iter().all(|r| !r.allowed && r.reason.contains("未许可工具")));
+        assert!(
+            log4.records
+                .iter()
+                .all(|r| !r.allowed && r.reason.contains("未许可工具"))
+        );
 
         // 正常策略：两处均通过
         let mut log5 = GuardAuditLog::default();
         verify_capabilities(&caps, &policy(), "pre_distribute", &mut log5).unwrap();
         verify_capabilities(&caps, &policy(), "runtime", &mut log5).unwrap();
         assert!(log5.records.iter().all(|r| r.allowed));
-    }
-
-    #[test]
-    fn v2_07_扫描服务停机只可隔离待审_恢复后仍须授权与生效回执() {
-        let caps = approved_caps();
-        let down = RiskScanner { available: false };
-        let up = RiskScanner { available: true };
-
-        // 停机：安装/启动只可隔离待审
-        match scan_before_install(&down, &caps) {
-            ScanDecision::QuarantinedPendingReview(reason) => {
-                assert!(reason.contains("隔离待审"), "实际: {reason}");
-            }
-            other => panic!("停机应隔离待审，实际: {other:?}"),
-        }
-        // 停机期间即使有授权与回执也不可运行
-        assert!(rescan_and_authorize(&down, &caps, true, true).is_err());
-
-        // 恢复重扫：有权账号 + 生效回执 → 可运行
-        assert!(rescan_and_authorize(&up, &caps, true, true).is_ok());
-        // 无权账号：拒绝
-        let err = rescan_and_authorize(&up, &caps, false, true).unwrap_err();
-        assert!(err.contains("授权"), "实际: {err}");
-        // 有权但缺少生效回执：拒绝
-        let err = rescan_and_authorize(&up, &caps, true, false).unwrap_err();
-        assert!(err.contains("生效回执"), "实际: {err}");
-
-        // 恢复后扫描发现风险：仍隔离待审
-        let mut risky = caps.clone();
-        risky.scripts = vec!["run.sh".into()];
-        assert!(matches!(
-            scan_before_install(&up, &risky),
-            ScanDecision::QuarantinedPendingReview(_)
-        ));
-        assert!(rescan_and_authorize(&up, &risky, true, true).is_err());
     }
 }

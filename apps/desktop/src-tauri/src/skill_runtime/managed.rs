@@ -98,7 +98,7 @@ pub(super) fn verify_package(
     let envelope: Package = serde_json::from_value(raw).map_err(|_| "企业技能响应不完整")?;
     let entry = envelope.entry;
     let bytes = package::decode(&envelope.package_base64)?;
-    let mut item = package::parse("enterprise", "SKILL.md", &bytes)?;
+    let mut item = super::inspection::candidate("enterprise", "SKILL.md", &bytes, Some(policy))?;
     if entry.skill_id != item.skill.skill_id
         || entry.version != item.skill.version
         || item.skill.digest != envelope.pack_digest
@@ -129,6 +129,10 @@ mod tests {
             public_key_hex,
             role: "工程".into(),
             allowed_skills: vec!["s-weekly".into()],
+            allowed_tools: vec![
+                "inspect_table_header".into(),
+                "validate_office_result".into(),
+            ],
             revocation_seq: 7,
             expires_at_ms: u64::MAX,
         };
