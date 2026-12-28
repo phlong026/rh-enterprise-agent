@@ -3,7 +3,10 @@ mod index;
 mod paths;
 mod progress;
 mod sidecar;
+<<<<<<< HEAD
 mod skills;
+=======
+>>>>>>> origin/main
 mod store;
 mod task_state;
 
