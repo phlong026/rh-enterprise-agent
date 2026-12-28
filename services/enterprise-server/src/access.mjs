@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { randomToken, sha256Hex } from "./crypto.mjs";
-import { activePackages, check, defaults, identifier, restrictRole } from "./contract.mjs";
+import { activePackages, check, defaults, identifier, restrictRole, signedOffline } from "./contract.mjs";
 import { audit } from "./database.mjs";
 
 const hash = value => sha256Hex(typeof value === "string" ? value : "");
@@ -80,11 +80,20 @@ export function createAccess({ tenantId, mode, adminToken, packs, keypair, now }
     return { ...session, config: { ...config, allowed_skills: allowed.map(p => p.entry.skill_id) }, allowed };
   }
 
+  async function offline(tx, token) {
+    const session = await authorize(tx, token);
+    const lease = signedOffline(session, keypair, now());
+    // 同一实例的授权、审计、注销位于同一个串行事务中，提交前不返回签名。
+    await audit(tx, lease.issued_at, "auth.offline", fingerprint(session.device_id));
+    check(sessions.delete(hash(token)), 401, "请重新配对登录");
+    return lease;
+  }
+
   async function logout(tx, token) {
     const successful = sessions.delete(hash(token));
     if (successful) await audit(tx, now(), "auth.logout");
     return { ok: true };
   }
 
-  return { admin, pair, issue, authorize, logout };
+  return { admin, pair, issue, authorize, offline, logout };
 }

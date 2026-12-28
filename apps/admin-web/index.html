@@ -66,10 +66,21 @@
         <thead><tr><th>成员</th><th>部门与岗位</th><th>设备</th><th>授权状态</th><th>操作</th></tr></thead>
         <tbody id="bindings"></tbody>
       </table></div>
+      <div id="revocation" class="divider" hidden>
+        <div class="row"><h2>离线设备撤权</h2><button id="generate-media" type="button">生成撤权介质</button></div>
+        <p>请先停用账号、设备或调整权限，再把当前企业的撤权介质交给离线设备导入。生成介质不会改变权限。</p>
+        <p>导入后，低于当前序号的离线授权失效。未收到介质的设备可继续使用至租期结束。介质在 30 分钟内有效。</p>
+        <div id="media-panel" hidden>
+          <div class="row"><h3 id="media-label"></h3><button id="hide-media" type="button">收起并清除</button></div>
+          <label>签名撤权介质<textarea id="media-json" readonly rows="4" spellcheck="false"></textarea></label>
+          <button id="copy-media" type="button" class="primary">复制撤权介质</button>
+        </div>
+      </div>
     </section>
     <section id="permission" hidden>
       <h2>岗位权限</h2>
-      <p>仅可选择该岗位基准范围内的工具与技能。保存后所有设备需要重新配对。</p>
+      <p>仅可选择该岗位基准范围内的工具与技能。保存后所有在线设备需要重新配对。</p>
+      <p>持久试用的离线租期可设为 0 至 30 分钟。设为 0 会禁止新申请。要提前结束旧授权，请在“成员与设备”生成撤权介质并交由设备导入。</p>
       <div id="roles"></div>
       <h2 class="divider">技能版本</h2>
       <p>仅分发经企业签名的版本。暂停后，在线设备无法继续下载或通过网关调用该技能。</p>

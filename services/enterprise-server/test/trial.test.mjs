@@ -483,3 +483,143 @@ test("T31 主库与流水分别核验公钥，不可静默替换整套签名记�
   finally { db.close(); }
   await assert.rejects(s.launch,/签名公钥/);
 });
+
+test("T42 离线授权绑定企业、成员、设备和签名策略，并发领取只成功一次",async t=>{
+  let clock=1_735_689_600_000;
+  const s=await instance(t,{now:()=>clock});
+  await s.enroll();
+  const config=(await s.admin("/overview")).data.roles.find(item=>item.role==="工程").config;
+  const changed=await s.admin("/role",{role:"工程",config:{...config,offline_minutes:7,allowed_skills:["s-minutes"]}});
+  assert.equal(changed.status,200);
+  const token=await s.login();
+  clock+=60_000;
+  const policy=(await s.call("/policy",null,token)).data.policy;
+  const attempts=await Promise.all(Array.from({length:8},()=>s.call("/auth/offline",{},token)));
+  assert.deepEqual(attempts.map(r=>r.status).sort(),[200,401,401,401,401,401,401,401]);
+  const lease=attempts.find(r=>r.status===200).data;
+  assert.deepEqual(Object.keys(lease).sort(),["device_id","issued_at","policy","signature","subject","tenant_id"]);
+  const {tenant_id,subject,device_id,issued_at,signature}=lease;
+  assert.deepEqual({tenant_id,subject,device_id},identity);
+  assert.equal(issued_at,clock);
+  assert.equal(lease.policy.offline_lease_until,clock+7*60_000);
+  assert.equal(lease.policy.revocation_seq,changed.data.revocation_seq);
+  assert.deepEqual(lease.policy.allowed_skills,["s-minutes"]);
+  assert.deepEqual(lease.policy,policy);
+  const canonical=["rh-offline-v1",tenant_id,subject,device_id,issued_at,policy.signature].join("|");
+  assert.match(signature,/^[a-f0-9]{128}$/);
+  assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,canonical,signature));
+  assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,"rh-policy-v1|"+policyCanonical(policy),policy.signature));
+  assert.equal(verifyEd25519Hex(s.ctx.publicKeyHex,canonical.replace(device_id,"desk-2"),signature),false);
+  assert.equal((await s.call("/policy",null,token)).status,401);
+  assert.equal((await s.call("/skills/catalog",null,token)).status,401);
+  assert.equal((await s.infer(token)).status,401);
+  assert.equal(s.ctx.getUpstreamCalls(),0);
+  const audit=(await s.admin("/audit")).data.logs;
+  assert.equal(audit.filter(row=>row.event==="auth.offline").length,1);
+  for(const value of [token,signature,policy.signature,subject,device_id])assert.ok(!JSON.stringify(audit).includes(value));
+  const fresh=await s.login();
+  clock+=1_800_000-1500;
+  const remaining=await s.call("/auth/offline",{},fresh);
+  assert.equal(remaining.status,200);
+  assert.equal(remaining.data.policy.offline_lease_until,clock+1500);
+  assert.equal(remaining.data.policy.valid_until,clock+1500);
+});
+
+test("T42 零分钟策略、过期或撤销会话均不能离线，失败不消耗仍有效的在线授权",async t=>{
+  let clock=1_735_689_600_000;
+  const s=await instance(t,{now:()=>clock});
+  await s.enroll();
+  const stale=await s.login();
+  const config=(await s.admin("/overview")).data.roles.find(item=>item.role==="工程").config;
+  await s.admin("/role",{role:"工程",config:{...config,offline_minutes:0}});
+  const disabled=await s.login();
+  assert.equal((await s.call("/auth/offline",{},stale)).status,403);
+  assert.equal((await s.call("/auth/offline",{},disabled)).status,403);
+  assert.equal((await s.call("/policy",null,disabled)).status,200);
+  await s.admin("/role",{role:"工程",config});
+  const active=await s.login();
+  assert.equal((await s.call("/auth/offline",{})).status,401);
+  assert.equal((await s.call("/auth/offline",{},s.options.adminToken)).status,401);
+  for (const body of [{...identity},{issued_at:clock},{offline_minutes:30},{policy:{}},{tenant_id:"other"}]) {
+    assert.equal((await s.call("/auth/offline",body,active)).status,400);
+  }
+  assert.equal((await s.call("/auth/offline?device_id=desk-2",{},active)).status,400);
+  assert.equal((await s.call("/policy",null,active)).status,200);
+  clock+=1_800_000;
+  assert.equal((await s.call("/auth/offline",{},active)).status,401);
+  const loggedOut=await s.login();
+  await s.call("/auth/logout",{},loggedOut);
+  assert.equal((await s.call("/auth/offline",{},loggedOut)).status,401);
+  const revoked=await s.login();
+  await s.admin("/revoke",{tenant_id:identity.tenant_id,device_id:identity.device_id});
+  assert.equal((await s.call("/auth/offline",{},revoked)).status,403);
+  assert.equal((await s.admin("/audit")).data.logs.some(row=>row.event==="auth.offline"),false);
+});
+
+test("T42 仅管理员能签出当前最低有效序号，生成介质不改变策略或其他有效会话",async t=>{
+  let clock=1_735_689_600_000;
+  const s=await instance(t,{now:()=>clock});
+  await s.enroll();
+  const token=await s.login();
+  const lease=(await s.call("/auth/offline",{},token)).data;
+  const another={...identity,device_id:"desk-2"};
+  await s.enroll(another);
+  const revoked=await s.admin("/revoke",{tenant_id:identity.tenant_id,device_id:identity.device_id});
+  const other=await s.login(another);
+  assert.equal((await s.call("/admin/revocation-media",{})).status,403);
+  assert.equal((await s.call("/admin/revocation-media",{},other)).status,403);
+  assert.equal((await s.admin("/revocation-media",{tenant_id:"other"})).status,403);
+  for(const body of [{revocation_seq:999},{issued_at:0},{expires_at:clock+9_000_000},{tenant_id:"acme"}]){
+    assert.equal((await s.admin("/revocation-media",body)).status,400);
+  }
+  assert.equal((await s.admin("/revocation-media?revocation_seq=999",{})).status,400);
+  const result=await s.admin("/revocation-media",{});
+  assert.equal(result.status,200);
+  assert.deepEqual(Object.keys(result.data).sort(),["expires_at","issued_at","revocation_seq","signature","tenant_id"]);
+  const {tenant_id,issued_at,expires_at,revocation_seq,signature}=result.data;
+  assert.equal(tenant_id,identity.tenant_id);
+  assert.equal(revocation_seq,revoked.data.revocation_seq);
+  assert.ok(revocation_seq>lease.policy.revocation_seq);
+  assert.equal(issued_at,clock);
+  assert.equal(expires_at,clock+1_800_000);
+  const canonical=["rh-revocation-v1",tenant_id,revocation_seq,issued_at,expires_at].join("|");
+  assert.match(signature,/^[a-f0-9]{128}$/);
+  assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,canonical,signature));
+  assert.equal(verifyEd25519Hex(s.ctx.publicKeyHex,canonical.replace(tenant_id,"another"),signature),false);
+  clock+=1000;
+  const again=(await s.admin("/revocation-media",{})).data;
+  assert.equal(again.revocation_seq,revocation_seq);
+  assert.equal(again.issued_at,clock);
+  assert.notEqual(again.signature,signature);
+  assert.equal((await s.call("/policy",null,other)).status,200);
+  assert.equal((await s.admin("/overview")).data.revocation_seq,revocation_seq);
+  const audit=(await s.admin("/audit")).data.logs;
+  assert.equal(audit.filter(row=>row.event==="admin.revocation_media").length,2);
+  assert.ok(!JSON.stringify(audit).includes(signature));
+  await s.close();await s.launch();
+  assert.equal((await s.admin("/revocation-media",{})).data.revocation_seq,revocation_seq);
+  assert.equal((await s.call("/auth/offline",{},token)).status,401);
+  assert.equal((await s.admin("/audit")).data.logs.filter(row=>row.event==="auth.offline").length,1);
+});
+
+test("T42 转离线后在途模型仅结算，旧会话不可读取结果，账号停用后禁止再领",async t=>{
+  const started=Promise.withResolvers(),reply=Promise.withResolvers();
+  const s=await instance(t,{upstreamFn:()=>{started.resolve();return reply.promise;}});
+  await s.enroll();
+  const token=await s.login();
+  const pending=s.infer(token);
+  await Promise.race([started.promise,pending.then(()=>assert.fail("请求应已进入本机模型"))]);
+  let offline;
+  try {offline=await s.call("/auth/offline",{},token);}
+  finally {reply.resolve({output:"synthetic-result"});}
+  const response=await pending;
+  assert.equal(offline.status,200);
+  assert.equal(response.status,401);
+  assert.ok(!JSON.stringify(response).includes("synthetic-result"));
+  assert.equal((await s.call("/requests/req-01",null,token)).status,401);
+  const replacement=await s.login();
+  assert.equal((await s.call("/requests/req-01",null,replacement)).data.status,"settled");
+  assert.equal(s.ctx.getUpstreamCalls(),1);
+  await s.admin("/revoke",{tenant_id:identity.tenant_id,subject:identity.subject});
+  assert.equal((await s.call("/auth/offline",{},replacement)).status,403);
+});

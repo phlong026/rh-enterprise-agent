@@ -21,6 +21,23 @@ export const fetchAudit = (base,token,offset=0) => request(base,token,"audit?off
 export const revokeTarget = (base,token,payload) => request(base,token,"revoke",payload);
 export const setBudgetDbOnline = (base,token,online) => request(base,token,"budget-db-status",{online});
 
+export const issueRevocationMedia = (base,token) => request(base,token,"revocation-media",{});
+
+// 只交付当前企业的五个公开字段。验签由已配对桌面使用固定公钥完成。
+export function mediaText(data,overview,now=Date.now()) {
+  const fields=["expires_at","issued_at","revocation_seq","signature","tenant_id"];
+  if (!data || Object.keys(data).sort().join(",")!==fields.join(",") ||
+      !Number.isSafeInteger(data.issued_at) || !Number.isSafeInteger(data.expires_at) ||
+      data.expires_at-data.issued_at!==1_800_000 || !Number.isSafeInteger(data.revocation_seq) ||
+      typeof data.signature!=="string" || !/^[0-9a-f]{128}$/.test(data.signature)) {
+    throw Error("撤权介质无效，请重新生成。");
+  }
+  if (overview.mode!=="trial" || data.tenant_id!==overview.tenants[0].tenant_id) throw Error("企业不匹配，请重新登录。");
+  if (data.revocation_seq!==overview.revocation_seq) throw Error("策略已变化，请刷新数据后重新生成。");
+  if (now<data.issued_at || now>=data.expires_at) throw Error("介质已过期或本机时间异常，请核对时间后重新生成。");
+  return JSON.stringify(data);
+}
+
 const names = {
   "s-weekly":"工程周报", "s-recon":"收款核对", "s-minutes":"会议纪要",
   list_local_files:"列出本地文件", read_template_summary:"读取模板摘要", inspect_table_header:"查看表头",
@@ -29,6 +46,7 @@ const names = {
   "cloud-approved":"模拟公网（仅非保密演示）",
 };
 const events = {
+  "auth.offline":"设备转为离线授权", "admin.revocation_media":"签发撤权介质",
   "auth.issued":"设备已登录", "auth.logout":"设备已退出", "admin.member":"保存成员绑定",
   "admin.pair":"签发配对信息", "admin.revoke":"撤销授权", "admin.role":"调整岗位",
   "admin.catalog":"变更技能版本", "admin.freeze":"冻结新请求", "admin.unfreeze":"恢复新请求",
@@ -55,15 +73,21 @@ if (typeof document !== "undefined") {
   const format = value => value.toLocaleString("zh-CN");
   const modeName = data => data.mode === "trial" ? "持久试用 · "+data.storage : "内存演示 · 关停即清空";
   let token="",overview,memberOffset=0,auditOffset=0,clearTimer,sessionTimer;
-  function clearPair() {
+  let panelVersion=0,media=null;
+  function clearPanels() {
+    panelVersion++;
     clearTimeout(clearTimer);
+    media=null;
+    $("media-panel").hidden=true;
+    $("media-json").value="";
+    $("media-label").textContent="";
     $("pair-panel").hidden = true;
     $("pair-json").value = "";
     $("public-key").textContent = "";
     $("pair-label").textContent = "";
   }
   function forget() {
-    clearPair();
+    clearPanels();
     clearTimeout(sessionTimer);
     token="";
     $("admin-token").value="";
@@ -73,7 +97,8 @@ if (typeof document !== "undefined") {
   window.addEventListener("pagehide",forget);
   window.addEventListener("pageshow",e=>{ if(e.persisted) logout(); });
   $("logout").onclick=logout;
-  $("hide-pair").onclick=clearPair;
+  $("hide-pair").onclick=clearPanels;
+  $("hide-media").onclick=clearPanels;
   $("copy-pair").onclick=async()=>{
     try {
       await navigator.clipboard.writeText($("pair-json").value);
@@ -106,8 +131,8 @@ if (typeof document !== "undefined") {
   const identity=row=>({tenant_id:overview.tenants[0].tenant_id,subject:row.subject,device_id:row.device_id});
   const change=async(path,body,confirmation)=>{
     if (confirmation && !window.confirm(confirmation)) return;
+    clearPanels();
     await post(path,body);
-    clearPair();
     await refresh();
     message("已保存，最新状态已载入。");
   };
@@ -134,17 +159,47 @@ if (typeof document !== "undefined") {
     $(body).append(tr);
   }
   async function pair(item) {
-    clearPair();
+    clearPanels();
+    const version=panelVersion;
     const data=await post("pair",identity(item));
+    if(version!==panelVersion || !token)return;
     const {tenant_id,subject,device_id,public_key_hex,pairing_code}=data;
     $("pair-label").textContent=subject+" · "+device_id+"，有效至 "+shortTime(data.expires_at);
     $("public-key").textContent=public_key_hex;
     $("pair-json").value=JSON.stringify({tenant_id,subject,device_id,public_key_hex,pairing_code});
     $("pair-panel").hidden=false;
-    clearTimer=setTimeout(clearPair,Math.max(0,data.expires_at-Date.now()));
+    clearTimer=setTimeout(clearPanels,Math.max(0,data.expires_at-Date.now()));
     $("copy-pair").focus();
     await loadAudit(0);
   }
+  $("generate-media").onclick=act($("generate-media"),async()=>{
+    clearPanels();
+    const version=panelVersion;
+    const data=await issueRevocationMedia(base,token);
+    if(version!==panelVersion || !token)return;
+    $("media-json").value=mediaText(data,overview);
+    media=data;
+    $("media-label").textContent=data.tenant_id+" · 最低有效序号 "+data.revocation_seq+" · 有效至 "+shortTime(data.expires_at);
+    $("media-panel").hidden=false;
+    clearTimer=setTimeout(clearPanels,Math.max(0,data.expires_at-Date.now()));
+    $("copy-media").focus();
+    await loadAudit(0);
+  });
+  $("copy-media").onclick=act($("copy-media"),async()=>{
+    let text;
+    try { text=mediaText(media,overview); }
+    catch(error) { clearPanels();throw error; }
+    const version=panelVersion;
+    try {
+      await navigator.clipboard.writeText(text);
+      if(version===panelVersion)message("撤权介质已复制，请在离线设备上导入。");
+    } catch {
+      if(version!==panelVersion)return;
+      $("media-json").value=text;
+      $("media-json").select();
+      message("未获剪贴板权限，已选中撤权介质，请手动复制。",true);
+    }
+  });
   function renderBindings(data) {
     $("bindings").replaceChildren();
     for (const item of data.bindings) {
@@ -234,8 +289,10 @@ if (typeof document !== "undefined") {
     pagination("audit-pages",offset,data.logs.length===data.limit,loadAudit);
   }
   async function refresh() {
+    clearPanels();
     const [data]=await Promise.all([fetchOverview(base,token,memberOffset),loadAudit(auditOffset)]);
     overview=data;
+    $("revocation").hidden=data.mode!=="trial";
     const company=data.tenants[0];
     $("mode").textContent=modeName(data);
     $("tenant").textContent=company.tenant_id;
@@ -271,9 +328,9 @@ if (typeof document !== "undefined") {
     "确认将总试用额度调整为 "+$("amount").value+" 分？"));
   $("freeze").onclick=act($("freeze"),()=>change("budget-db-status",{online:!overview.budget_db_online},
     overview.budget_db_online?"确认冻结新请求？已发送的请求仍将完成结算。":"确认已核对数据，恢复新请求？"));
-  $("refresh").onclick=act($("refresh"),async()=>{clearPair();await refresh();message("数据已更新。");});
+  $("refresh").onclick=act($("refresh"),async()=>{await refresh();message("数据已更新。");});
   for(const n of document.querySelectorAll("nav button")) n.onclick=()=>{
-    clearPair();message("");
+    clearPanels();message("");
     for(const b of document.querySelectorAll("nav button")) {
       if (b===n) b.setAttribute("aria-current","page"); else b.removeAttribute("aria-current");
       $(b.dataset.view).hidden=b!==n;

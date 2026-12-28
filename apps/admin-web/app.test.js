@@ -58,3 +58,39 @@ test("T35 只在同源管理台配置令牌，配对、技能、对账工具均�
   const auth=await fetch(base+"/v1/admin/overview",{headers:{authorization:"Bearer demo-test-admin"}});
   assert.equal((await auth.json()).mode,"demo");
 });
+
+test("T42 管理台只在显式操作后请求当前企业撤权介质，复制时拒绝混入额外字段或过期数据",async t=>{
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {randomToken,generateEd25519Keypair}=await import("../../services/enterprise-server/src/crypto.mjs");
+  const {issueRevocationMedia,mediaText}=await import("./app.js");
+  const folder=await mkdtemp(join(tmpdir(),"rh-admin-offline-"));
+  const admin=randomToken("trial");
+  const ctx=createEnterpriseServer({mode:"trial",tenantId:"demo-company",adminToken:admin,
+    database:join(folder,"data.db"),keypair:generateEd25519Keypair()});
+  t.after(async()=>{
+    if(ctx.server.listening)await new Promise(resolve=>ctx.server.close(resolve));
+    await ctx.close();
+    await rm(folder,{recursive:true,force:true});
+  });
+  await ctx.ready;
+  await new Promise(resolve=>ctx.server.listen(0,"127.0.0.1",resolve));
+  const base="http://127.0.0.1:"+ctx.server.address().port;
+  const html=await (await fetch(base+"/admin/")).text();
+  for(const name of ["generate-media","media-panel","copy-media","media-json","hide-media"])assert.ok(html.includes('id="'+name+'"'));
+  const overview=await fetchOverview(base,admin);
+  assert.equal((await fetchAudit(base,admin)).logs.length,0);
+  await assert.rejects(()=>issueRevocationMedia(base,"not-authorized"),/管理员/);
+  const data=await issueRevocationMedia(base,admin);
+  const text=mediaText(data,overview,Date.now());
+  assert.deepEqual(JSON.parse(text),data);
+  assert.ok(!text.includes(admin));
+  assert.throws(()=>mediaText({...data,pairing_code:"ignore"},overview,Date.now()),/无效/);
+  assert.throws(()=>mediaText({...data,signature:""},overview,Date.now()),/无效/);
+  assert.throws(()=>mediaText(data,overview,data.expires_at),/过期/);
+  assert.throws(()=>mediaText(data,{...overview,revocation_seq:data.revocation_seq+1},Date.now()),/策略/);
+  assert.throws(()=>mediaText({...data,tenant_id:"other"},overview,Date.now()),/企业/);
+  assert.equal((await fetchOverview(base,admin)).revocation_seq,overview.revocation_seq);
+  assert.equal((await fetchAudit(base,admin)).logs.filter(row=>row.event==="admin.revocation_media").length,1);
+});

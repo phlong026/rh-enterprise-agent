@@ -1,5 +1,5 @@
 import { audit, changePolicy } from "./database.mjs";
-import { check, identifier, defaults, baseline, restrictRole } from "./contract.mjs";
+import { check, identifier, defaults, baseline, restrictRole, requireMediaRequest, signedRevocation } from "./contract.mjs";
 import { roleConfig, fingerprint } from "./access.mjs";
 import { resolvePending } from "./billing.mjs";
 
@@ -94,6 +94,13 @@ export async function handleAdmin(tx, route, url, body, state) {
       check(body.tenant_id === tenantId, 403, "请指定当前企业");
       return update("revoke", await revoke(tx, body), body.subject ?? body.device_id);
     case "POST /v1/admin/pair": return access.pair(tx, body);
+    case "POST /v1/admin/revocation-media": {
+      requireMediaRequest(state.mode, url, body);
+      const { seq } = await tx.one("SELECT seq FROM journal.rh_register WHERE id=1");
+      const media = signedRevocation(tenantId, seq, state.keypair, now());
+      await audit(tx, media.issued_at, "admin.revocation_media", String(seq));
+      return media;
+    }
     case "POST /v1/admin/role":
       return update("role", {role:body.role, config:restrictRole(body.role, body.config, state.mode)}, body.role);
     case "POST /v1/admin/catalog": {

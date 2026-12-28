@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { configureSigning } from "./signing.mjs";
-import { check, ContractError, identifier, record, signedPolicy, signedModelPolicy, skillPackages, validatePercentageSource } from "./contract.mjs";
+import { check, ContractError, identifier, record, requireMediaRequest, signedPolicy, signedModelPolicy, skillPackages, validatePercentageSource } from "./contract.mjs";
 import { audit, openStorage } from "./database.mjs";
 import { createAccess, fingerprint } from "./access.mjs";
 import { createUpstream } from "./upstream.mjs";
@@ -61,6 +61,10 @@ async function dispatch(tx, route, url, body, token, state) {
   }
   if (route === "POST /v1/auth/issue") return access.issue(tx, body);
   if (route === "POST /v1/auth/logout") return access.logout(tx, token);
+  if (route === "POST /v1/auth/offline") {
+    requireMediaRequest(mode, url, body);
+    return access.offline(tx, token);
+  }
   check(url.pathname.startsWith("/v1/"), 404, "未找到该服务");
   const session = await access.authorize(tx, token);
   switch (route) {

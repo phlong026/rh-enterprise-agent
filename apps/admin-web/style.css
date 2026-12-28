@@ -67,8 +67,9 @@ td { max-width: 350px; white-space: normal; overflow-wrap: anywhere; }
 td .actions { flex-wrap: nowrap; }
 td[colspan] { text-align: center; padding-block: 26px; color: var(--muted); }
 code, textarea { display: block; overflow-wrap: anywhere; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
-#pair-panel, .pending-row { margin-top: 18px; padding: 20px; border-radius: 8px; background: #eff6f2; }
-#pair-panel label, #copy-pair { margin-top: 14px; }
+#pair-panel, #media-panel, .pending-row { margin-top: 18px; padding: 20px; border-radius: 8px; background: #eff6f2; }
+#pair-panel label, #copy-pair, #media-panel label, #copy-media { margin-top: 14px; }
+#media-label, #pair-label { overflow-wrap: anywhere; }
 .role, .skill { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 20px 0; border-bottom: 1px solid var(--line); }
 .role h3 { width: 64px; }
 .role label, .skill label { display: flex; gap: 6px; align-items: center; }

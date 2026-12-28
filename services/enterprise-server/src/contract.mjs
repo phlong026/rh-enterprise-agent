@@ -66,6 +66,29 @@ export function signedPolicy(session, keypair, now) {
   return policy;
 }
 
+// 身份、策略与时间全部来自已验证会话或企业台账，调用者不能自行指定。
+export function requireMediaRequest(mode, url, body) {
+  check(mode === "trial", 403, "演示环境不签发离线授权或撤权介质");
+  check(!url.search && Object.keys(body).length === 0, 400, "请提交空 JSON 对象，不附加参数");
+}
+
+export function signedOffline(session, keypair, issued_at) {
+  const {tenant_id, subject, device_id} = session;
+  check(session.expires_at > issued_at, 401, "请重新配对登录");
+  check(session.config.offline_minutes > 0, 403, "该岗位未开放离线授权");
+  const policy = signedPolicy(session, keypair, issued_at);
+  const canonical = ["rh-offline-v1",tenant_id,subject,device_id,issued_at,policy.signature].join("|");
+  return {tenant_id, subject, device_id, issued_at, policy,
+    signature:signEd25519Hex(keypair.privateKey,canonical)};
+}
+
+export function signedRevocation(tenant_id, revocation_seq, keypair, issued_at) {
+  const expires_at = issued_at + 1_800_000;
+  const canonical = ["rh-revocation-v1",tenant_id,revocation_seq,issued_at,expires_at].join("|");
+  return {tenant_id, revocation_seq, issued_at, expires_at,
+    signature:signEd25519Hex(keypair.privateKey,canonical)};
+}
+
 export function signedModelPolicy({ role, seq, config }, keypair) {
   const allowed_models = [...config.allowed_models].sort();
   const canonical = ["rh-model-policy-v1", role, seq, allowed_models.join(",")].join("|");

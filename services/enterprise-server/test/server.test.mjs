@@ -193,3 +193,17 @@ test("T18/T19/T22/T34/T35 网关白名单、标记零泄露、保密禁公网、
     await s.close();
   }
 });
+
+test("T42 演示账号和演示管理员都不能签发离线授权或撤权介质",async()=>{
+  const s=await startTestServer();
+  try {
+    const identity={tenant_id:"ronghe-demo",subject:"alice",device_id:"dev-001"};
+    const auth=await postJson(s.baseUrl+"/v1/auth/issue",identity);
+    assert.equal(auth.status,200);
+    const lease=await postJson(s.baseUrl+"/v1/auth/offline",{},auth.data.credential_token);
+    const media=await postJson(s.baseUrl+"/v1/admin/revocation-media",{},s.adminToken);
+    assert.equal(lease.status,403);
+    assert.equal(media.status,403);
+    assert.ok(!lease.data.signature&&!media.data.signature);
+  } finally {await s.close();}
+});
