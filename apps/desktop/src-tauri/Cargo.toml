@@ -1,0 +1,30 @@
+[package]
+name = "enterprise-agent"
+version = "0.1.0"
+description = "荣赫企业 Agent 桌面端（Tauri 2 宿主）"
+authors = ["荣赫智能"]
+edition = "2024"
+
+[lib]
+# lib 与 bin 同名会在 Windows 上冲突，固定使用 _lib 后缀
+name = "enterprise_agent_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+# 构建体积优化：https://tauri.app/concept/size/
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
