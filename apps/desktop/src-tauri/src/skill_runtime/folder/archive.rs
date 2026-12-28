@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Cursor, Read},
-    path::{Component, Path},
+    path::Path,
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -92,17 +92,18 @@ fn guard_dir(path: &Path) -> Result<File, String> {
 }
 
 pub(super) fn guard_root(path: &Path) -> Result<Vec<File>, String> {
+    // components 会省略普通路径中的单点，先在原始输入上逐段检查。
+    let raw = path.to_str().ok_or(UNREADABLE)?;
     if !path.is_absolute()
         || path.file_name().is_none()
-        || path.to_str().is_none()
-        || path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw
+            .split(std::path::is_separator)
+            .any(|part| matches!(part, "." | ".."))
     {
         return Err(UNREADABLE.into());
     }
     #[cfg(windows)]
-    if !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(),
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(),
         std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
     {
         return Err(UNREADABLE.into());

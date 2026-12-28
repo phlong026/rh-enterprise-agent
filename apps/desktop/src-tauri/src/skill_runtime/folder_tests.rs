@@ -155,7 +155,21 @@ fn no_links_special_files_or_ancestors_outside_the_chosen_tree() {
     fs::hard_link(&outside, &linked).unwrap();
     assert!(snapshot(&src).is_err());
     fs::remove_file(&linked).unwrap();
-    assert!(snapshot(&src.join("../源文件夹不应外传")).is_err());
+    // Windows 的 canonicalize 生成扩展长度前缀，此时 join 会提前消解点段。
+    // 拼装原始输入并断言确实给了被测入口一个尚未归一化的路径。
+    let sep = std::path::MAIN_SEPARATOR_STR;
+    let mut raw = src.as_os_str().to_owned();
+    raw.push(format!("{sep}..{sep}源文件夹不应外传"));
+    let parent = Path::new(&raw);
+    assert!(
+        parent
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    );
+    assert!(snapshot(parent).is_err());
+    let mut dot = src.as_os_str().to_owned();
+    dot.push(format!("{sep}."));
+    assert!(snapshot(Path::new(&dot)).is_err());
     assert!(snapshot(Path::new("relative")).is_err());
     #[cfg(unix)]
     {
