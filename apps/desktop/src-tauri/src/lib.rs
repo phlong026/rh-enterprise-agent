@@ -11,6 +11,7 @@ mod minutes;
 mod netcheck;
 mod org;
 mod paths;
+mod policy;
 mod preview;
 mod publish;
 mod progress;
