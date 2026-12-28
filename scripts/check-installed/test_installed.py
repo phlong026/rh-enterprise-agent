@@ -38,9 +38,10 @@ class ConsoleTests(unittest.TestCase):
         with patch.object(supervisor.time, "sleep") as sleep:
             self.assertEqual(supervisor.job_count(lambda: next(stale), "--trial-smoke", 0), 15)
             sleep.assert_called_once()
-        self.assertEqual(supervisor.job_count(lambda: (2, 0), "--trial-recheck=777", 0), 2)
-        self.assertEqual(supervisor.job_count(lambda: (2, 0), "--trial-smoke", 2), 2)
-        for flag, total in [("--trial-smoke", 2), ("--trial-recheck=777", 3)]:
+        self.assertEqual(supervisor.job_count(lambda: (1, 0), "--trial-recheck=777", 0), 1)
+        self.assertEqual(supervisor.job_count(lambda: (1, 0), "--trial-smoke", 2), 1)
+        self.assertEqual(supervisor.job_count(lambda: (2, 0), "--trial-smoke", 0), 2)
+        for flag, total in [("--trial-smoke", 1), ("--trial-recheck=777", 2), ("--trial-recheck=777", 3)]:
             with self.assertRaisesRegex(RuntimeError, "total=" + str(total)):
                 supervisor.job_count(lambda: (total, 0), flag, 0)
         with self.assertRaisesRegex(RuntimeError, "active=1"):
@@ -261,7 +262,22 @@ class InstalledTests(unittest.TestCase):
         with self.assertRaises(qa.Failure):
             qa.workflow_present(skills, False)
 
-    def test_recheck_windows_worker_whitelists_only_one_canonical_pid(self):
+    def test_windows_launch_is_limited_to_bundled_check_and_original_report(self):
+        from pathlib import PureWindowsPath
+        exe = PureWindowsPath(r"C:\安装 目录\enterprise-agent.exe")
+        for args in [[exe], [exe, "--trial-smoke", "x"], [exe, "--trial-recheck=01"],
+                     [exe.with_name("other.exe"), "--trial-smoke"], [exe, "--trial-ui-model"]]:
+            with self.assertRaises(ValueError):
+                supervisor.windows_command([str(arg) for arg in args])
+        self.assertEqual(supervisor.windows_command([str(exe), "--trial-recheck=456"]),
+                         f'"{exe}" --trial-recheck=456')
+        self.assertEqual(supervisor.windows_block({"TMP": "试 用", "PATH": "空目录"}),
+                         "PATH=空目录\0TMP=试 用\0\0")
+        for invalid in ({"a=b": "value"}, {"PATH": "a\0b"}, {"TMP": "1", "tmp": "2"}):
+            with self.assertRaises(ValueError):
+                supervisor.windows_block(invalid)
+
+    def test_recheck_windows_whitelists_only_one_canonical_pid(self):
         for bad in ("", "0", "01", "+1", "-1", "1/../2", "２", "123 ", "1" * 99, "4294967296"):
             self.assertFalse(supervisor.is_recheck("--trial-recheck=" + bad))
         self.assertTrue(supervisor.is_recheck("--trial-recheck=1234"))

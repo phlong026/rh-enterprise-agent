@@ -1,8 +1,7 @@
 """Track only the processes started by one installation check. Python standard library."""
 import ctypes
-import json
 import os
-from pathlib import Path
+from pathlib import PureWindowsPath
 import signal
 import subprocess
 import sys
@@ -65,24 +64,49 @@ def _macos(argv, cwd, env, timeout):
 
 
 def job_count(read_counts, flag, exit_code, grace=2):
-    """Allow the job's active count to settle after the worker exits, never its total."""
+    """Allow the job's active count to settle after the program exits, never its total."""
     deadline = time.monotonic() + grace
     total, active = read_counts()
     while active and time.monotonic() < deadline:
         time.sleep(.02)
         total, active = read_counts()
     restart = is_recheck(flag)
-    # Reopening uses only this worker and the app. No Node or other child is expected.
-    valid_count = total == 2 if restart else total >= (3 if exit_code == 0 else 2)
+    # The job starts at the suspended GUI program itself. Read-only reopening cannot spawn a child.
+    valid_count = total == 1 if restart else total >= (2 if exit_code == 0 else 1)
     if active or not valid_count:
         mode = "recheck" if restart else "smoke"
         raise RuntimeError(f"Windows 作业进程未通过核对 mode={mode} total={total} active={active} exit={exit_code}")
     return total
 
 
+def windows_command(argv):
+    if (len(argv) != 2 or PureWindowsPath(argv[0]).name != "enterprise-agent.exe"
+            or not PureWindowsPath(argv[0]).is_absolute()
+            or (argv[1] != "--trial-smoke" and not is_recheck(argv[1]))):
+        raise ValueError("验收命令不匹配")
+    return subprocess.list2cmdline(argv)
+
+
+def windows_block(env):
+    if (len({k.upper() for k in env}) != len(env)
+            or any(not k or "=" in k or "\0" in k + v for k, v in env.items())):
+        raise ValueError("验收环境变量格式无效")
+    return "".join(f"{k}={env[k]}\0" for k in sorted(env, key=str.upper)) + "\0"
+
+
 def _windows(argv, cwd, env, timeout):
-    """Assign a waiting worker to a fresh Windows Job before allowing the app to start."""
+    """Attach the suspended app itself. Python launchers and their console hosts stay outside."""
     from ctypes import wintypes as win
+
+    class Startup(ctypes.Structure):
+        _fields_ = [("size", win.DWORD), ("reserved", win.LPWSTR), ("desktop", win.LPWSTR),
+                    ("title", win.LPWSTR), ("layout", win.DWORD * 7), ("flags", win.DWORD),
+                    ("show", win.WORD), ("reserved_size", win.WORD), ("reserved2", win.LPVOID),
+                    ("stdio", win.HANDLE * 3)]
+
+    class Process(ctypes.Structure):
+        _fields_ = [("process", win.HANDLE), ("thread", win.HANDLE),
+                    ("pid", win.DWORD), ("tid", win.DWORD)]
 
     class Accounting(ctypes.Structure):
         _fields_ = [("times", ctypes.c_int64 * 4), ("faults", win.DWORD),
@@ -104,52 +128,55 @@ def _windows(argv, cwd, env, timeout):
     handle = win.HANDLE
     create = api("CreateJobObjectW", handle, win.LPVOID, win.LPCWSTR)
     assign = api("AssignProcessToJobObject", win.BOOL, handle, handle)
-    open_process = api("OpenProcess", handle, win.DWORD, win.BOOL, win.DWORD)
+    start = api("CreateProcessW", win.BOOL, win.LPCWSTR, win.LPWSTR, win.LPVOID, win.LPVOID,
+                win.BOOL, win.DWORD, win.LPVOID, win.LPCWSTR, ctypes.POINTER(Startup),
+                ctypes.POINTER(Process))
+    stop = api("TerminateProcess", win.BOOL, handle, win.UINT)
+    get_exit = api("GetExitCodeProcess", win.BOOL, handle, ctypes.POINTER(win.DWORD))
+    kernel.ResumeThread.argtypes, kernel.ResumeThread.restype = [handle], win.DWORD
+    kernel.WaitForSingleObject.argtypes, kernel.WaitForSingleObject.restype = [handle, win.DWORD], win.DWORD
     query = api("QueryInformationJobObject", win.BOOL, handle, ctypes.c_int, win.LPVOID,
                 win.DWORD, win.LPVOID)
     terminate = api("TerminateJobObject", win.BOOL, handle, win.UINT)
     close = api("CloseHandle", win.BOOL, handle)
+    command = ctypes.create_unicode_buffer(windows_command(argv))
+    environment = ctypes.create_unicode_buffer(windows_block(env))
+    startup, proc = Startup(), Process()
+    startup.size = ctypes.sizeof(startup)
     job = create(None, None)
-    worker = None
+    assigned = False
     try:
-        worker = subprocess.Popen(
-            [sys.executable, "-I", "-S", "-B", str(Path(__file__).resolve()), *argv],
-            cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            creationflags=subprocess.CREATE_NO_WINDOW)
-        proc = open_process(0x0100 | 0x0001, False, worker.pid)  # SET_QUOTA | TERMINATE
-        try:
-            assign(job, proc)
-        finally:
-            close(proc)
-        output, _ = worker.communicate(b"start\n", timeout=timeout)
-        if worker.returncode:
-            raise RuntimeError("独立作业中的自检启动器失败")
-        values = json.loads(output)
+        # CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT. Use the GUI subsystem, no inherited handles.
+        start(argv[0], command, None, None, False, 0x00000004 | 0x00000400,
+              environment, str(cwd), ctypes.byref(startup), ctypes.byref(proc))
+        assign(job, proc.process)
+        assigned = True
+        if kernel.ResumeThread(proc.thread) != 1:
+            raise OSError("验收进程未从挂起状态启动")
+        waited = kernel.WaitForSingleObject(proc.process, int(timeout * 1000))
+        if waited == 258:
+            raise TimeoutError("安装自检超时")
+        if waited != 0:
+            raise ctypes.WinError(ctypes.get_last_error())
+        code = win.DWORD()
+        get_exit(proc.process, ctypes.byref(code))
+
         def read_counts():
             count = Accounting()
-            query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)  # BasicAccountingInformation
+            query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)
             return count.total, count.active
-        total = job_count(read_counts, argv[-1], values["exit_code"])
-        values.update(tree_empty=True, tracker="windows-job-object", processes=total)
-        return values
+        total = job_count(read_counts, argv[-1], code.value)
+        return {"pid": proc.pid, "exit_code": code.value, "stderr": "", "tree_empty": True,
+                "tracker": "windows-job-object", "processes": total}
     except BaseException:
-        # The Job is unnamed and contains only the worker and descendants of this run.
-        terminate(job, 1)
-        if worker is not None and worker.poll() is None:
-            worker.kill()
-            worker.wait(timeout=10)
+        if assigned:
+            terminate(job, 1)
+        elif proc.process:
+            stop(proc.process, 1)
+        if proc.process:
+            kernel.WaitForSingleObject(proc.process, 10000)
         raise
     finally:
-        close(job)
-
-
-if __name__ == "__main__":
-    if (os.name != "nt" or len(sys.argv) != 3 or Path(sys.argv[1]).name != "enterprise-agent.exe"
-            or (sys.argv[2] != "--trial-smoke" and not is_recheck(sys.argv[2]))
-            or sys.stdin.buffer.readline() != b"start\n"):
-        sys.exit(2)
-    child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)
-    _, stderr = child.communicate()
-    print(json.dumps({"pid": child.pid, "exit_code": child.returncode,
-                      "stderr": stderr[:4096].decode("utf8", errors="replace")}))
+        for owned in (proc.thread, proc.process, job):
+            if owned:
+                close(owned)

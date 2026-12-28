@@ -31,7 +31,7 @@ python -B scripts/check-installed/check_installed.py $installed --require-workfl
 if ($LASTEXITCODE -ne 0) { throw '安装版验收未通过' }
 ```
 
-Windows 使用系统 Job Object 单独跟踪本次启动器、应用和子进程。若设备策略阻止加入独立作业，该次检查失败。Windows 版本无进程级禁网选项，请在企业已隔离的测试机上运行并附上设备网络证据。安装、重复安装、快捷方式、卸载保护和损坏安装源另由 [Windows 安装脚本测试](../../scripts/windows/Test-Trial.ps1) 覆盖。
+Windows 以挂起状态直接创建被测程序，加入独立的系统 Job Object 后才运行。统计范围仅含程序及其子进程，不含外层 Python 和控制台。若设备策略阻止加入独立作业，该次检查失败。Windows 版本无进程级禁网选项，请在企业已隔离的测试机上运行并附上设备网络证据。安装、重复安装、快捷方式、卸载保护和损坏安装源另由 [Windows 安装脚本测试](../../scripts/windows/Test-Trial.ps1) 覆盖。
 
 ## 通过条件
 
@@ -47,7 +47,7 @@ Windows 使用系统 Job Object 单独跟踪本次启动器、应用和子进程
 | 技能与回执 | 从原始 SKILL.md 复算个人技能标识和整包摘要。三类任务分别具备 7、8、5 个步骤回执，均有 2 条已确认的审核事项。安装自检自动按测试流程确认，员工实际试用仍需人工核对 |
 | 文件验证 | 逐文件比对 SHA-256，检查 ZIP 完整性、XML 可解析性、固定文件名和独立的成果回执。原件和副本内的 19 份合成资料均须保持原始摘要 |
 | 两项缺件 | 两个新副本分别缺少 Node 和办公宿主。退出码均应为 2，缺件不得被补齐，不得生成成功报告。能读取标准错误时必须出现对应的运行时缺件提示 |
-| 进程退出 | Mac 的专用进程组为空，Windows 的专用作业活动进程数为 0。完整运行需观察到启动器、应用及子进程，同目录重启只允许启动器和应用两个进程 |
+| 进程退出 | Mac 的专用进程组为空，Windows 的专用作业活动进程数为 0。完整运行需观察到应用及子进程，同目录重启只允许应用一个进程 |
 
 本轮验收应保留 `--require-workflow`，强制要求三种工作流及同目录重启记录。仅在对照早期版本时可省略它。早期包三类声明均未包含工作流时，工具按兼容模式校验基础成果和旧版个人周报。若部分缺失则拒绝。旧报告缺少任务号时跳过同目录重启，`restart` 为 `null`，不能列为重启通过。
 
@@ -66,7 +66,7 @@ cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml 
 - 命令退出码为 0 且 `audit.json` 中 `passed` 为 `true`、`phase` 为 `done`，表示上面的自动检查通过。失败时请保留已生成的证据，按 `phase` 和 `error` 定位，换新目录复测。
 - `first/` 与 `relaunch/` 各自保留应用生成的原始 `report.json`，以及 `com.ronghe.enterprise-agent/artifacts/` 下三份经二次校验的办公文件。可逐一打开核对版式。主报告记录各份文件摘要、运行时版本、进程号、退出码、耗时和原始安装文件摘要。`matching_artifacts` 展示两次同类成果的字节是否一致。
 - `restart` 记录同目录复核前后的进程号、首次报告摘要、进程跟踪信息和三组任务回执。`synthetic: true` 和 `unchanged: true` 分别表示使用合成工作区和原始数据保持不变。验收库不随报告分发。
-- Mac 的 `max_rss_bytes` 来自本次被测进程的系统资源统计，单位为字节，不可用来推算桌面常驻总内存或多个子进程同时工作时的合计峰值。Windows 的 `processes` 是作业内累计启动的进程数。
+- Mac 的 `max_rss_bytes` 来自本次被测进程的系统资源统计，单位为字节，不可用来推算桌面常驻总内存或多个子进程同时工作时的合计峰值。Windows 的 `processes` 是作业内累计启动的进程数。GUI 进程无继承的标准错误句柄，缺件时核对退出码 2 和无成功报告，`explicit_error` 为 false。
 - Windows 图形子系统有时不返回标准错误。`explicit_error: false` 表示只验证了缺件退出状态、未补件和无成功报告，仍须人工检查界面提示。
 
 ## 证据边界
