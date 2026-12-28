@@ -21,13 +21,16 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 
 fn hex_to_bytes(hex: &str) -> Result<Vec<u8>, String> {
     let s = hex.trim();
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("请输入有效的十六进制字符".into());
+    }
     if s.len() % 2 != 0 {
         return Err("十六进制长度必须为偶数".into());
     }
     let mut out = Vec::with_capacity(s.len() / 2);
     for i in (0..s.len()).step_by(2) {
         let byte = u8::from_str_radix(&s[i..i + 2], 16)
-            .map_err(|_| format!("非法十六进制字节: {}", &s[i..i + 2]))?;
+            .map_err(|_| "十六进制字节无效".to_string())?;
         out.push(byte);
     }
     Ok(out)
@@ -91,6 +94,12 @@ pub fn ed25519_verify_hex(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_public_text_is_an_error() {
+        assert!(hex_to_bytes("格式").is_err());
+        assert!(hex_to_bytes(" 0a 00 ").is_err());
+    }
 
     #[test]
     fn sha256_标准空串测试向量() {
