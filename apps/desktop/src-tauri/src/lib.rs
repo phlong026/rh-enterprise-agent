@@ -1,5 +1,6 @@
 mod paths;
 mod sidecar;
+mod store;
 
 use serde::Serialize;
 use tauri::Manager;

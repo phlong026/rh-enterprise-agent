@@ -1,0 +1,516 @@
+//! 本地任务存储（R03 / T03 / AC03A、AC03B）。
+//!
+//! 按企业与用户分库：`<db 根>/<tenant>/<subject>.sqlite3`，互相不可见。
+//! 迁移采用"临时副本上迁移 + 原子换名 + 迁移前备份"：任何一步失败，
+//! 原库文件字节不变且仍可按旧版本打开（AC03B）；旧程序遇新库版本直接拒绝写入。
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::Connection;
+
+/// 当前程序支持的 schema 版本；降低版本号的迁移不支持（不可逆）。
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// 标识约束：租户/用户只允许字母数字下划线连字符，防止路径穿越与跨库引用。
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    InvalidId(String),
+    Io(std::io::Error),
+    Sqlite(rusqlite::Error),
+    Migration(String),
+    /// 库版本比当前程序新：拒绝打开，绝不降级写坏数据
+    TooNew { found: u32 },
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidId(s) => write!(f, "非法标识: {s}"),
+            Self::Io(e) => write!(f, "文件错误: {e}"),
+            Self::Sqlite(e) => write!(f, "SQLite 错误: {e}"),
+            Self::Migration(s) => write!(f, "迁移失败: {s}"),
+            Self::TooNew { found } => write!(f, "库版本 {found} 高于程序支持版本 {SCHEMA_VERSION}，拒绝打开"),
+        }
+    }
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Sqlite(e)
+    }
+}
+
+/// 单库路径：`<root>/<tenant>/<subject>.sqlite3`
+pub fn db_path(root: &Path, tenant: &str, subject: &str) -> Result<PathBuf, StoreError> {
+    for id in [tenant, subject] {
+        if !valid_id(id) {
+            return Err(StoreError::InvalidId(id.to_string()));
+        }
+    }
+    Ok(root.join(tenant).join(format!("{subject}.sqlite3")))
+}
+
+const SCHEMA_V1: &str = r#"
+CREATE TABLE IF NOT EXISTS meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  title TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (task_id)
+);
+CREATE TABLE IF NOT EXISTS events (
+  task_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  type TEXT NOT NULL,
+  protocol_major INTEGER NOT NULL,
+  revision INTEGER NOT NULL,
+  payload TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (task_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_subject ON tasks (tenant, subject, updated_at);
+"#;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn read_schema_version(conn: &Connection) -> Result<u32, StoreError> {
+    // v0（旧库）可能没有 meta 表
+    let exists: bool = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='meta'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)?;
+    if !exists {
+        return Ok(0);
+    }
+    let v: String = conn
+        .query_row("SELECT value FROM meta WHERE key='schema_version'", [], |r| r.get(0))
+        .map_err(StoreError::from)?;
+    v.parse::<u32>()
+        .map_err(|e| StoreError::Migration(format!("schema_version 无法解析: {e}")))
+}
+
+/// 打开或创建分库，执行迁移后返回连接。
+///
+/// `migrate_hook` 仅供测试注入失败（每完成一步调用一次，返回 Err 即中断）。
+fn open_connection(
+    path: &Path,
+    migrate_hook: Option<&dyn Fn(u32) -> Result<(), String>>,
+) -> Result<Connection, StoreError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    if !path.exists() {
+        let conn = Connection::open(path).map_err(StoreError::from)?;
+        conn.execute_batch(SCHEMA_V1).map_err(StoreError::from)?;
+        set_schema_version(&conn, SCHEMA_VERSION)?;
+        return Ok(conn);
+    }
+
+    let current = {
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .map_err(StoreError::from)?;
+        read_schema_version(&conn)?
+    };
+    if current > SCHEMA_VERSION {
+        return Err(StoreError::TooNew { found: current });
+    }
+    if current == SCHEMA_VERSION {
+        return Connection::open(path).map_err(StoreError::from);
+    }
+
+    // ---- 迁移：临时副本上执行，任何失败不影响原文件 ----
+    let bak = path.with_extension("sqlite3.bak");
+    fs::copy(path, &bak)?;
+    let tmp = path.with_extension("sqlite3.migrating");
+    let _ = fs::remove_file(&tmp);
+    fs::copy(path, &tmp)?;
+
+    let result = (|| -> Result<(), StoreError> {
+        let conn = Connection::open(&tmp).map_err(StoreError::from)?;
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").ok();
+        let mut v = read_schema_version(&conn)?;
+        while v < SCHEMA_VERSION {
+            let next = v + 1;
+            conn.execute_batch(match next {
+                1 => SCHEMA_V1,
+                other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
+            })
+            .map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
+            set_schema_version(&conn, next)?;
+            if let Some(hook) = migrate_hook {
+                hook(next).map_err(StoreError::Migration)?;
+            }
+            v = next;
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = result {
+        // 回滚：丢弃临时副本；原库与备份保持原样
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    fs::rename(&tmp, path)?;
+    Connection::open(path).map_err(StoreError::from)
+}
+
+fn set_schema_version(conn: &Connection, v: u32) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [v.to_string()],
+    )
+    .map_err(StoreError::from)?;
+    Ok(())
+}
+
+/// 某企业某用户的本地库；跨主体不可见（AC03A）。
+pub struct Store {
+    conn: Connection,
+    tenant: String,
+    subject: String,
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("tenant", &self.tenant)
+            .field("subject", &self.subject)
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub task_id: String,
+    pub title: String,
+    pub status: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventRow {
+    pub task_id: String,
+    pub seq: i64,
+    pub kind: String,
+    pub protocol_major: u32,
+    pub revision: i64,
+    pub payload: String,
+}
+
+impl Store {
+    pub fn open(root: &Path, tenant: &str, subject: &str) -> Result<Self, StoreError> {
+        Self::open_with_hook(root, tenant, subject, None)
+    }
+
+    /// 测试入口：注入迁移失败钩子
+    pub fn open_with_hook(
+        root: &Path,
+        tenant: &str,
+        subject: &str,
+        migrate_hook: Option<&dyn Fn(u32) -> Result<(), String>>,
+    ) -> Result<Self, StoreError> {
+        let path = db_path(root, tenant, subject)?;
+        let conn = open_connection(&path, migrate_hook)?;
+        conn.execute_batch("PRAGMA journal_mode=WAL;").ok();
+        Ok(Self {
+            conn,
+            tenant: tenant.to_string(),
+            subject: subject.to_string(),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn schema_version(&self) -> Result<u32, StoreError> {
+        read_schema_version(&self.conn)
+    }
+
+    /// 迁移前备份路径（仅发生过迁移时存在）
+    pub fn backup_path(&self) -> PathBuf {
+        self.path.with_extension("sqlite3.bak")
+    }
+
+    pub fn create_task(&self, task_id: &str, title: &str) -> Result<(), StoreError> {
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO tasks (task_id, tenant, subject, title, status, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, 'created', ?5, ?5)",
+                rusqlite::params![task_id, self.tenant, self.subject, title, now],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    /// 追加事件；同 (task_id, seq) 重复写入直接报错（去重与补齐语义由 T04 在此之上实现）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_event(
+        &self,
+        task_id: &str,
+        seq: i64,
+        kind: &str,
+        protocol_major: u32,
+        revision: i64,
+        payload_json: &str,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO events (task_id, seq, type, protocol_major, revision, payload, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![task_id, seq, kind, protocol_major, revision, payload_json, now_ms()],
+            )
+            .map_err(StoreError::from)?;
+        // 同步维护任务索引的最新时间
+        self.conn
+            .execute(
+                "UPDATE tasks SET updated_at = ?2, status = 'active' WHERE task_id = ?1",
+                rusqlite::params![task_id, now_ms()],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    pub fn list_tasks(&self) -> Result<Vec<TaskRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT task_id, title, status, updated_at FROM tasks ORDER BY updated_at DESC")
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(TaskRow {
+                    task_id: r.get(0)?,
+                    title: r.get(1)?,
+                    status: r.get(2)?,
+                    updated_at: r.get(3)?,
+                })
+            })
+            .map_err(StoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)?;
+        Ok(rows)
+    }
+
+    pub fn list_events(&self, task_id: &str) -> Result<Vec<EventRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT task_id, seq, type, protocol_major, revision, payload
+                 FROM events WHERE task_id = ?1 ORDER BY seq ASC",
+            )
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map([task_id], |r| {
+                Ok(EventRow {
+                    task_id: r.get(0)?,
+                    seq: r.get(1)?,
+                    kind: r.get(2)?,
+                    protocol_major: r.get(3)?,
+                    revision: r.get(4)?,
+                    payload: r.get(5)?,
+                })
+            })
+            .map_err(StoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)?;
+        Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sha1_hex(data: &[u8]) -> String {
+        use std::fmt::Write;
+        // 测试用轻量指纹：直接对字节长度与简单滚动哈希编码，避免引入依赖
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in data {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        let mut s = String::new();
+        let _ = write!(s, "{h:016x}-{:x}", data.len());
+        s
+    }
+
+    fn file_fingerprint(p: &Path) -> String {
+        sha1_hex(&fs::read(p).unwrap())
+    }
+
+    #[test]
+    fn ac03a_两名用户同名任务相互隔离且重启保持() {
+        let root = tempfile::tempdir().unwrap();
+        let alice = Store::open(root.path(), "acme", "alice").unwrap();
+        let bob = Store::open(root.path(), "acme", "bob").unwrap();
+
+        // 同名任务写入两个库
+        alice.create_task("整理项目周报", "整理项目周报").unwrap();
+        bob.create_task("整理项目周报", "整理项目周报（bob 的副本）").unwrap();
+        alice
+            .append_event("整理项目周报", 1, "task.event", 1, 1, r#"{"step":"plan"}"#)
+            .unwrap();
+
+        // 各自只见自己的记录
+        let a_tasks = alice.list_tasks().unwrap();
+        let b_tasks = bob.list_tasks().unwrap();
+        assert_eq!(a_tasks.len(), 1);
+        assert_eq!(b_tasks.len(), 1);
+        assert_eq!(a_tasks[0].title, "整理项目周报");
+        assert_eq!(b_tasks[0].title, "整理项目周报（bob 的副本）");
+        assert_eq!(alice.list_events("整理项目周报").unwrap().len(), 1);
+        assert_eq!(bob.list_events("整理项目周报").unwrap().len(), 0);
+
+        // 重启（关闭后重新打开）记录保持
+        drop(alice);
+        drop(bob);
+        let alice2 = Store::open(root.path(), "acme", "alice").unwrap();
+        let bob2 = Store::open(root.path(), "acme", "bob").unwrap();
+        assert_eq!(alice2.list_tasks().unwrap().len(), 1);
+        assert_eq!(alice2.list_events("整理项目周报").unwrap().len(), 1);
+        assert_eq!(bob2.list_events("整理项目周报").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn ac03b_迁移中断时原件未改动且旧库仍可打开() {
+        let root = tempfile::tempdir().unwrap();
+        let path = db_path(root.path(), "acme", "carol").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // 构造 v0 旧库：带数据的旧任务表（无 meta 表）
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tasks_legacy (name TEXT); INSERT INTO tasks_legacy VALUES ('旧数据');",
+            )
+            .unwrap();
+        }
+        let before = file_fingerprint(&path);
+
+        // 注入迁移失败：完成第 1 步即失败
+        let hook = |_v: u32| -> Result<(), String> { Err("注入的迁移中断".into()) };
+        let err = Store::open_with_hook(root.path(), "acme", "carol", Some(&hook)).unwrap_err();
+        assert!(matches!(err, StoreError::Migration(_)), "实际: {err}");
+
+        // 原件字节未变
+        assert_eq!(file_fingerprint(&path), before, "迁移失败后原库不得被改动");
+        // 旧库仍可读（可恢复）
+        let conn = Connection::open(&path).unwrap();
+        let legacy: String = conn
+            .query_row("SELECT name FROM tasks_legacy LIMIT 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy, "旧数据");
+    }
+
+    #[test]
+    fn ac03b_迁移成功后版本更新且有迁移前备份() {
+        let root = tempfile::tempdir().unwrap();
+        let path = db_path(root.path(), "acme", "dave").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE tasks_legacy (name TEXT);")
+                .unwrap();
+        }
+
+        let store = Store::open(root.path(), "acme", "dave").unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        // 迁移前备份保留旧 schema（tasks_legacy 表存在）
+        let bak = store.backup_path();
+        assert!(bak.exists(), "迁移前备份应存在: {}", bak.display());
+        let bak_conn = Connection::open(&bak).unwrap();
+        let has_legacy: bool = bak_conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tasks_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_legacy, "备份应保留迁移前的旧 schema");
+    }
+
+    #[test]
+    fn 同任务同序号重复写入被拒绝() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Store::open(root.path(), "acme", "erin").unwrap();
+        s.create_task("t1", "任务一").unwrap();
+        s.append_event("t1", 1, "task.event", 1, 1, "{}").unwrap();
+        let err = s
+            .append_event("t1", 1, "task.event", 1, 1, "{}")
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Sqlite(_)), "主键冲突必须显式报错");
+    }
+
+    #[test]
+    fn 非法租户或用户标识被拒绝防路径穿越() {
+        let root = tempfile::tempdir().unwrap();
+        for bad in ["../escape", "a/b", "..", "", "a\\b", &"x".repeat(65)] {
+            assert!(
+                Store::open(root.path(), bad, "u").is_err(),
+                "标识 {bad:?} 应被拒绝"
+            );
+        }
+        assert!(Store::open(root.path(), "acme", "../bob").is_err());
+        // 合法标识正常
+        assert!(Store::open(root.path(), "acme-01", "user_9").is_ok());
+    }
+
+    #[test]
+    fn 高于程序版本的库被拒绝打开() {
+        let root = tempfile::tempdir().unwrap();
+        let path = db_path(root.path(), "acme", "fred").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(SCHEMA_V1).unwrap();
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES ('schema_version', '99')",
+                [],
+            )
+            .unwrap();
+        }
+        let err = Store::open(root.path(), "acme", "fred").unwrap_err();
+        assert!(matches!(err, StoreError::TooNew { found: 99 }), "实际: {err}");
+    }
+}
