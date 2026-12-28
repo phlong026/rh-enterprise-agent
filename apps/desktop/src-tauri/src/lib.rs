@@ -21,6 +21,7 @@ mod publish;
 mod progress;
 mod recon;
 mod recovery;
+mod retrieval;
 mod routing;
 mod skill_guard;
 mod skill_match;
