@@ -2,6 +2,7 @@ mod commands;
 mod index;
 mod paths;
 mod progress;
+mod sidecar;
 mod store;
 mod task_state;
 
