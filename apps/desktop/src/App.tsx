@@ -12,7 +12,7 @@ import ScheduleView from "./views/ScheduleView";
 import PreviewView from "./views/PreviewView";
 import SettingsView from "./views/SettingsView";
 import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type Header,type Identity,type Job} from "./lib/trial";
-import {listTrialSkills,type TrialSkill} from "./lib/skillRuntime";
+import {inProject,listTrialSkills,type TrialSkill} from "./lib/skillRuntime";
 
 const modelKey="rh-trial-loopback-port";
 function getPort(){
@@ -156,7 +156,8 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  }
  function onNew(project:string,skillId?:string){
     const d=draftRef.current;
-    change({...d,options:{...d.options,project},skill_id:skillId??d.skill_id});navigate("home");
+    const keep=active.some(s=>s.skill_id===d.skill_id&&inProject(s,project));
+    change({...d,options:{...d.options,project},skill_id:skillId??(keep?d.skill_id:"")});navigate("home");
  }
  function changePort(p:number|null){
     setPort(p);

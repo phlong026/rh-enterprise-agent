@@ -188,3 +188,35 @@ it("到期的企业身份无需切换页面就会被重新核对", async () => {
  expect(await screen.findByText(/企业会话已到期/)).toBeTruthy();
  expect(calls("current_identity")).toHaveLength(2);
 });
+
+it("从项目与搜索新建时不会恢复离开项目时失效的技能",async()=>{
+ const fallback=vi.mocked(invoke).getMockImplementation()!;
+ vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>{
+   if(cmd==="list_trial_skills")return [skill,{...skill,skill_id:"personal-r",name:"园区对账",project:"园区",source:"personal"}];
+   if(cmd==="list_trial_projects")return ["园区","小区"].map(name=>({name,tasks:0,updated_at:1}));
+   if(cmd==="search_trial_jobs")return {hits:[],notice:null,next_offset:null};
+   if(cmd==="list_project_library")return {project:args.project,sources:[],hits:[],memories:[],invalidated:0};
+   return fallback(cmd,args);
+ }) as typeof invoke);
+ const input=await openHome();
+ change(input,"对账");
+ fireEvent.click(screen.getByLabelText("更多选项"));
+ fireEvent.click(screen.getByText("填写项目与参数"));
+ change(screen.getByLabelText("项目"),"园区");
+ fireEvent.click(await screen.findByText("财务对账"));
+ fireEvent.click(screen.getByText("园区对账"));
+ fireEvent.click(screen.getByTestId("nav-projects"));
+ fireEvent.click(await screen.findByText("小区"));
+ fireEvent.click(screen.getByRole("button",{name:"新建任务"}));
+ await screen.findByTestId("task-input");
+ fireEvent.click(screen.getByTestId("nav-search"));
+ await screen.findByRole("option",{name:"园区"});
+ change(screen.getByTestId("project-filter"),"园区");
+ fireEvent.click(screen.getByRole("button",{name:"新建任务"}));
+ await screen.findByTestId("task-input");
+ expect(screen.queryByText("园区对账")).toBeNull();
+ expect(screen.getByText("财务对账")).toBeTruthy();
+ submit();
+ await waitFor(()=>expect(calls("trial_create")).toHaveLength(1));
+ expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"builtin-recon",options:{project:"园区"}}});
+});
