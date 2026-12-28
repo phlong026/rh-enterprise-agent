@@ -17,6 +17,7 @@ if ($existed -and [IO.Directory]::GetFileSystemEntries($target).Length -ne 0) {
     throw '目标目录已有文件。请为新版本指定新的空目录，保留原安装用于回退。'
 }
 $manifest = Read-TrialManifest $PSScriptRoot
+Assert-TrialWebView
 $manifestSource = Join-Path $PSScriptRoot $TrialManifestName
 $manifestHash = Get-TrialHash $manifestSource
 $shortcut = $null

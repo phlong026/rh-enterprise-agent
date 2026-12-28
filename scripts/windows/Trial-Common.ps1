@@ -9,6 +9,24 @@ $TrialRequired = @(
     'runtime/manifest.json', 'Uninstall.cmd', 'Uninstall-Trial.ps1', 'Trial-Common.ps1'
 )
 
+function Assert-TrialWebView {
+    # Microsoft Edge WebView2 Evergreen 的计算机级与当前用户级运行时。
+    $product = '{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $keys = @(
+        ('HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\' + $product),
+        ('HKEY_CURRENT_USER\Software\Microsoft\EdgeUpdate\Clients\' + $product)
+    )
+    foreach ($key in $keys) {
+        $value = [Microsoft.Win32.Registry]::GetValue($key,'pv',$null)
+        $version = $null
+        if ([version]::TryParse([string]$value,[ref]$version) -and $version -gt [version]'0.0.0.0') {
+            Write-Host ('WebView2 Runtime ' + $version)
+            return
+        }
+    }
+    throw '此电脑缺少 Microsoft Edge WebView2 运行时。未安装程序或联网下载，请由管理员按设备要求准备已有的离线运行时。'
+}
+
 function Get-TrialHash {
     param([string]$File)
     return (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()

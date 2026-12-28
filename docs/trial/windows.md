@@ -2,6 +2,8 @@
 
 ## 安装
 
+安装器会按 [Microsoft WebView2 运行时检测说明](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution) 核对计算机和当前用户的运行时版本。若两处都没有可用版本，安装会在写入目标目录前停止，设备不会自动下载组件。
+
 从本项目已通过构建和安装验收的 CI 作业取得 `Ronghe-Trial-windows-x64.zip` 和对应 SHA-256。请核对下载来源和可信渠道中的摘要。随包清单用于检查完整性，不能替代可信数字签名。
 
 1. 准备 64 位 Windows、Windows PowerShell 5.1 和已安装的 Microsoft Edge WebView2 运行时。不需要另行安装 Node.js。当前 ZIP 未做商业代码签名，脚本遵守系统执行策略。若组织策略禁止运行，需经管理员审核和批准部署，安装脚本不修改设备策略。

@@ -57,3 +57,11 @@ test("Windows 安装到非空目录须返回失败且保留唯一测试文件",{
   assert.deepEqual(readdirSync(blocked),["keep.txt"]);
   assert.equal(readFileSync(join(blocked,"keep.txt"),"utf8"),"keep");
 });
+
+test("Windows 缺少 WebView2 时在安装前说明原因，不下载组件",()=>{
+ const script=load("Install-Trial.ps1");
+ assert.ok(script.includes("Assert-TrialWebView"));
+ assert.ok(script.indexOf("Assert-TrialWebView")<script.indexOf("[IO.Directory]::CreateDirectory"));
+ const common=load("Trial-Common.ps1");
+ for(const part of ["F3017226-FE2A-4295-8BDF-00C3A9A7E4C5","HKEY_CURRENT_USER","HKEY_LOCAL_MACHINE","WOW6432Node","0.0.0.0","'pv'"])assert.ok(common.includes(part));
+});
