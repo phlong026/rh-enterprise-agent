@@ -4,10 +4,7 @@ mod paths;
 mod preview;
 mod progress;
 mod sidecar;
-<<<<<<< HEAD
 mod skills;
-=======
->>>>>>> origin/main
 mod store;
 mod task_state;
 
@@ -48,6 +45,8 @@ pub fn run() {
         })
         .manage(commands::AppState {
             index: std::sync::Mutex::new(index::SearchIndex::new()),
+            preview_cache: std::sync::Mutex::new(preview::PreviewCache::default()),
+            artifacts: std::sync::Mutex::new(preview::ArtifactRegistry::default()),
         })
         .invoke_handler(tauri::generate_handler![
             workspace_info,
@@ -61,7 +60,10 @@ pub fn run() {
             commands::search_skills,
             commands::set_skill_enabled,
             commands::request_skill_activation,
-            commands::confirm_skill_receipt
+            commands::confirm_skill_receipt,
+            commands::preview_page,
+            commands::finalize_preview,
+            commands::replace_sample_file
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");
