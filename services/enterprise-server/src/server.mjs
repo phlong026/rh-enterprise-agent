@@ -1,16 +1,7 @@
 #!/usr/bin/env node
 import { once } from "node:events";
-import { createPrivateKey, createPublicKey } from "node:crypto";
+import { SigningError } from "./signing.mjs";
 import { createEnterpriseServer } from "./app.mjs";
-
-function signingKey(pem) {
-  if (!pem) return undefined;
-  const privateKey = createPrivateKey(pem);
-  if (privateKey.asymmetricKeyType !== "ed25519") throw new Error("企业签名密钥类型不匹配");
-  const publicKey = createPublicKey(privateKey);
-  const publicKeyHex = publicKey.export({format:"der",type:"spki"}).subarray(-32).toString("hex");
-  return { privateKey, publicKey, publicKeyHex };
-}
 
 const env = process.env;
 let ctx;
@@ -25,13 +16,13 @@ try {
     postgres:env.RH_PG_SERVICE ? {service:env.RH_PG_SERVICE} : undefined,
     modelEndpoint:env.RH_MODEL_ENDPOINT, modelName:env.RH_MODEL_NAME,
     timeoutMs:Number(env.RH_MODEL_TIMEOUT_MS ?? "60000"),
-    keypair:signingKey(env.RH_SIGNING_KEY_PEM),
+    signingPem:env.RH_SIGNING_KEY_PEM, signingPassphrase:env.RH_SIGNING_PASSPHRASE,
+    expectedPublicKey:env.RH_SIGNING_EXPECTED_PUBLIC_KEY,
   });
   await ctx.ready;
   ctx.server.listen(port, "127.0.0.1");
   await once(ctx.server, "listening");
   console.log("[rh-enterprise-server] " + mode + " http://127.0.0.1:" + ctx.server.address().port + "/admin/");
-  if (!env.RH_SIGNING_KEY_PEM) console.log("本次运行使用临时签名，重启后请管理员重新分发受信公钥。");
   const stop = () => {
     ctx.server.close(async () => {
       try { await ctx.close(); }
@@ -40,8 +31,8 @@ try {
   };
   process.once("SIGTERM", stop);
   process.once("SIGINT", stop);
-} catch {
+} catch (error) {
   process.exitCode = 1;
-  console.error("企业服务启动失败。请核对模式、租户、管理员凭证、数据库与独立流水、签名及本机模型配置。");
+  console.error(error instanceof SigningError ? error.message : "企业服务启动失败。请核对模式、租户、管理员凭证、数据库与独立流水、签名及本机模型配置。");
   if (ctx) await ctx.close();
 }

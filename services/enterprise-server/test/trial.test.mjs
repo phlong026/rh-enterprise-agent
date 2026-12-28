@@ -230,7 +230,7 @@ test("T18/T19/T22 local-only structured gateway strips unapproved fields, reject
   const token=await s.login();
   const marker="FORBIDDEN-CONTENT";
   assert.equal((await s.infer(token,{...payload,model:"cloud-approved"})).status,403);
-  for(const invalid of ["74",[],null,101,-1,74.1,{path:marker}]) {
+  for(const invalid of ["74",[],null,101,-1,74.123,{path:marker}]) {
     assert.equal((await s.infer(token,{...payload,summary_fields:{plan_pct:79,actual_pct:invalid}})).status,400);
   }
   assert.equal(received.length,0);
@@ -348,4 +348,138 @@ test("T32 两类岗位默认允许本机复核，规划需管理员独立启用"
     const policy=(await s.call("/policy",null,await s.login())).data.policy;
     assert.ok(policy.allowed_tools.includes("plan_office"));
   }
+});
+
+test("T31 签名私钥仅以加密 PKCS#8 落盘，缺损时保持原绑定，不自动换钥",async t=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const secret=randomToken("synthetic-signing");
+  const s=await instance(t,{keypair:undefined,signingPassphrase:secret});
+  const trusted=s.ctx.publicKeyHex;
+  await s.enroll();
+  await s.close();
+  const journal=s.options.database+".journal.db";
+  for(const file of [s.options.database,journal]){
+    const bytes=await readFile(file);
+    assert.ok(!bytes.includes(secret)&&!bytes.includes("BEGIN PRIVATE KEY")&&!bytes.includes(s.options.adminToken));
+  }
+  assert.ok((await readFile(journal)).includes("BEGIN ENCRYPTED PRIVATE KEY"));
+  await s.launch();
+  assert.equal(s.ctx.publicKeyHex,trusted);
+  const policy=(await s.call("/policy",null,await s.login())).data.policy;
+  assert.equal(verifyEd25519Hex(trusted,"rh-policy-v1|"+policyCanonical(policy),policy.signature),true);
+  await s.close();
+  const mutate=(sql,...params)=>{
+    const db=new DatabaseSync(journal);
+    try { db.prepare(sql).run(...params); } finally {db.close();}
+  };
+  mutate("UPDATE rh_signer SET encrypted_key=? WHERE id=1","damaged");
+  await assert.rejects(s.launch,/签名/);
+  await s.close();
+  mutate("DELETE FROM rh_signer WHERE id=1");
+  await assert.rejects(s.launch,/签名/);
+  await s.close();
+  const db=new DatabaseSync(journal);
+  try { assert.equal(db.prepare("SELECT COUNT(*) AS n FROM rh_signer").get().n,0); }
+  finally { db.close(); }
+});
+
+test("T22 模型名单单独签名、按岗收窄并即时撤销，周报进度按整数基点判定",async t=>{
+  const observations=[];
+  const s=await instance(t,{upstreamFn:async data=>{observations.push(data);return ok();}});
+  await s.enroll();
+  const token=await s.login();
+  const first=(await s.call("/model-policy",null,token)).data;
+  const initial=(await s.call("/policy",null,token)).data.policy;
+  assert.equal(first.role,initial.role);
+  assert.equal(first.revocation_seq,initial.revocation_seq);
+  assert.deepEqual(first.allowed_models,["intranet-qwen","local-llama"]);
+  assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,"rh-model-policy-v1|工程|"+first.revocation_seq+"|intranet-qwen,local-llama",first.signature));
+  const role=(await s.admin("/overview")).data.roles.find(item=>item.role==="工程");
+  const update=allowed_models=>s.admin("/role",{role:role.role, config:{...role.config,allowed_models}});
+  assert.equal((await update(["cloud-approved"])).status,400);
+  assert.equal((await update(["local-llama"])).status,200);
+  assert.equal((await s.call("/model-policy",null,token)).status,403);
+  const fresh=await s.login();
+  const narrowed=(await s.call("/model-policy",null,fresh)).data;
+  assert.deepEqual(narrowed.allowed_models,["local-llama"]);
+  assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,"rh-model-policy-v1|工程|"+narrowed.revocation_seq+"|local-llama",narrowed.signature));
+  assert.equal((await s.infer(fresh)).status,403);
+  const report=(actual_pct,plan_pct,status,request_id="pct")=>s.infer(fresh,{...payload,request_id,model:"local-llama",
+    summary_fields:{plan_pct,actual_pct,status}});
+  for(const value of [0.001,74.321,100.01,0.000001,"73.3",-0.01]){
+    assert.equal((await report(value,79,"behind")).status,400);
+  }
+  const tooPrecise=await fetch(s.url+"/v1/gateway/infer",{
+    method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+fresh},
+    body:'{"request_id":"round","model":"local-llama","confidential":true,"summary_fields":{"plan_pct":100,"actual_pct":100.00000000000000001}}'
+  });
+  assert.equal(tooPrecise.status,400);
+  assert.equal((await report(74.01,74,"behind")).status,400);
+  assert.equal(observations.length,0);
+  for(const [actual,plan,status] of [[74.1,79,"behind"],[0.29,0.29,"on_track"],[82.01,82,"ahead"],[0,100,"behind"]]){
+    const issued=await report(actual,plan,status,"pct-"+observations.length);
+    assert.equal(issued.status,200);
+    assert.deepEqual(observations.at(-1).approvedSummary,{plan_pct:plan,actual_pct:actual,status});
+  }
+  assert.equal((await update([])).status,200);
+  const none=await s.login();
+  assert.equal((await s.infer(none,{...payload,model:"local-llama"})).status,403);
+});
+
+test("T22 模拟公网需显式演示授权且非保密，不能绕过岗位收窄",async t=>{
+  const ctx=createEnterpriseServer({mode:"demo",adminToken:randomToken("admin")});
+  await ctx.ready;
+  const base=await start(ctx.server);
+  t.after(async()=>{await stop(ctx.server);await ctx.close();});
+  async function post(path,body,auth){
+    const res=await fetch(base+"/v1/"+path,{method:"POST",headers:{"content-type":"application/json",authorization:"Bearer "+(auth??"")},body:JSON.stringify(body)});
+    return {status:res.status,data:await res.json()};
+  }
+  const auth=async()=>(await post("auth/issue",{tenant_id:"ronghe-demo",subject:"alice",device_id:"dev-001"})).data.credential_token;
+  const change=allowed_models=>post("admin/role",{role:"工程",config:{allowed_models,allowed_tools:[],allowed_skills:["s-weekly"],offline_minutes:30}},ctx.adminToken);
+  const infer=(token,confidential)=>post("gateway/infer",{...payload,model:"cloud-approved",confidential},token);
+  assert.equal((await infer(await auth(),false)).status,403);
+  assert.equal((await change(["cloud-approved"])).status,200);
+  const token=await auth();
+  assert.equal((await infer(token,true)).status,403);
+  assert.equal((await infer(token,false)).status,200);
+  assert.equal((await change([])).status,200);
+  assert.equal((await infer(await auth(),false)).status,403);
+  assert.equal(ctx.getUpstreamCalls(),1);
+});
+
+test("T31 旧版专用库升级只接受管理员核对过的原始签名，失败不会写入新身份",async t=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const s=await instance(t);
+  await s.enroll();
+  const pin=s.ctx.publicKeyHex;
+  await s.close();
+  // 在测试新建的临时目录内模拟 v1 表结构，保留原成员和撤权流水。
+  const prior=new DatabaseSync(s.options.database);
+  try {
+    prior.prepare("ATTACH DATABASE ? AS journal").run(s.options.database+".journal.db");
+    prior.exec("BEGIN; DROP TABLE rh_signer_pin; DROP TABLE journal.rh_signer; UPDATE rh_profile SET revision=1; COMMIT;");
+  } finally {prior.close();}
+  await assert.rejects(s.launch,/旧库/);
+  await s.close();
+  s.options.expectedPublicKey="0".repeat(64);
+  await assert.rejects(s.launch,/签名公钥/);
+  s.options.expectedPublicKey=pin;
+  await s.launch();
+  assert.equal(s.ctx.publicKeyHex,pin);
+  assert.ok(await s.login());
+  await s.close();
+  s.options.expectedPublicKey=undefined;
+  await s.launch();
+  assert.equal(s.ctx.publicKeyHex,pin);
+});
+
+test("T31 主库与流水分别核验公钥，不可静默替换整套签名记录",async t=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const s=await instance(t,{keypair:undefined,signingPassphrase:randomToken("signing")});
+  await s.close();
+  const db=new DatabaseSync(s.options.database);
+  try { db.prepare("UPDATE rh_signer_pin SET public_key=? WHERE id=1").run("0".repeat(64)); }
+  finally { db.close(); }
+  await assert.rejects(s.launch,/签名公钥/);
 });

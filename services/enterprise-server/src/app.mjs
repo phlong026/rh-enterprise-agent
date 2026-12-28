@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
-import { generateEd25519Keypair } from "./crypto.mjs";
-import { check, ContractError, identifier, record, signedPolicy, skillPackages } from "./contract.mjs";
+import { configureSigning } from "./signing.mjs";
+import { check, ContractError, identifier, record, signedPolicy, signedModelPolicy, skillPackages, validatePercentageSource } from "./contract.mjs";
 import { audit, openStorage } from "./database.mjs";
 import { createAccess, fingerprint } from "./access.mjs";
 import { createUpstream } from "./upstream.mjs";
@@ -38,8 +38,11 @@ async function readBody(req) {
     chunks.push(chunk);
   }
   let body;
-  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-  catch { throw new ContractError(400, "请求格式无效"); }
+  try { body = JSON.parse(Buffer.concat(chunks).toString("utf8"), validatePercentageSource); }
+  catch (error) {
+    if (error instanceof ContractError) throw error;
+    throw new ContractError(400, "请求格式无效");
+  }
   check(record(body), 400, "请提交 JSON 对象");
   return body;
 }
@@ -61,6 +64,8 @@ async function dispatch(tx, route, url, body, token, state) {
   check(url.pathname.startsWith("/v1/"), 404, "未找到该服务");
   const session = await access.authorize(tx, token);
   switch (route) {
+    case "GET /v1/model-policy":
+      return signedModelPolicy(session, keypair);
     case "GET /v1/policy":
       return { public_key_hex, policy:signedPolicy(session, keypair, now()) };
     case "GET /v1/skills/catalog":
@@ -97,18 +102,21 @@ export function createEnterpriseServer(options = {}) {
   }
   const timeoutMs = options.timeoutMs ?? 60_000;
   check(Number.isInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 180_000, 400, "模型超时无效");
-  const keypair = options.keypair ?? generateEd25519Keypair();
-  const packs = skillPackages(keypair);
   const now = options.now ?? Date.now;
-  const db = openStorage({ ...options, tenantId, database:demo ? ":memory:" : options.database });
-  const access = createAccess({ mode, tenantId, keypair, adminToken, packs, now });
-  const billing = createBilling({ db, mode, access, upstream, now, timeoutMs });
-  const state = { mode, tenantId, keypair, packs, access, upstream, now };
+  const db = openStorage({ mode, tenantId, database:demo ? ":memory:" : options.database,
+    postgres:options.postgres, initialBudgetCents:options.initialBudgetCents, loadSigning:configureSigning(options) });
+  let state, billing;
+  const ready = db.ready.then(keypair => {
+    const packs = skillPackages(keypair);
+    const access = createAccess({ mode, tenantId, keypair, adminToken, packs, now });
+    billing = createBilling({ db, mode, access, upstream, now, timeoutMs });
+    state = { mode, tenantId, keypair, packs, access, upstream, now };
+  });
 
   const server = createServer({ headersTimeout:10_000, requestTimeout:15_000 }, async (req, res) => {
     headers(res);
     try {
-      await db.ready;
+      await ready;
       const url = new URL(req.url, "http://127.0.0.1");
       const route = req.method + " " + url.pathname;
       const file = req.method === "GET" && adminFiles.get(url.pathname);
@@ -142,8 +150,9 @@ export function createEnterpriseServer(options = {}) {
   });
 
   return {
-    server, ready:db.ready, close:db.close, publicKeyHex:keypair.publicKeyHex,
-    getUpstreamCalls:billing.calls,
+    server, ready, close:db.close,
+    get publicKeyHex() { return state?.keypair.publicKeyHex; },
+    getUpstreamCalls:() => billing?.calls() ?? 0,
     ...(demo ? { adminToken } : {}),
   };
 }

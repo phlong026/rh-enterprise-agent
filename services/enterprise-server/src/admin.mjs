@@ -31,7 +31,7 @@ async function overview(tx, url, state) {
   }
   const roles = [];
   for (const role of ["工程", "财务"]) {
-    roles.push({ role, baseline:baseline(role), config:await roleConfig(tx, role) });
+    roles.push({ role, baseline:baseline(role, mode), config:await roleConfig(tx, role, mode) });
   }
   return {
     mode, storage:tx.name, public_key_hex:keypair.publicKeyHex,
@@ -95,7 +95,7 @@ export async function handleAdmin(tx, route, url, body, state) {
       return update("revoke", await revoke(tx, body), body.subject ?? body.device_id);
     case "POST /v1/admin/pair": return access.pair(tx, body);
     case "POST /v1/admin/role":
-      return update("role", {role:body.role, config:restrictRole(body.role, body.config)}, body.role);
+      return update("role", {role:body.role, config:restrictRole(body.role, body.config, state.mode)}, body.role);
     case "POST /v1/admin/catalog": {
       const {skill_id, version, paused} = body;
       check(typeof paused === "boolean", 400, "请明确是否暂停");

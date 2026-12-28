@@ -25,7 +25,8 @@ const names = {
   "s-weekly":"工程周报", "s-recon":"收款核对", "s-minutes":"会议纪要",
   list_local_files:"列出本地文件", read_template_summary:"读取模板摘要", inspect_table_header:"查看表头",
   validate_office_result:"本地复核成果", plan_office:"本机模型规划（可选）",
-  "local-llama":"本地模型", "intranet-qwen":"内网模型",
+  "local-llama":"本地模型（local-llama）", "intranet-qwen":"内网模型（intranet-qwen）",
+  "cloud-approved":"模拟公网（仅非保密演示）",
 };
 const events = {
   "auth.issued":"设备已登录", "auth.logout":"设备已退出", "admin.member":"保存成员绑定",

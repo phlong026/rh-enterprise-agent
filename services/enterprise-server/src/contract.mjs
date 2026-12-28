@@ -32,15 +32,16 @@ export function defaults(role) {
   };
 }
 
-export function baseline(role) {
+export function baseline(role, mode) {
   const config=defaults(role);
   config.allowed_tools.push("plan_office");
+  if (mode === "demo") config.allowed_models.push("cloud-approved");
   return config;
 }
 
-export function restrictRole(role, config) {
+export function restrictRole(role, config, mode) {
   check(record(config),400,"缺少岗位策略");
-  const result=baseline(role);
+  const result=baseline(role, mode);
   for (const key of ["allowed_tools","allowed_skills","allowed_models"]) {
     const items=config[key];
     check(Array.isArray(items)&&items.every(item=>result[key].includes(item)),400,"岗位范围超出基准许可");
@@ -63,6 +64,34 @@ export function signedPolicy(session, keypair, now) {
   };
   policy.signature=signEd25519Hex(keypair.privateKey,"rh-policy-v1|"+policyCanonical(policy));
   return policy;
+}
+
+export function signedModelPolicy({ role, seq, config }, keypair) {
+  const allowed_models = [...config.allowed_models].sort();
+  const canonical = ["rh-model-policy-v1", role, seq, allowed_models.join(",")].join("|");
+  return { allowed_models, role, revocation_seq:seq,
+    signature:signEd25519Hex(keypair.privateKey, canonical) };
+}
+
+// 按原始十进制解析基点，禁止在转成浮点后静默舍入多余小数。
+function basisPoints(text) {
+  check(/^(?:0|[1-9][0-9]{0,2})(?:\.[0-9]{1,2})?$/.test(text), 400, "进度最多允许两位小数");
+  const [whole, fraction=""] = text.split(".");
+  const n = Number(whole) * 100 + Number(fraction.padEnd(2, "0"));
+  check(n <= 10_000, 400, "进度应为 0 至 100");
+  return n;
+}
+
+export function validatePercentageSource(key, value, context) {
+  if (typeof value === "number" && ["actual_pct","plan_pct","planned_pct"].includes(key)) {
+    basisPoints(context.source);
+  }
+  return value;
+}
+
+function progressPoints(value) {
+  check(typeof value === "number", 400, "进度必须为数字");
+  return basisPoints(String(value));
 }
 
 // 单文件企业包为固定只读资源，不提供接收个人文件的上传接口。
@@ -102,9 +131,8 @@ export async function validateInference(body, session, mode) {
   const model=body.model;
   check(typeof body.confidential==="boolean",400,"请明确保密标志");
   const confidential=body.confidential;
-  const demoCloud=mode==="demo"&&model==="cloud-approved";
-  check(session.config.allowed_models.includes(model)||demoCloud,403,"模型未获批准");
-  check(!(demoCloud&&confidential),403,"保密任务禁止回退公网");
+  check(session.config.allowed_models.includes(model),403,"模型未获批准");
+  check(model!=="cloud-approved" || (mode==="demo"&&!confidential),403,"仅非保密演示支持模拟公网模型");
   const raw=body.summary_fields;
   check(record(raw),400,"缺少批准的数字汇总");
   const summary={};
@@ -119,10 +147,12 @@ export async function validateInference(body, session, mode) {
   check(Number(progress)+Number(finance)+Number(minutes)===1,400,"请仅提供一类获准汇总");
   if (progress) {
     check(!(raw.plan_pct!==undefined&&raw.planned_pct!==undefined),400,"计划值重复");
-    summary.plan_pct=number(raw.plan_pct!==undefined?raw.plan_pct:raw.planned_pct,0,100);
-    summary.actual_pct=number(raw.actual_pct,0,100);
+    const plan=progressPoints(raw.plan_pct!==undefined?raw.plan_pct:raw.planned_pct);
+    const actual=progressPoints(raw.actual_pct);
+    summary.plan_pct=plan/100;
+    summary.actual_pct=actual/100;
     if(raw.status!==undefined){
-      const expected=summary.actual_pct===summary.plan_pct?"on_track":summary.actual_pct<summary.plan_pct?"behind":"ahead";
+      const expected=actual===plan?"on_track":actual<plan?"behind":"ahead";
       check(raw.status===expected,400,"状态枚举与进度不符");
       summary.status=expected;
     }

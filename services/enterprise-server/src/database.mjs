@@ -5,8 +5,9 @@ import { dirname, resolve } from "node:path";
 import { randomToken } from "./crypto.mjs";
 import { connectPostgres } from "./postgres.mjs";
 
-const ddl = readFileSync(new URL("../deploy/trial-v1.sql", import.meta.url), "utf8")
-  .split(";").map(statement => statement.trim()).filter(Boolean);
+const ddl = ["trial-v1.sql","trial-v2.sql"].flatMap(name =>
+  readFileSync(new URL("../deploy/" + name, import.meta.url), "utf8")
+    .split(";").map(statement => statement.trim()).filter(Boolean));
 const stateFailure = () => new Error("恢复流水不一致，冻结服务。请核对实例、版本、撤权及额度快照。");
 
 function connectSqlite(filename) {
@@ -90,18 +91,19 @@ async function initialize(tx, options) {
     const id = randomToken("instance");
     const quota = options.initialBudgetCents ?? 50_000;
     if (!Number.isSafeInteger(quota) || quota < 0 || quota > 1_000_000_000) throw new Error("试用额度无效");
-    await tx.run("INSERT INTO rh_profile VALUES (1,?,?,1,1)", options.tenantId, id);
+    await tx.run("INSERT INTO rh_profile VALUES (1,?,?,1,2)", options.tenantId, id);
     await tx.run("INSERT INTO journal.rh_register VALUES (1,?,?,1,?,?,1)", options.tenantId, id, quota, quota);
     if (options.mode === "demo") {
       await apply(tx, "member", { subject: "alice", department: "工程组", role: "工程", device_id:"dev-001" });
       await apply(tx, "member", { subject: "bob", department: "财务组", role: "财务", device_id:"dev-002" });
     }
-    return;
+    return options.loadSigning(tx,id,0);
   }
-  if (!profile || !ledger || profile.revision !== 1 || profile.tenant !== options.tenantId ||
+  if (!profile || !ledger || ![1,2].includes(profile.revision) || profile.tenant !== options.tenantId ||
       profile.instance !== ledger.instance || ledger.tenant !== profile.tenant || profile.seq > ledger.seq) {
     throw stateFailure();
   }
+  const keypair = await options.loadSigning(tx,profile.instance,profile.revision);
   const totals = await tx.one("SELECT COALESCE(SUM(COALESCE(cost,reserve)),0) AS spent FROM journal.rh_ledger");
   const changes = await tx.one("SELECT COUNT(*) AS total, COALESCE(MAX(seq),1) AS latest FROM journal.rh_changes");
   if (ledger.remaining < 0 || totals.spent + ledger.remaining !== ledger.quota ||
@@ -121,6 +123,7 @@ async function initialize(tx, options) {
   }
   // 单实例重新启动后在途请求的上游结果未知，只可查单。
   await tx.run("UPDATE journal.rh_ledger SET status='needs_review' WHERE status='reserved'");
+  return keypair;
 }
 
 export function openStorage(options) {

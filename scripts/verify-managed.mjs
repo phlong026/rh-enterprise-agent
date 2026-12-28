@@ -11,7 +11,7 @@ const dir=await mkdtemp(join(tmpdir(),"rh-acceptance-"));
 const adminToken=randomBytes(32).toString("hex");
 const actual=process.argv.includes("--mlx");
 const ctx=createEnterpriseServer({
-  mode:"trial",tenantId:"trial",adminToken,database:join(dir,"trial.db"),
+  mode:"trial",tenantId:"trial",adminToken,signingPassphrase:randomBytes(32).toString("hex"),database:join(dir,"trial.db"),
   ...(actual ? {modelEndpoint:"http://127.0.0.1:18638/v1/chat/completions",modelName:"default_model"}
     : {upstreamFn:async()=>({output:"本地验收响应",usage:{total_tokens:1}})}),
 });

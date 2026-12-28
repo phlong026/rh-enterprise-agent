@@ -6,9 +6,9 @@ import { audit } from "./database.mjs";
 const hash = value => sha256Hex(typeof value === "string" ? value : "");
 export const fingerprint = value => hash(value).slice(0, 16);
 
-export async function roleConfig(tx, role) {
+export async function roleConfig(tx, role, mode) {
   const row = await tx.one("SELECT config FROM rh_roles WHERE role=?", role);
-  return row ? restrictRole(role, JSON.parse(row.config)) : defaults(role);
+  return row ? restrictRole(role, JSON.parse(row.config), mode) : defaults(role);
 }
 
 export function createAccess({ tenantId, mode, adminToken, packs, keypair, now }) {
@@ -74,7 +74,7 @@ export function createAccess({ tenantId, mode, adminToken, packs, keypair, now }
     check(session && session.expires_at > now(), 401, "请重新配对登录");
     const { role, seq } = await account(tx, session);
     check(seq === session.seq && role === session.role, 403, "企业策略已变更，请重新配对");
-    const config = await roleConfig(tx, role);
+    const config = await roleConfig(tx, role, mode);
     const active = activePackages(packs, await tx.all("SELECT * FROM rh_catalog"), mode);
     const allowed = active.filter(({entry}) => entry.roles.includes(role) && config.allowed_skills.includes(entry.skill_id));
     return { ...session, config: { ...config, allowed_skills: allowed.map(p => p.entry.skill_id) }, allowed };
