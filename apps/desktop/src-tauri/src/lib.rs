@@ -1,3 +1,4 @@
+mod admin;
 mod batch;
 mod budget;
 mod commands;
