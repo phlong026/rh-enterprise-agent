@@ -29,6 +29,57 @@ pub fn build(
     files: &[(String, Vec<u8>)],
     options: &OfficeOptions,
 ) -> Result<Draft, String> {
+    prepare(kind, files, options)?.render()
+}
+
+/// 只读解析和业务校验。保持选材快照，直至批次获准并实际进入生成步骤。
+pub(crate) enum Prepared<'a> {
+    Recon(table::ParsedTable, table::ParsedTable),
+    Weekly {
+        header: Vec<String>,
+        input: weekly::WeeklyInput,
+        report: weekly::WeeklyReport,
+        media: &'a [(String, Vec<u8>)],
+    },
+    Minutes(minutes::MinutesDoc, Vec<String>),
+}
+
+impl Prepared<'_> {
+    pub(crate) fn header(&self, source: usize) -> Option<&[String]> {
+        match (self, source) {
+            (Self::Recon(flow, _), 1) => Some(&flow.header),
+            (Self::Recon(_, ledger), 2) => Some(&ledger.header),
+            (Self::Weekly { header, .. }, 1) => Some(header),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn photo_count(&self) -> usize {
+        match self {
+            Self::Weekly { media, .. } => media.len(),
+            _ => 0,
+        }
+    }
+
+    pub(crate) fn render(self) -> Result<Draft, String> {
+        match self {
+            Self::Recon(flow, ledger) => render_recon(flow, ledger),
+            Self::Weekly {
+                input,
+                report,
+                media,
+                ..
+            } => render_weekly(input, report, media),
+            Self::Minutes(doc, decisions) => render_minutes(doc, decisions),
+        }
+    }
+}
+
+pub(crate) fn prepare<'a>(
+    kind: &str,
+    files: &'a [(String, Vec<u8>)],
+    options: &OfficeOptions,
+) -> Result<Prepared<'a>, String> {
     if files.is_empty() || files.len() > 3 {
         return Err("请选择本次任务所需的 1 至 3 个文件".into());
     }
@@ -64,9 +115,9 @@ pub fn build(
         return Err("本次任务文件合计超过 32 MiB".into());
     }
     match kind {
-        "weekly" => report(files, options),
-        "minutes" if files.len() == 1 => meeting(&files[0], options),
-        "recon" if files.len() == 2 => reconcile(&files[0], &files[1]),
+        "weekly" => prepare_weekly(files, options),
+        "minutes" if files.len() == 1 => prepare_minutes(&files[0], options),
+        "recon" if files.len() == 2 => prepare_recon(&files[0], &files[1]),
         "recon" => Err("请按顺序分别选择流水和台账".into()),
         _ => Err("不支持的办公任务或文件数量".into()),
     }
@@ -92,13 +143,19 @@ pub(crate) fn utf8<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
     Ok(s)
 }
 
-fn reconcile(flow: &(String, Vec<u8>), ledger: &(String, Vec<u8>)) -> Result<Draft, String> {
+fn prepare_recon(
+    flow: &(String, Vec<u8>),
+    ledger: &(String, Vec<u8>),
+) -> Result<Prepared<'static>, String> {
     let parse = |(name, bytes): &(String, Vec<u8>)| match extension(name).as_str() {
         "csv" => table::parse_csv(name, utf8(name, bytes)?).map_err(|e| e.to_string()),
         "xlsx" => table::parse_xlsx(name, bytes).map_err(|e| e.to_string()),
         _ => Err(format!("{name} 请使用 CSV 或 XLSX 表格")),
     };
-    let (flow, ledger) = (parse(flow)?, parse(ledger)?);
+    Ok(Prepared::Recon(parse(flow)?, parse(ledger)?))
+}
+
+fn render_recon(flow: table::ParsedTable, ledger: table::ParsedTable) -> Result<Draft, String> {
     let result = recon::reconcile(&flow, &ledger);
     let bytes = ooxml::build_recon_xlsx(&result)?;
     recon::verify_xlsx(&bytes, &flow, &ledger)?;
@@ -133,7 +190,10 @@ fn reconcile(flow: &(String, Vec<u8>), ledger: &(String, Vec<u8>)) -> Result<Dra
     })
 }
 
-fn report(files: &[(String, Vec<u8>)], options: &OfficeOptions) -> Result<Draft, String> {
+fn prepare_weekly<'a>(
+    files: &'a [(String, Vec<u8>)],
+    options: &OfficeOptions,
+) -> Result<Prepared<'a>, String> {
     let (name, bytes) = &files[0];
     let rows = match extension(name).as_str() {
         "csv" => table::csv_rows(name, utf8(name, bytes)?),
@@ -142,6 +202,11 @@ fn report(files: &[(String, Vec<u8>)], options: &OfficeOptions) -> Result<Draft,
     }
     .map_err(|e| e.to_string())?;
     let sheet = weekly::progress_sheet(name, &rows)?;
+    let header = rows
+        .into_iter()
+        .find(|(_, cells)| cells.iter().any(|cell| !cell.trim().is_empty()))
+        .ok_or("表格缺少标题行")?
+        .1;
     let source = |key: &str| sheet.labels.get(key).map(|s| s.as_str()).unwrap_or("");
     let label = |key: &str, provided: &str| {
         if provided.trim().is_empty() {
@@ -198,9 +263,12 @@ fn report(files: &[(String, Vec<u8>)], options: &OfficeOptions) -> Result<Draft,
         return Err("周报项目、周期、标题和说明请使用单行文字".into());
     }
     let media = &files[1..];
-    for (i, (filename, _)) in media.iter().enumerate() {
-        if !matches!(extension(filename).as_str(), "png" | "jpg" | "jpeg") {
-            return Err(format!("现场照片 {} 请使用 PNG 或 JPG", i + 1));
+    for (i, (filename, data)) in media.iter().enumerate() {
+        if !ooxml::valid_photo(filename, data) {
+            return Err(format!(
+                "现场照片 {} 格式、尺寸或数据无效，请另存为 PNG 或 JPG 再选取",
+                i + 1
+            ));
         }
     }
     let input = weekly::WeeklyInput {
@@ -248,6 +316,19 @@ fn report(files: &[(String, Vec<u8>)], options: &OfficeOptions) -> Result<Draft,
     if let Some(issue) = weekly::verify_report(&report, &input).first() {
         return Err(format!("第 {} 页{}", issue.page, issue.reason));
     }
+    Ok(Prepared::Weekly {
+        header,
+        input,
+        report,
+        media,
+    })
+}
+
+fn render_weekly(
+    input: weekly::WeeklyInput,
+    report: weekly::WeeklyReport,
+    media: &[(String, Vec<u8>)],
+) -> Result<Draft, String> {
     let bytes = ooxml::build_weekly_pptx_with_media(&report.pages, media)?;
     ooxml::verify_pptx(&bytes, &report.pages, media)?;
     let preview = serde_json::to_value(&report).map_err(|e| e.to_string())?;
@@ -260,7 +341,10 @@ fn report(files: &[(String, Vec<u8>)], options: &OfficeOptions) -> Result<Draft,
     })
 }
 
-fn meeting((name, bytes): &(String, Vec<u8>), options: &OfficeOptions) -> Result<Draft, String> {
+fn prepare_minutes(
+    (name, bytes): &(String, Vec<u8>),
+    options: &OfficeOptions,
+) -> Result<Prepared<'static>, String> {
     let source = match extension(name).as_str() {
         "txt" | "md" => utf8(name, bytes)?.to_string(),
         "docx" => ooxml::docx_paragraphs(bytes)
@@ -278,6 +362,10 @@ fn meeting((name, bytes): &(String, Vec<u8>), options: &OfficeOptions) -> Result
     {
         return Err("会议行动或决议无法逐条核实，请检查来源摘录".into());
     }
+    Ok(Prepared::Minutes(doc, decisions))
+}
+
+fn render_minutes(doc: minutes::MinutesDoc, decisions: Vec<String>) -> Result<Draft, String> {
     let rendered = minutes::render_minutes(&doc);
     let bytes = ooxml::minutes_with_decisions(&rendered, &decisions)?;
     let paragraphs = ooxml::docx_paragraphs(&bytes)?;
@@ -387,6 +475,38 @@ mod tests {
                 include_bytes!("../../../../samples/现场照片-2.png").to_vec(),
             ),
         ]
+    }
+
+    #[test]
+    fn input_preparation_rejects_unreadable_contents_and_exposes_checked_headers() {
+        let mut files = weekly_files();
+        let checked = prepare("weekly", &files, &weekly_options()).unwrap();
+        assert_eq!(checked.header(1).unwrap(), ["分项", "权重", "本期完成率"]);
+        assert!(checked.header(2).is_none());
+        assert_eq!(checked.photo_count(), 2);
+        let draft = checked.render().unwrap();
+        assert_eq!(
+            draft.bytes,
+            build("weekly", &files, &weekly_options()).unwrap().bytes
+        );
+        files[1].1.truncate(8);
+        assert!(prepare("weekly", &files, &weekly_options()).is_err());
+
+        let tables = [flow("10"), flow("3")];
+        let checked = prepare("recon", &tables, &Default::default()).unwrap();
+        assert_eq!(checked.header(2).unwrap()[4], "金额");
+        assert_eq!(
+            checked.render().unwrap().preview["net_difference_cents"],
+            700
+        );
+        assert!(
+            prepare(
+                "minutes",
+                &[file("损坏.docx", "broken")],
+                &Default::default()
+            )
+            .is_err()
+        );
     }
 
     #[test]

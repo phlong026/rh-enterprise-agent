@@ -453,44 +453,13 @@ fn run(
         )
     })?;
     let id = r.job.head.id.clone();
-    let expected_generation = r.job.head.generation;
-    let cancelled = || !current(store, root, scope, &id, expected_generation);
     let result = (|| {
-        let mut expected = String::new();
-        if r.job.skill.is_some() && r.denied_inputs.contains(&workflow::input_key(r)?) {
-            return Err("相同技能和材料的批次已拒绝。请更正材料后再试，未请求模型".into());
+        if port.is_some() && super::is_managed(root) {
+            return Err("受管任务请手动选择获准技能，生成后可使用企业模型复核".to_owned());
         }
-        if let Some(port) = port {
-            if super::is_managed(root) {
-                return Err("受管任务请手动选择获准技能，生成后可使用企业模型复核".to_owned());
-            }
-            let formats = r
-                .sources
-                .iter()
-                .map(|s| {
-                    s.path
-                        .extension()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_ascii_lowercase()
-                })
-                .collect::<Vec<_>>();
-            let (kind, response) = model::plan(port, &formats, cancelled)?;
-            expected = rt.plan(root, &kind, &formats)?;
-            if let Some(skill) = &r.job.skill {
-                if skill.kind != kind {
-                    return Err("模型建议与指定技能冲突。请核对文件后使用指定技能".into());
-                }
-            } else {
-                r.job.skill = Some(skill_runtime::resolve(root, &format!("builtin-{kind}"))?);
-            }
-            r.step(format!(
-                "本机模型按文件类型规划，已校验提案（{}）",
-                response
-                    .tokens
-                    .map(|n| format!("{n} tokens"))
-                    .unwrap_or_else(|| "用量未返回".into())
-            ));
+        if r.job.skill.is_none() {
+            let candidate = workflow::automatic_skill_id(&r.job.head.files)?;
+            r.job.skill = Some(skill_runtime::resolve(root, candidate)?);
         }
         let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
         r.job.head.skill_name = skill.name.clone();
@@ -525,13 +494,12 @@ fn run(
             options.page_notes[0] = skill.note.clone();
         }
         r.job.options = options;
-        let (draft, verified) =
-            workflow::execute_checked(root, scope, rt, store, r, &expected, |_| {
-                if session::scope(root)? != scope {
-                    return Err(STALE.into());
-                }
-                Ok(())
-            })?;
+        let (draft, verified) = workflow::execute_checked(root, scope, rt, store, r, port, |_| {
+            if session::scope(root)? != scope {
+                return Err(STALE.into());
+            }
+            Ok(())
+        })?;
         if !skill.note.is_empty() {
             r.job.warnings.push(format!("技能提醒 · {}", skill.note));
         }

@@ -480,13 +480,14 @@ fn ac20a_cancel_after_real_read_preserves_checkpoint_and_stops_before_build() {
     persist(&store, &mut r, "preparing", "draft.started", "开始", None).unwrap();
     let first = r.job.head.generation;
     let id = r.job.head.id.clone();
-    let result = workflow::execute_checked(&root, "local", &rt, &store, &mut r, "", |completed| {
-        if completed == 1 {
-            let stopped = act(&root, &id, first, "cancel")?;
-            assert_eq!(stopped.head.status, "cancelled");
-        }
-        Ok(())
-    });
+    let result =
+        workflow::execute_checked(&root, "local", &rt, &store, &mut r, None, |completed| {
+            if completed == 1 {
+                let stopped = act(&root, &id, first, "cancel")?;
+                assert_eq!(stopped.head.status, "cancelled");
+            }
+            Ok(())
+        });
     assert!(result.is_err());
     drop(store);
     let store = open(&root).unwrap();
@@ -568,3 +569,4 @@ fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
 }
 
 mod egress;
+mod preflight;

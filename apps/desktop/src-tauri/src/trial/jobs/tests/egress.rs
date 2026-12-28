@@ -120,6 +120,8 @@ fn approved_rounds(root: &Path, rt: &Runtime) {
 
 fn blocked_before_network(root: &Path, rt: &Runtime) {
     let port = signal("blocked");
+    super::preflight::bad_materials(Some(port));
+    super::preflight::skill_only_column(port);
     let b = create(root, rt, req("recon"), sample(rt, "B")).unwrap();
     assert!(b.approved_fields.is_none() && !b.can_finalize);
     assert!(review_at(root, &b, port).is_err());

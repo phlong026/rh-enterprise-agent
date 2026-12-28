@@ -5,7 +5,6 @@ use crate::{
     batch::{ActionKind, BatchExecutor, ProposedAction, action_signature},
     grant::ParamValue,
     skill_runtime::WorkflowStep as Tool,
-    table,
 };
 use std::collections::BTreeMap;
 
@@ -78,10 +77,36 @@ impl Action {
     }
 }
 
-pub(super) fn input_key(r: &Record) -> Result<String, String> {
-    Ok(sha256_hex(
-        encoded(&(&r.job.skill, &r.job.head.files))?.as_bytes(),
-    ))
+/// 允许的材料组合互斥。先绑定本机候选技能，模型只能在通过预检后提出一致的建议。
+pub(super) fn automatic_skill_id(files: &[FileInfo]) -> Result<&'static str, String> {
+    let table = |f: &FileInfo| matches!(office::extension(&f.name).as_str(), "csv" | "xlsx");
+    match files {
+        [a, b] if table(a) && table(b) => Ok("builtin-recon"),
+        [doc] if matches!(office::extension(&doc.name).as_str(), "txt" | "md" | "docx") => {
+            Ok("builtin-minutes")
+        }
+        [sheet, photos @ ..]
+            if table(sheet)
+                && photos.len() <= 2
+                && photos.iter().all(|f| {
+                    matches!(office::extension(&f.name).as_str(), "png" | "jpg" | "jpeg")
+                }) =>
+        {
+            Ok("builtin-weekly")
+        }
+        _ => Err("当前材料组合不支持模型规划，请核对所选文件和顺序".into()),
+    }
+}
+
+fn reject(r: &mut Record, key: &str, reason: String) -> String {
+    if !r.denied_inputs.iter().any(|denied| denied == key) {
+        r.denied_inputs.push(key.to_owned());
+    }
+    let message = format!("整批预审未通过，{reason}。没有执行任何一步");
+    if let Some(batch) = &mut r.job.batch {
+        batch.rejected = reason;
+    }
+    message
 }
 
 fn plan(steps: Vec<Tool>) -> Vec<Action> {
@@ -104,8 +129,11 @@ fn preflight(
     r: &mut Record,
     skill: &ResolvedSkill,
     actions: &[Action],
-) -> Result<(), String> {
-    let key = input_key(r)?;
+) -> Result<String, String> {
+    // 保留旧版仅按技能和文件拦截的记录。新版同时绑定参数和可信步骤，允许改正必填项。
+    let legacy = sha256_hex(encoded(&(&r.job.skill, &r.job.head.files))?.as_bytes());
+    let key =
+        sha256_hex(encoded(&("rh-office-input-v2", &legacy, &r.job.options, actions))?.as_bytes());
     let policy = super::super::managed_skill_policy(root)?.map(|p| p.revocation_seq);
     let digest = sha256_hex(
         encoded(&(
@@ -119,12 +147,17 @@ fn preflight(
         ))?
         .as_bytes(),
     );
-    let mut batch = Batch {
+    r.job.batch = Some(Batch {
         digest: digest.clone(),
         started: r.job.head.generation,
         actions: actions.iter().map(Action::label).collect(),
         ..Batch::default()
-    };
+    });
+    if r.denied_inputs.contains(&key) || r.denied_inputs.contains(&legacy) {
+        let message = "相同技能和材料的批次已拒绝。请更正材料或参数后再试，未请求模型";
+        r.job.batch.as_mut().ok_or(INVALID)?.rejected = message.into();
+        return Err(message.into());
+    }
     let mut executor = BatchExecutor::new();
     let mut items = Vec::new();
     let mut denied = None;
@@ -148,13 +181,11 @@ fn preflight(
     }
     let (accepted, refused) = executor.pre_review(&items, &BTreeMap::new());
     if !refused.is_empty() || accepted.len() != items.len() {
-        batch.rejected = denied.unwrap_or_else(|| "有步骤未获准".to_owned());
-        let message = format!("整批预审未通过，{}。没有执行任何一步", batch.rejected);
-        r.job.batch = Some(batch);
-        if !r.denied_inputs.contains(&key) {
-            r.denied_inputs.push(key);
-        }
-        return Err(message);
+        return Err(reject(
+            r,
+            &key,
+            denied.unwrap_or_else(|| "有步骤未获准".to_owned()),
+        ));
     }
     // 岗位调整后由刷新后的策略重新判断。临时离线或权限变化不永久作废输入。
     let permission = (|| {
@@ -164,66 +195,80 @@ fn preflight(
         session::check_tool(root, "validate_office_result")
     })();
     if let Err(reason) = &permission {
-        batch.rejected = reason.clone();
+        r.job.batch.as_mut().ok_or(INVALID)?.rejected = reason.clone();
     }
-    r.job.batch = Some(batch);
-    permission
+    permission.map(|()| key)
 }
 
-fn check_columns(
-    files: &[(String, Vec<u8>)],
-    source: usize,
-    columns: &[String],
-) -> Result<(), String> {
-    let (name, bytes) = files.get(source - 1).ok_or(INVALID)?;
-    let rows = match office::extension(name).as_str() {
-        "csv" => table::csv_rows(name, office::utf8(name, bytes)?),
-        "xlsx" => table::xlsx_rows(name, bytes),
-        _ => return Err("只接受已选择的 CSV 或 XLSX 表格".into()),
-    }
-    .map_err(|e| e.to_string())?;
-    let (_, header) = rows.first().ok_or("表格缺少标题行")?;
-    for column in columns {
-        if header.iter().filter(|s| s.trim() == column).count() != 1 {
-            return Err(format!("表格 {source} 第 1 行必须包含唯一的「{column}」列"));
+fn check_inputs(step: &Tool, prepared: &office::Prepared<'_>) -> Result<(), String> {
+    match step {
+        Tool::RequireColumns { source, columns } => {
+            let header = prepared.header(*source).ok_or("表格缺少标题行")?;
+            for column in columns {
+                if header.iter().filter(|s| s.trim() == column).count() != 1 {
+                    return Err(format!("表格 {source} 标题行必须包含唯一的「{column}」列"));
+                }
+            }
         }
+        Tool::RequirePhotos { count } if prepared.photo_count() < *count => {
+            return Err(format!(
+                "请提供至少 {count} 张可读取的 PNG 或 JPEG 现场照片"
+            ));
+        }
+        _ => {}
     }
     Ok(())
 }
 
+fn set_slide(options: &mut OfficeOptions, page: usize, title: &str, note: &str) {
+    let set = |items: &mut Vec<String>, text: &str| {
+        if !text.is_empty() {
+            items.resize(6, String::new());
+            if items[page - 1].trim().is_empty() {
+                items[page - 1] = text.to_owned();
+            }
+        }
+    };
+    set(&mut options.page_titles, title);
+    set(&mut options.page_notes, note);
+}
+
+/// 在独立的参数副本中验证所有排版要求，失败时不把半成品或未执行步骤写回任务。
+fn prepare<'a>(
+    skill: &ResolvedSkill,
+    actions: &[Action],
+    files: &'a [(String, Vec<u8>)],
+    options: &OfficeOptions,
+) -> Result<office::Prepared<'a>, String> {
+    let mut options = options.clone();
+    for action in actions {
+        if let Action::Step(Tool::SetSlide { page, title, note }) = action {
+            set_slide(&mut options, *page, title, note);
+        }
+    }
+    let prepared = office::prepare(&skill.kind, files, &options)?;
+    for action in actions {
+        if let Action::Step(step) = action {
+            check_inputs(step, &prepared)?;
+        }
+    }
+    Ok(prepared)
+}
+
 fn apply(
     step: &Tool,
-    files: &[(String, Vec<u8>)],
+    prepared: Option<&office::Prepared<'_>>,
     job: &mut Job,
     draft: Option<&office::Draft>,
 ) -> Result<(), String> {
     let preview = || draft.map(|d| &d.preview).ok_or(INVALID);
     let list = &mut job.batch.as_mut().ok_or(INVALID)?.checklist;
     match step {
-        Tool::RequireColumns { source, columns } => check_columns(files, *source, columns)?,
-        Tool::RequirePhotos { count } => {
-            if files.len() <= *count
-                || !files
-                    .iter()
-                    .skip(1)
-                    .all(|(name, data)| crate::ooxml::valid_photo(name, data))
-            {
-                return Err(format!(
-                    "请提供至少 {count} 张可读取的 PNG 或 JPEG 现场照片"
-                ));
-            }
+        Tool::RequireColumns { .. } | Tool::RequirePhotos { .. } => {
+            check_inputs(step, prepared.ok_or(INVALID)?)?;
         }
         Tool::SetSlide { page, title, note } => {
-            let set = |items: &mut Vec<String>, text: &str| {
-                if !text.is_empty() {
-                    items.resize(6, String::new());
-                    if items[page - 1].trim().is_empty() {
-                        items[page - 1] = text.to_owned();
-                    }
-                }
-            };
-            set(&mut job.options.page_titles, title);
-            set(&mut job.options.page_notes, note);
+            set_slide(&mut job.options, *page, title, note);
         }
         Tool::CheckProgress { lag_pp } => {
             let delta = preview()?["metrics"]["vs_planned_pp"]
@@ -308,12 +353,58 @@ pub(super) fn execute_checked(
     rt: &Runtime,
     store: &Store,
     r: &mut Record,
-    expected: &str,
+    port: Option<u16>,
     mut after_step: impl FnMut(usize) -> Result<(), String>,
 ) -> Result<(office::Draft, bool), String> {
     let skill = r.job.skill.clone().ok_or(INVALID)?;
     let actions = plan(skill_runtime::workflow(root, &skill)?);
-    preflight(root, r, &skill, &actions)?;
+    let key = preflight(root, r, &skill, &actions)?;
+    let cancelled = || !current(store, root, scope, &r.job.head.id, r.job.head.generation);
+    let mut files = Vec::with_capacity(r.sources.len());
+    for item in &r.sources {
+        if cancelled() {
+            return Err(STALE.into());
+        }
+        files.push((item.info.name.clone(), item.read()?));
+    }
+    let checked = prepare(&skill, &actions, &files, &r.job.options);
+    let mut prepared = match checked {
+        Ok(inputs) => Some(inputs),
+        Err(reason) => return Err(reject(r, &key, reason)),
+    };
+    skill_runtime::resolve_pinned(root, &skill)?;
+    if cancelled() {
+        return Err(STALE.into());
+    }
+    let expected = if let Some(port) = port {
+        let formats = files
+            .iter()
+            .map(|(name, _)| office::extension(name))
+            .collect::<Vec<_>>();
+        let (kind, response) = model::plan(port, &formats, cancelled)?;
+        if kind != skill.kind {
+            return Err("模型建议与指定技能冲突。请核对文件后使用指定技能".into());
+        }
+        let expected = rt.plan(root, &kind, &formats)?;
+        // 模型等待期间用户可以取消、停用技能或替换原件。复核摘要后仍使用原先已解析的快照。
+        if cancelled() {
+            return Err(STALE.into());
+        }
+        skill_runtime::resolve_pinned(root, &skill)?;
+        for item in &r.sources {
+            item.read()?;
+        }
+        r.step(format!(
+            "本机模型按文件类型规划，已校验提案（{}）",
+            response
+                .tokens
+                .map(|n| format!("{n} tokens"))
+                .unwrap_or_else(|| "用量未返回".into())
+        ));
+        Some(expected)
+    } else {
+        None
+    };
     session::with_current(root, scope, || {
         persist(
             store,
@@ -324,7 +415,6 @@ pub(super) fn execute_checked(
             None,
         )
     })?;
-    let mut bytes = Vec::new();
     let mut draft = None;
     let mut verified = false;
     let mut artifact_digest = String::new();
@@ -335,15 +425,12 @@ pub(super) fn execute_checked(
         let mut label = action.label();
         match action {
             Action::Read => {
-                for item in &r.sources {
-                    bytes.push((item.info.name.clone(), item.read()?));
-                }
-                label = format!("已核对 {} 份原件的内容摘要", bytes.len());
+                label = format!("已核对 {} 份原件的内容摘要", files.len());
             }
-            Action::Step(step) => apply(step, &bytes, &mut r.job, draft.as_ref())?,
+            Action::Step(step) => apply(step, prepared.as_ref(), &mut r.job, draft.as_ref())?,
             Action::Build => {
-                let built = office::build(&skill.kind, &bytes, &r.job.options)?;
-                if !expected.is_empty() && built.extension != expected {
+                let built = prepared.take().ok_or(INVALID)?.render()?;
+                if expected.as_ref().is_some_and(|ext| ext != &built.extension) {
                     return Err(UNSAFE.into());
                 }
                 artifact_digest = sha256_hex(&built.bytes);
