@@ -10,31 +10,83 @@ fn contains_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
 }
 
+const DEADLINE_LABELS: &[&str] = &[
+    "截止",
+    "截止日期",
+    "截止时间",
+    "截止到",
+    "期限",
+    "完成期限",
+    "最迟",
+    "最晚",
+    "不晚于",
+    "到期日",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    Owner,
+    Due,
+}
+
+fn referenced_field(part: &str) -> Option<Field> {
+    if contains_any(part, &["责任人", "负责", "人选", "改由"]) {
+        Some(Field::Owner)
+    } else if contains_any(part, DEADLINE_LABELS)
+        || contains_any(part, &["日期", "时间", "日前"])
+        || dates_in(part).next().is_some()
+    {
+        Some(Field::Due)
+    } else {
+        None
+    }
+}
+
+fn conditional(part: &str) -> bool {
+    (part.starts_with(['若', '如']) && !part.starts_with("如期"))
+        || part
+            .split_once('由')
+            .is_some_and(|(context, _)| context.ends_with(['若', '如']))
+        || contains_any(
+            part,
+            &["如果", "假如", "倘若", "假设", "一旦", "除非", "的话"],
+        )
+}
+
 fn uncertain(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "待定",
-            "未定",
-            "暂定",
-            "暂未",
-            "待确认",
-            "待核",
-            "未确认",
-            "未确定",
-            "未决定",
-            "待补",
-            "另定",
-            "另行",
-            "取消",
-            "建议",
-            "可能",
-            "拟由",
-            "是否",
-            "?",
-            "？",
-        ],
-    )
+    // “待…确认”可带审批人或部门。“需确认材料”另有宾语，不能取消已明确的指派。
+    let steps = &["确认", "确定", "决定", "核实", "审批", "批准"];
+    text.split_once(['待', '未'])
+        .is_some_and(|(_, rest)| contains_any(rest, steps))
+        || text
+            .split_once('需')
+            .is_some_and(|(_, rest)| steps.iter().any(|step| rest.ends_with(step)))
+        || contains_any(
+            text,
+            &[
+                "待定", "未定", "暂定", "暂未", "待核", "待补", "另定", "取消", "改为", "改由",
+                "建议", "可能", "拟由", "是否", "?", "？",
+            ],
+        )
+}
+
+/// 更正明确点名字段时按该字段处理，单独的状态只限定紧邻的前一项。
+/// 前置条件可单列为一个短句，例如“若获批，由小林负责”。
+fn qualified(text: &str, field: Field) -> bool {
+    let mut previous = None;
+    let mut conditional_prefix = false;
+    for part in clauses(text) {
+        let target = referenced_field(part);
+        let condition = conditional(part);
+        if target == Some(field) && (condition || conditional_prefix)
+            || target.or(previous) == Some(field) && (uncertain(part) || part.starts_with('或'))
+        {
+            return true;
+        }
+        previous = target;
+        conditional_prefix = condition && target.is_none();
+    }
+    false
 }
 
 fn single_name(name: &str) -> bool {
@@ -45,6 +97,7 @@ fn single_name(name: &str) -> bool {
         ])
         || name.ends_with(['曾', '已', '将', '仍', '应', '拟', '来'])
         || name.ends_with("专人")
+        || name.ends_with("另行")
         || name.starts_with('请')
         || matches!(
             name,
@@ -57,7 +110,6 @@ fn single_name(name: &str) -> bool {
                 | "其他人"
                 | "相关人员"
                 | "大家"
-                | "另行"
                 | "未知"
                 | "多人"
                 | "另议"
@@ -75,11 +127,10 @@ fn single_name(name: &str) -> bool {
             && name.chars().all(|c| ('\u{3400}'..='\u{9fff}').contains(&c)))
 }
 
-fn qualified_by_next(part: &str) -> bool {
-    part.starts_with('或') || matches!(part, "待确认" | "待定" | "待核实" | "未定")
-}
-
 pub(super) fn find_owner(text: &str) -> Option<String> {
+    if qualified(text, Field::Owner) {
+        return None;
+    }
     let mut found = None;
     let mut parts = clauses(text).peekable();
     while let Some(part) = parts.next() {
@@ -125,12 +176,13 @@ pub(super) fn find_owner(text: &str) -> Option<String> {
             }
             continue;
         };
-        if uncertain(part)
-            || !single_name(name)
+        if !single_name(name)
             || found.is_some_and(|other| other != name)
             || parts.peek().is_some_and(|next| {
-                qualified_by_next(next)
-                    || (label.is_some() && single_name(next) && !action_verb(next))
+                label.is_some()
+                    && single_name(next)
+                    && referenced_field(next).is_none()
+                    && !action_verb(next.strip_prefix('已').unwrap_or(next))
             })
         {
             return None;
@@ -160,6 +212,15 @@ fn date_at(text: &str) -> Option<(String, &str)> {
     crate::table::valid_date(&value).then_some((value, tail.trim_start()))
 }
 
+fn dates_in(part: &str) -> impl Iterator<Item = (&str, String, &str)> {
+    part.char_indices().filter_map(|(i, c)| {
+        if !c.is_ascii_digit() || (i > 0 && part.as_bytes()[i - 1].is_ascii_digit()) {
+            return None;
+        }
+        date_at(&part[i..]).map(|(value, tail)| (&part[..i], value, tail))
+    })
+}
+
 fn action_verb(tail: &str) -> bool {
     [
         "完成", "提交", "交付", "回复", "反馈", "报送", "上报", "落实", "办结", "复核", "确认",
@@ -174,31 +235,13 @@ fn deadline_action(tail: &str) -> bool {
 }
 
 pub(super) fn find_cn_date(text: &str) -> Option<String> {
-    const LABELS: &[&str] = &[
-        "截止",
-        "截止日期",
-        "截止时间",
-        "截止到",
-        "期限",
-        "完成期限",
-        "最迟",
-        "最晚",
-        "不晚于",
-        "到期日",
-    ];
+    if qualified(text, Field::Due) {
+        return None;
+    }
     let mut found = None;
-    let mut parts = clauses(text).peekable();
-    while let Some(part) = parts.next() {
-        let deadline = contains_any(part, LABELS);
-        if uncertain(part) && (deadline || contains_any(part, &["日期", "时间", "日前"])) {
-            return None;
-        }
-        let mut dates = part.char_indices().filter_map(|(i, c)| {
-            if !c.is_ascii_digit() || (i > 0 && part.as_bytes()[i - 1].is_ascii_digit()) {
-                return None;
-            }
-            date_at(&part[i..]).map(|(value, tail)| (&part[..i], value, tail))
-        });
+    for part in clauses(text) {
+        let deadline = contains_any(part, DEADLINE_LABELS);
+        let mut dates = dates_in(part);
         let Some((prefix, date, tail)) = dates.next() else {
             if deadline {
                 return None;
@@ -209,10 +252,10 @@ pub(super) fn find_cn_date(text: &str) -> Option<String> {
             .trim_end()
             .trim_end_matches(['：', ':', '为'])
             .trim_end();
-        let marked = LABELS.contains(&label)
+        let marked = DEADLINE_LABELS.contains(&label)
             || label
                 .strip_suffix('于')
-                .is_some_and(|v| LABELS.contains(&v));
+                .is_some_and(|v| DEADLINE_LABELS.contains(&v));
         let by = tail
             .strip_prefix("之前")
             .or_else(|| tail.strip_prefix('前'));
@@ -242,11 +285,7 @@ pub(super) fn find_cn_date(text: &str) -> Option<String> {
             }
             continue;
         }
-        if uncertain(part)
-            || dates.next().is_some()
-            || found.as_ref().is_some_and(|d| d != &date)
-            || parts.peek().is_some_and(|next| qualified_by_next(next))
-        {
+        if dates.next().is_some() || found.as_ref().is_some_and(|d| d != &date) {
             return None;
         }
         found = Some(date);

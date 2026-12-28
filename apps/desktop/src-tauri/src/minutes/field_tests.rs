@@ -49,6 +49,8 @@ fn docx_input_keeps_confirmed_fields_independent_of_adjacent_alternatives() {
       <w:p><w:r><w:t>行动项：安排复核，责任人：张三，截止：2026-12-29，或2026-12-30。</w:t></w:r></w:p>
       <w:p><w:r><w:t>行动项：核对尺寸，截止：2026-12-29，责任人：小林，或李四。</w:t></w:r></w:p>
       <w:p><w:r><w:t>行动项：由小</w:t></w:r><w:r><w:t>林负责，2026年12月29日前完成。</w:t></w:r></w:p>
+      <w:p><w:r><w:t>行动项：由张三负责，尚未</w:t></w:r><w:r><w:t>确认，截止：2026-12-29。</w:t></w:r></w:p>
+      <w:p><w:r><w:t>行动项：由小林负责，截止：2026-12-29，待领导确认。</w:t></w:r></w:p>
     </w:body></w:document>"#.as_bytes()).unwrap();
     let bytes = zip.finish().unwrap().into_inner();
     let source = ooxml::docx_paragraphs(&bytes).unwrap().join("\n");
@@ -67,6 +69,12 @@ fn docx_input_keeps_confirmed_fields_independent_of_adjacent_alternatives() {
                 "2026-12-29",
             ),
             ("由小林负责，2026年12月29日前完成", "小林", "2026-12-29"),
+            (
+                "由张三负责，尚未确认，截止：2026-12-29",
+                "待补",
+                "2026-12-29",
+            ),
+            ("由小林负责，截止：2026-12-29，待领导确认", "小林", "待补"),
         ],
     );
     assert!(draft.warnings.iter().any(|w| w == "第 1 条行动日期待补"));
@@ -89,6 +97,111 @@ fn negative_assignment_and_past_meeting_are_not_facts_in_preview_or_docx() {
 fn two_possible_owners_and_undecided_deadline_keep_the_entire_quote() {
     let quote = "安排复核，责任人：张三/李四，截止待定";
     assert_document(&format!("行动项：{quote}。"), &[(quote, "待补", "待补")]);
+}
+
+#[test]
+fn pending_or_cancelled_owner_does_not_invalidate_a_separate_deadline() {
+    for status in [
+        "尚未确认",
+        "暂未确定",
+        "待领导确认",
+        "待项目经理审批",
+        "已取消",
+        "改由李四",
+        "改为李四",
+    ] {
+        let quote = format!("由张三负责，{status}，截止：2026-12-29");
+        assert_document(
+            &format!("行动项：{quote}。"),
+            &[(&quote, "待补", "2026-12-29")],
+        );
+    }
+}
+
+#[test]
+fn pending_or_cancelled_deadline_does_not_invalidate_a_separate_owner() {
+    for status in [
+        "尚未确认",
+        "暂未确定",
+        "待领导确认",
+        "待项目经理审批",
+        "已取消",
+        "改为2026-12-30",
+    ] {
+        let quote = format!("由小林负责，截止：2026-12-29，{status}");
+        assert_document(&format!("行动项：{quote}。"), &[(&quote, "小林", "待补")]);
+    }
+}
+
+#[test]
+fn conditional_assignment_is_not_promoted_to_a_fact() {
+    for quote in [
+        "如果由张三负责，需另行审批",
+        "若由小林负责，需审批",
+        "如经批准由小林负责",
+        "假如由小林负责",
+        "由小林负责的话，需领导确认",
+        "若项目获批，由小林负责",
+        "此项若由小林负责",
+        "小林另行负责",
+    ] {
+        assert_document(&format!("行动项：{quote}。"), &[(quote, "待补", "待补")]);
+    }
+}
+
+#[test]
+fn explicit_field_references_override_adjacency_for_corrections() {
+    for (quote, owner, due) in [
+        (
+            "由张三负责，截止：2026-12-29，改由李四负责",
+            "待补",
+            "2026-12-29",
+        ),
+        (
+            "由张三负责，截止：2026-12-29，改由李四",
+            "待补",
+            "2026-12-29",
+        ),
+        ("由张三负责，截止日期尚未确定", "张三", "待补"),
+        ("截止：2026-12-29，责任人待领导确认", "待补", "2026-12-29"),
+        ("由小林负责，若获批，截止：2026-12-29", "小林", "待补"),
+        (
+            "由小林负责，需确认材料，截止：2026-12-29",
+            "小林",
+            "2026-12-29",
+        ),
+        (
+            "截止：2026-12-29，由小林负责，改为2026-12-30",
+            "小林",
+            "待补",
+        ),
+        (
+            "责任人：小林，已确认，截止：2026-12-29，已确认",
+            "小林",
+            "2026-12-29",
+        ),
+    ] {
+        assert_document(&format!("行动项：{quote}。"), &[(quote, owner, due)]);
+    }
+}
+
+#[test]
+fn forcing_a_pending_or_conditional_field_blocks_finalization() {
+    let source = "行动项：由张三负责，尚未确认，截止：2026-12-29。\n行动项：由小林负责，截止：2026-12-29，已取消。\n行动项：如果由张三负责，需另行审批。";
+    let (mut doc, _) = from_notes("", source).unwrap();
+    doc.actions[0].owner = Some("张三".into());
+    doc.actions[1].due = Some("2026-12-29".into());
+    doc.actions[2].owner = Some("张三".into());
+    let issues = verify_minutes(&doc, source);
+    assert_eq!(issues.len(), 3);
+    for (index, field) in [(1, "owner"), (2, "due"), (3, "owner")] {
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.action_index == index && i.field == field)
+        );
+    }
+    assert!(!can_finalize_minutes(&doc, source));
 }
 
 #[test]
