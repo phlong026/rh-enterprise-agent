@@ -93,9 +93,11 @@ pub fn submit_task(app: tauri::AppHandle, title: String) -> Result<TaskSubmissio
 
 // ---- 搜索与项目（R06 / T06）----
 
-/// 全局可变状态：撤销授权记录跨查询保留（AC06B）。
+/// 全局可变状态：撤销授权记录跨查询保留（AC06B）；预览缓存与工件版本（T09）。
 pub struct AppState {
     pub index: std::sync::Mutex<crate::index::SearchIndex>,
+    pub preview_cache: std::sync::Mutex<crate::preview::PreviewCache>,
+    pub artifacts: std::sync::Mutex<crate::preview::ArtifactRegistry>,
 }
 
 /// 单机身份的租户标识（受管身份在 T31 接入后替换）。
@@ -310,6 +312,46 @@ pub fn confirm_skill_receipt(
     let store = open_skill_store(&app)?;
     crate::skills::confirm_receipt(&store, &skill_id, &request_id, &digest)?;
     crate::skills::search(&store, None, "")
+}
+
+// ---- 预览框架与请求隔离（R09 / T09）----
+
+/// 打开受控样例预览页：请求绑定主体/任务/工件/版本/页，返回带请求号的渲染结果。
+#[tauri::command]
+pub fn preview_page(
+    state: tauri::State<AppState>,
+    task_id: String,
+    page: u32,
+) -> Result<crate::preview::RenderedPage, String> {
+    let mut cache = state.preview_cache.lock().map_err(|_| "预览缓存不可用".to_string())?;
+    let registry = state.artifacts.lock().map_err(|_| "工件注册表不可用".to_string())?;
+    let req = crate::preview::issue_request(
+        LOCAL_TENANT,
+        &task_id,
+        crate::preview::SAMPLE_ARTIFACT,
+        registry.revision_of(crate::preview::SAMPLE_ARTIFACT),
+        page,
+        page as u64,
+    );
+    cache.fetch_or_render(&registry, &req, crate::preview::SAMPLE_PAGES)
+}
+
+/// 定稿校验：呈现版本与当前版本一致才放行（AC09B）。
+#[tauri::command]
+pub fn finalize_preview(
+    state: tauri::State<AppState>,
+    presented_revision: u32,
+) -> Result<String, String> {
+    let registry = state.artifacts.lock().map_err(|_| "工件注册表不可用".to_string())?;
+    crate::preview::check_finalize(&registry, crate::preview::SAMPLE_ARTIFACT, presented_revision)?;
+    Ok(format!("定稿通过（v{presented_revision}）"))
+}
+
+/// 演示入口：模拟文件被替换（版本 +1），旧预览即刻失效（AC09B 场景）。
+#[tauri::command]
+pub fn replace_sample_file(state: tauri::State<AppState>) -> Result<u32, String> {
+    let mut registry = state.artifacts.lock().map_err(|_| "工件注册表不可用".to_string())?;
+    Ok(registry.replace(crate::preview::SAMPLE_ARTIFACT))
 }
 
 #[cfg(test)]

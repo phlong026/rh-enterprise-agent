@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Sidebar, { type ViewId } from "./components/Sidebar";
 import HomeView from "./views/HomeView";
 import PlaceholderView from "./views/PlaceholderView";
+import PreviewView from "./views/PreviewView";
 import SearchView from "./views/SearchView";
 import SkillsView from "./views/SkillsView";
 import {
@@ -25,8 +26,12 @@ const VIEW_META: Record<ViewId, { title: string; description: string; ownerTask:
 
 const emptyDrafts: Record<ViewId, string> = { home: "", search: "", projects: "", skills: "", timers: "" };
 
+/** 任务上下文视图：文件预览（图 04），由看板卡片进入，不在主导航 */
+type AppView = ViewId | "preview";
+
 function App() {
-  const [view, setView] = useState<ViewId>("home");
+  const [view, setView] = useState<AppView>("home");
+  const [previewTaskId, setPreviewTaskId] = useState<string>("");
   const [drafts, setDrafts] = useState(emptyDrafts);
   const [files, setFiles] = useState<SampleFile[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -37,8 +42,8 @@ function App() {
 
   // 滚动位置按视图记忆（AC05A）
   const mainRef = useRef<HTMLElement | null>(null);
-  const scrollMem = useRef<Partial<Record<ViewId, number>>>({});
-  const prevView = useRef<ViewId>("home");
+  const scrollMem = useRef<Partial<Record<AppView, number>>>({});
+  const prevView = useRef<AppView>("home");
 
   useEffect(() => {
     fetchWorkspace()
@@ -57,15 +62,22 @@ function App() {
   const setDraft = (v: ViewId, s: string) =>
     setDrafts((d) => ({ ...d, [v]: s }));
 
+  function openPreview(taskId: string) {
+    setPreviewTaskId(taskId);
+    setView("preview");
+  }
+
   async function handleSubmit() {
-    const title = drafts[view].trim();
+    // 输入卡只在导航视图（预览页无草稿）
+    const v: ViewId = view === "preview" ? "home" : view;
+    const title = drafts[v].trim();
     if (submitting || !title) return;
     setSubmitting(true);
     setError(null);
     try {
       const result = await submitTask(title);
       setReceipt(result);
-      setDraft(view, "");
+      setDraft(v, "");
     } catch (err) {
       setError(String(err));
     } finally {
@@ -81,12 +93,12 @@ function App() {
     }
   }
 
-  const meta = VIEW_META[view];
+  const meta = VIEW_META[view === "preview" ? "home" : view];
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-white text-slate-900">
       <Sidebar
-        active={view}
+        active={view === "preview" ? "home" : view}
         onSelect={setView}
         workspace={workspace}
         workspaceError={workspaceError}
@@ -110,11 +122,14 @@ function App() {
             submitting={submitting}
             receipt={receipt}
             error={error}
+            onPreview={openPreview}
           />
         ) : view === "search" ? (
           <SearchView />
         ) : view === "skills" ? (
           <SkillsView />
+        ) : view === "preview" ? (
+          <PreviewView taskId={previewTaskId} onBack={() => setView("home")} />
         ) : (
           <PlaceholderView
             title={meta.title}
