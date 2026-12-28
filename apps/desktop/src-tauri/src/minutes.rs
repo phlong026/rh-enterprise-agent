@@ -6,6 +6,8 @@
 //! 也会按行动编号识别错配并拒绝定稿（V2-13）。
 //! 模型建议未获来源支持 → 不落入事实列；纪要不自动投递消息、不写业务系统。
 
+mod fields;
+use fields::{find_cn_date, find_owner};
 use serde::Serialize;
 
 /// 一条行动项（逐行动核验对象）。
@@ -68,93 +70,6 @@ fn split_sentences(source: &str) -> Vec<String> {
         .map(|s| s.trim().trim_end_matches(['；', ';']).trim().to_string())
         .filter(|s| !s.is_empty())
         .collect()
-}
-
-/// 只接受含完整年月日的中文日期或 ISO 日期，多日期未明确截止口径时留待核对。
-fn find_cn_date(s: &str) -> Option<String> {
-    let s = ["截止日期", "截止时间", "截止", "最迟"]
-        .iter()
-        .find_map(|tag| s.split_once(tag).map(|(_, v)| v))
-        .unwrap_or(s);
-    let mut found = None;
-    for (i, ch) in s.char_indices() {
-        if !ch.is_ascii_digit() || (i > 0 && s.as_bytes()[i - 1].is_ascii_digit()) {
-            continue;
-        }
-        let rest = &s[i..];
-        let year = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if year != 4 {
-            continue;
-        }
-        let sep = &rest[4..];
-        let value = if let Some(rest) = sep.strip_prefix('年') {
-            let Some((month, tail)) = rest.split_once('月') else {
-                continue;
-            };
-            let Some((day, _)) = tail.split_once('日') else {
-                continue;
-            };
-            if month.is_empty() || day.is_empty() || month.len() > 2 || day.len() > 2 {
-                continue;
-            }
-            format!("{}-{month:0>2}-{day:0>2}", &s[i..i + 4])
-        } else if let Some(value) = rest.get(..10) {
-            if rest.as_bytes().get(10).is_some_and(u8::is_ascii_digit) {
-                continue;
-            }
-            value.to_string()
-        } else {
-            continue;
-        };
-        if crate::table::valid_date(&value) {
-            if found.as_ref().is_some_and(|d| d != &value) {
-                return None;
-            }
-            found = Some(value);
-        }
-    }
-    found
-}
-
-/// 限于原文明确指定的责任人。出现冲突、多个姓名或指代不清时留待补。
-fn find_owner(s: &str) -> Option<String> {
-    let mut names = std::collections::BTreeSet::new();
-    for part in s.split(['，', ',', '。', ';', '；', '|', '\t']) {
-        let part = part.trim();
-        let name = if let Some((_, tail)) = part
-            .split_once("责任人")
-            .or_else(|| part.split_once("负责人"))
-        {
-            tail.trim_start_matches(['：', ':', ' '])
-                .split_whitespace()
-                .next()
-        } else if let Some((before, _)) = part.split_once("负责") {
-            let owner = before
-                .rsplit_once('由')
-                .map(|(_, name)| name)
-                .unwrap_or(before)
-                .trim();
-            (before.contains('由') || owner.chars().count() <= 4).then_some(owner)
-        } else {
-            None
-        };
-        if let Some(name) = name.map(str::trim) {
-            if name.is_empty()
-                || name.chars().count() > 16
-                || name.contains(['、', '和', '及', '与', '由', '：', ':', ' '])
-                || matches!(
-                    name,
-                    "待确认" | "待定" | "待补" | "未定" | "另行" | "专人" | "暂未指定" | "无"
-                )
-            {
-                return None;
-            }
-            names.insert(name);
-        }
-    }
-    (names.len() == 1)
-        .then(|| names.into_iter().next().map(str::to_string))
-        .flatten()
 }
 
 /// 将明确标注的标题、决议、行动分开。未分节的纯文字沿用逐句核对方式。
@@ -325,25 +240,35 @@ pub fn apply_model_suggestions(doc: &mut MinutesDoc, suggestions: &[String]) -> 
 /// 对调责任人（姓名总数不变）会按行动编号识别为错配（V2-13）。
 pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
     let mut issues: Vec<ActionIssue> = Vec::new();
+    // 必须能还原同一编号的完整行动，仅匹配原文中的一小段会丢掉“不由”等限定。
+    let Ok((original, _)) = from_notes(&doc.title, source) else {
+        return vec![ActionIssue {
+            action_index: 1,
+            field: "source_quote".into(),
+            reason: "无法从会议原文逐条核对行动项".into(),
+        }];
+    };
     for (i, action) in doc.actions.iter().enumerate() {
         let quote = action.source_quote.trim();
-        // 来源摘录必须在原文中
+        let expected = original.actions.get(i);
         if quote.is_empty()
-            || !source.contains(quote)
+            || expected.is_none_or(|item| item.source_quote != quote)
             || action.text.trim() != quote
             || action.index != (i + 1) as u32
         {
             issues.push(ActionIssue {
-                action_index: action.index,
+                action_index: (i + 1) as u32,
                 field: "source_quote".into(),
-                reason: "来源摘录不在原文中".into(),
+                reason: "行动编号或完整摘录与原文不一致".into(),
             });
             continue;
         }
         // 责任人：必须出现在该条自己的来源摘录中
         match &action.owner {
             Some(owner) => {
-                if owner.trim().is_empty() || find_owner(quote).as_ref() != Some(owner) {
+                if owner.trim().is_empty()
+                    || expected.and_then(|item| item.owner.as_ref()) != Some(owner)
+                {
                     issues.push(ActionIssue {
                         action_index: action.index,
                         field: "owner".into(),
@@ -359,7 +284,7 @@ pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
         // 截止日期：必须能在该条来源摘录中找到对应中文日期（不虚构日期）
         match &action.due {
             Some(due) => {
-                let matched = find_cn_date(quote).as_deref() == Some(due.as_str());
+                let matched = expected.and_then(|item| item.due.as_ref()) == Some(due);
                 if !matched {
                     issues.push(ActionIssue {
                         action_index: action.index,
@@ -373,6 +298,13 @@ pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
             }
             None => {} // 待补，合法
         }
+    }
+    for missing in original.actions.iter().skip(doc.actions.len()) {
+        issues.push(ActionIssue {
+            action_index: missing.index,
+            field: "source_quote".into(),
+            reason: "纪要遗漏了原文中的行动项".into(),
+        });
     }
     issues
 }
@@ -404,6 +336,9 @@ pub fn can_finalize_minutes(doc: &MinutesDoc, source: &str) -> bool {
 pub fn request_send(_doc: &mut MinutesDoc) -> Result<(), String> {
     Err("纪要不自动投递消息或写入业务系统；对外发送需单独的显式授权动作".into())
 }
+
+#[cfg(test)]
+mod field_tests;
 
 #[cfg(test)]
 mod tests {
