@@ -56,6 +56,26 @@ pub fn should_spawn_pi(model_enabled: bool, task_kind: TaskKind) -> bool {
     model_enabled && task_kind == TaskKind::Inference
 }
 
+/// Windows 上 canonicalize 产生 `\\?\` verbatim 前缀，Node 无法识别（EISDIR），
+/// 统一转回常规路径；非 Windows 原样返回。
+pub fn normalize_path(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.as_os_str().to_string_lossy().into_owned();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        p
+    }
+    #[cfg(not(windows))]
+    {
+        p
+    }
+}
+
 /// 解析随包 Node 的绝对路径：优先显式的随包路径；开发期回退宿主自身 PATH 定位 node。
 /// 必须在启动前解析为绝对路径：子进程环境已清理（env_clear），
 /// Command 无法再按 PATH 查找裸程序名（AC02A：不要求全局 Node，打包后走随包副本）。
@@ -447,10 +467,12 @@ mod tests {
     use super::*;
 
     fn mock_agent_script() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../packages/agent-host/fixtures/mock_agent.mjs")
-            .canonicalize()
-            .expect("mock_agent.mjs 存在")
+        normalize_path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../packages/agent-host/fixtures/mock_agent.mjs")
+                .canonicalize()
+                .expect("mock_agent.mjs 存在"),
+        )
     }
 
     fn test_cfg(role: SidecarRole) -> SidecarConfig {
