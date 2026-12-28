@@ -109,6 +109,7 @@ describe("真实选择器和显式示例",()=>{
     await screen.findByTestId("file-chip-file-2");
     expect(send).not.toHaveBeenCalled();submit();
     expect(calls("trial_create")[0][1]).toMatchObject({request:{files:["file-1","file-2"],skill_id:"builtin-recon",model_port:null}});
+    await screen.findByTestId("task-receipt");
   });
 });
 
@@ -193,6 +194,10 @@ it("从项目与搜索新建时不会恢复离开项目时失效的技能",async
  const fallback=vi.mocked(invoke).getMockImplementation()!;
  vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>{
    if(cmd==="list_trial_skills")return [skill,{...skill,skill_id:"personal-r",name:"园区对账",project:"园区",source:"personal"}];
+   if(cmd==="match_trial_skills")return {local_only:true,notice:null,candidates:[
+     {...skill,score:100,name_conflict:false},
+     {...skill,skill_id:"personal-r",name:"园区对账",source:"personal",score:12,name_conflict:false}
+   ]};
    if(cmd==="list_trial_projects")return ["园区","小区"].map(name=>({name,tasks:0,updated_at:1}));
    if(cmd==="search_trial_jobs")return {hits:[],notice:null,next_offset:null};
    if(cmd==="list_project_library")return {project:args.project,sources:[],hits:[],memories:[],invalidated:0};

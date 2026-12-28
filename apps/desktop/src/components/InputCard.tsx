@@ -1,6 +1,7 @@
-import {useEffect,useLayoutEffect,useRef,useState,type KeyboardEvent} from "react";
-import {inProject,matchTrialSkills,type TrialSkill,type SkillKind} from "../lib/skillRuntime";
-import {blankDraft,byteText,descFor,titleFor,inferKind,type Attachment,type Draft,type OfficeOptions,type TrialApi} from "../lib/trial";
+import {useEffect,useLayoutEffect,useMemo,useRef,useState,type KeyboardEvent} from "react";
+import {inProject,matchTrialSkills,type TrialSkill,type SkillKind,type TrialSkillMatch} from "../lib/skillRuntime";
+import {currentScores,selectSkill,visibleSkills} from "../lib/skillSelection";
+import {blankDraft,byteText,descFor,titleFor,type Attachment,type Draft,type OfficeOptions,type TrialApi} from "../lib/trial";
 import {Icon} from "./Icon";
 
 const examples=[
@@ -51,28 +52,21 @@ export function OfficeFields({kind,options:o,update,page}:{kind?:SkillKind;optio
  </div>;
 }
 
-export function available(skills:TrialSkill[],d:Draft){
- const visible=skills.filter(s=>inProject(s,d.options.project));
- if(d.skill_id)return visible.find(s=>s.skill_id===d.skill_id);
- const kind=inferKind(d.files,d.title);
- return visible.find(s=>s.source==="builtin"&&s.kind===kind)??visible.find(s=>s.kind===kind);
-}
-
-export function nameConflict(skills:TrialSkill[],skill:TrialSkill,project:string){
- return skills.some(s=>inProject(s,project)&&s.skill_id!==skill.skill_id&&s.name===skill.name);
-}
-
 export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error,settings,manage,managed}:Props){
  const composing=useRef(false);
  const [menu,setMenu]=useState<"samples"|"skills"|"options"|null>(null);
  const [params,setParams]=useState(false);
- const [suggested,setSuggested]=useState<string[]>([]);
+ const query=useMemo(()=>({title:d.title,project:d.options.project.trim(),id:d.skill_id,skills}),
+   [d.title,d.options.project,d.skill_id,skills]);
+ const [suggested,setSuggested]=useState<{query:typeof query;result:TrialSkillMatch}>();
  const [loading,setLoading]=useState(false);
- const current=available(skills,d);
+ const match=suggested?.query===query?suggested.result:undefined;
+ const selection=selectSkill(skills,d,match);
+ const current=selection.skill;
  const input=useRef<HTMLTextAreaElement>(null);
  const root=useRef<HTMLDivElement>(null);
- const latest=useRef(d);
- useLayoutEffect(()=>{latest.current=d;},[d]);
+ const latest=useRef({d,skills});
+ useLayoutEffect(()=>{latest.current={d,skills};},[d,skills]);
  useLayoutEffect(()=>{
    const box=root.current?.querySelector<HTMLElement>(".compose-box");
    const panel=box?.querySelector<HTMLElement>(".menu");
@@ -102,13 +96,15 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
    return()=>{document.removeEventListener("pointerdown",outside);document.removeEventListener("keydown",escape);};
  },[]);
  useEffect(()=>{
-   if(!d.title.trim()||d.skill_id){setSuggested([]);return;}
+   if(!query.title.trim()||query.id||busy)return;
    let live=true;
    const timer=setTimeout(()=>{
-     matchTrialSkills(d.title,d.options.project.trim()).then(r=>{if(live)setSuggested(r.candidates.filter(s=>s.score>0).map(s=>s.skill_id));}).catch(()=>{if(live)setSuggested([]);});
+     matchTrialSkills(query.title,query.project)
+       .then(result=>{if(live)setSuggested({query,result});})
+       .catch(()=>{if(live)setSuggested(undefined);});
    },230);
    return()=>{live=false;clearTimeout(timer);};
- },[d.title,d.skill_id,d.options.project]);
+ },[query,busy]);
  const keyDown=(e:KeyboardEvent<HTMLTextAreaElement>)=>{
    if(e.key!=="Enter"||e.shiftKey||e.nativeEvent.isComposing||e.nativeEvent.keyCode===229||composing.current)return;
    e.preventDefault();if(!busy&&!loading)submit();
@@ -119,25 +115,29 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
    setLoading(true);error("");
    try{
      const project=kind==="weekly"?"云栖庭院":"试用样例";
-     const candidates=skills.filter(s=>s.kind===kind&&inProject(s,project));
-     const selected=skills.find(s=>s.skill_id===d.skill_id&&s.kind===kind);
+     const visible=visibleSkills(skills,project);
+     const candidates=visible.filter(s=>s.kind===kind);
+     const chosen=skills.find(s=>s.skill_id===d.skill_id&&s.state==="active");
+     if(d.skill_id&&!chosen)throw Error("所选技能未生效，请重新选择。");
+     const selected=chosen?.kind===kind?chosen:undefined;
      if(selected&&!inProject(selected,project))throw Error("所选技能限定了其他项目，请选择通用技能试用。");
      const skill=selected??candidates.find(s=>s.source==="builtin")??candidates[0];
      if(!skill)throw Error("当前身份没有可用的对应技能。");
-     if(!selected&&(nameConflict(skills,skill,project)||(!candidates.some(s=>s.source==="builtin")&&candidates.length>1))){
+     if(!selected&&(visible.some(s=>s!==skill&&s.name===skill.name)||(skill.source!=="builtin"&&candidates.length>1))){
        throw Error("有多个对应技能，请先在本地技能中选择来源和版本。");
      }
      const files=await api.sample(id);
-     if(!root.current||latest.current!==d)return;
+     if(!root.current||latest.current.d!==d||latest.current.skills!==skills)return;
      const draft=blankDraft();
      draft.files=files;draft.title=titleFor(kind);draft.skill_id=skill.skill_id;draft.useModel=d.useModel;
      draft.options.project=project;
      if(kind==="weekly")Object.assign(draft.options,{project:"云栖庭院",period:"2026 年第 52 周",previous_pct:60,planned_pct:79,next_week:"完成庭院铺装，复核装饰工程质量"});
      change(draft);setMenu(null);setParams(kind==="weekly");input.current?.focus();
-   }catch(e){if(root.current&&latest.current===d){error(String(e));setMenu(null);}}finally{setLoading(false);}
+   }catch(e){if(root.current&&latest.current.d===d&&latest.current.skills===skills){error(String(e));setMenu(null);}}finally{setLoading(false);}
  }
- const score=(s:TrialSkill)=>{const index=suggested.indexOf(s.skill_id);return index<0?Infinity:index;};
- const sorted=skills.filter(s=>inProject(s,d.options.project)).sort((a,b)=>score(a)-score(b));
+ const sorted=visibleSkills(skills,d.options.project);
+ const scores=currentScores(sorted,match);
+ sorted.sort((a,b)=>(scores.get(b.skill_id)?.score??0)-(scores.get(a.skill_id)?.score??0));
  const noTask=!d.title.trim()&&!current&&!d.files.length;
  return <div className="compose" ref={root}>
    <div className="compose-box">
@@ -152,7 +152,10 @@ export function InputCard({draft:d,change,skills,port,pick,busy,api,submit,error
        <button className="icon-btn" title="更多选项" aria-label="更多选项" aria-expanded={menu==="options"} onClick={()=>show("options")}><Icon name="plus" size={20}/></button>
        <button type="button" data-testid="pick-files" disabled={busy||loading} onClick={()=>{setMenu(null);pick();}}><Icon name="projects"/>本机文件</button>
        <span className="bar"/>
-       <button className="tool-skill" onClick={()=>show("skills")} aria-expanded={menu==="skills"}><Icon name="skills"/><span>{current?.name??"本地技能"}</span><Icon name="down" size={13}/></button>
+       <button className="tool-skill" data-testid="task-skill" onClick={()=>show("skills")} aria-expanded={menu==="skills"} title={selection.error}>
+         <Icon name="skills"/><span>{current?.name??selection.displayName??"本地技能"}</span>
+         {selection.needsMatch&&<small>待匹配</small>}{selection.error&&<small>请选择</small>}<Icon name="down" size={13}/>
+       </button>
        <div className="grow"/>
        {port!==null&&!managed&&<button className={"model-option"+(d.useModel?" selected":"")} onClick={()=>change({...d,useModel:!d.useModel})} aria-pressed={d.useModel} title="只发送文件类型数量，人工核对后再调用数字复核"><Icon name="model" size={16}/>本机模型</button>}
        <button type="button" className="send" aria-label="提交任务" title="提交任务 · Enter" data-testid="send-task" disabled={noTask||busy||loading} onClick={submit}><Icon name="send" size={20}/></button>

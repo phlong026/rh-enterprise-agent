@@ -2,7 +2,7 @@ import {useState,useEffect,useLayoutEffect,useCallback,useMemo,useRef} from "rea
 import {listen} from "@tauri-apps/api/event";
 import Sidebar,{type ViewId} from "./components/Sidebar";
 import {Icon} from "./components/Icon";
-import {available,nameConflict} from "./components/InputCard";
+import {selectSkill} from "./lib/skillSelection";
 import TodayBoard from "./components/TodayBoard";
 import HomeView,{PaperWaves} from "./views/HomeView";
 import SkillsView from "./views/SkillsView";
@@ -12,7 +12,7 @@ import ScheduleView from "./views/ScheduleView";
 import PreviewView from "./views/PreviewView";
 import SettingsView from "./views/SettingsView";
 import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type Header,type Identity,type Job} from "./lib/trial";
-import {inProject,listTrialSkills,type TrialSkill} from "./lib/skillRuntime";
+import {inProject,listTrialSkills,matchTrialSkills,type TrialSkill} from "./lib/skillRuntime";
 
 const modelKey="rh-trial-loopback-port";
 function getPort(){
@@ -42,6 +42,8 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  const scroll=useRef<HTMLElement>(null);
  const positions=useRef<Partial<Record<ViewId,number>>>({});
  const draftRef=useRef(draft),viewRef=useRef(view);
+ const catalog=useRef(skills);
+ useLayoutEffect(()=>{catalog.current=skills;},[skills]);
  const change=(d:Draft)=>{draftRef.current=d;setDraft(d);setMessage("");};
  const active=useMemo(()=>skills.filter(s=>s.state==="active"),[skills]);
  const loadSkills=useCallback(async()=>{
@@ -123,21 +125,30 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  async function submit(){
    if(single.current)return;
    const d=draftRef.current;
-   const skill=available(active,d);
+   const n=navigation.current;
+   let choice=selectSkill(skills,d);
+   if(choice.needsMatch){
+     single.current=true;setSubmitBusy(true);setMessage("");
+     const valid=()=>live.current&&n===navigation.current&&d===draftRef.current;
+     try{
+       const match=await matchTrialSkills(d.title,d.options.project.trim());
+       if(!valid())return;
+       if(catalog.current!==skills){setMessage("技能列表已更新，请重新确认后提交。");return;}
+       choice=selectSkill(skills,d,match);
+     }catch(e){if(valid())setMessage(String(e));return;}
+     finally{single.current=false;if(live.current)setSubmitBusy(false);}
+   }
+   if(choice.error){setMessage(choice.error);return;}
+   const skill=choice.skill;
    const title=d.title.trim()||titleFor(skill?.kind)||(d.files.length?"整理所选材料":"");
    if(!title)return;
-   if(d.skill_id&&!skill){setMessage("所选技能未生效或不适用于当前项目，请重新选择。");return;}
-   if(!d.skill_id&&skill&&nameConflict(active,skill,d.options.project)){
-     setMessage("有同名技能，请在技能菜单中明确选择来源与版本。");return;
-   }
    if(d.files.some(f=>f.expires_at<=Date.now())){setMessage("材料选择已过期，请移除后重新选择。");return;}
    if(d.useModel&&!port){setMessage("请在设置中指定本机模型端口。");return;}
    if(d.files.length&&!skill&&!d.useModel&&d.files.some(f=>f.name.toLowerCase().endsWith(".pdf"))){
      setMessage("PDF 当前只保留文件信息，无法从中提取办公内容。请使用表格、普通文档或现场图片。");return;
    }
-   const n=navigation.current;
    const id=newId();
-   const payload={...d,title,skill_id:d.skill_id||(d.useModel?"":skill?.skill_id??"")};
+   const payload={...d,title,skill_id:skill?.skill_id??""};
    setSubmitBusy(true);single.current=true;setMessage("");
    const timer=setTimeout(()=>{if(live.current)void refresh();},500);
    try{
@@ -178,7 +189,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
      </header>
      {error&&<div className="global-error" role="alert"><span>{error}</span><button aria-label="关闭提示" onClick={()=>setError("")}><Icon name="close" size={15}/></button></div>}
      <main ref={scroll} data-testid="main-scroll">
-       {view==="home"&&<HomeView api={api} draft={draft} change={change} skills={active} pick={pick} busy={submitBusy} port={port} submit={submit} recent={recent}
+       {view==="home"&&<HomeView api={api} draft={draft} change={change} skills={skills} pick={pick} busy={submitBusy} port={port} submit={submit} recent={recent}
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
