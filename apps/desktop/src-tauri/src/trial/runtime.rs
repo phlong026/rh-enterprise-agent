@@ -162,6 +162,38 @@ impl Runtime {
         Ok(names.iter().map(|name| self.samples.join(name)).collect())
     }
 
+    pub(super) fn sample_skill(&self, kind: &str) -> Result<Vec<u8>, String> {
+        let (folder, expected): (&str, &[u8]) = match kind {
+            "weekly" => (
+                "weekly-v1",
+                include_bytes!("../../../../../samples/trial-skills/weekly-v1/SKILL.md"),
+            ),
+            "recon" => (
+                "recon",
+                include_bytes!("../../../../../samples/trial-skills/recon/SKILL.md"),
+            ),
+            "minutes" => (
+                "minutes",
+                include_bytes!("../../../../../samples/trial-skills/minutes/SKILL.md"),
+            ),
+            _ => return Err("示例技能不存在".into()),
+        };
+        let source = self
+            .samples
+            .join("trial-skills")
+            .join(folder)
+            .join("SKILL.md");
+        let meta = source.symlink_metadata().map_err(|_| MISSING)?;
+        if !meta.is_file() || meta.len() != expected.len() as u64 {
+            return Err(MISSING.into());
+        }
+        let bytes = std::fs::read(source).map_err(|_| MISSING)?;
+        if bytes != expected {
+            return Err(MISSING.into());
+        }
+        Ok(bytes)
+    }
+
     fn call(
         &self,
         root: &Path,

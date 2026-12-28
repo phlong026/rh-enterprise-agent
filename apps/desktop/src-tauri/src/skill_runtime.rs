@@ -780,9 +780,14 @@ mod tests {
     }
 }
 
-/// 仅由隔离的安装自检使用，实际重走预检、写入、激活和回执检查。
+#[cfg(test)]
 pub(crate) fn smoke_personal(root: &Path) -> Result<ResolvedSkill, String> {
     let bytes = include_bytes!("../../../../samples/trial-skills/weekly-v1/SKILL.md");
+    smoke_import(root, bytes)
+}
+
+/// 仅由隔离的安装自检使用，实际重走预检、写入、激活和回执检查。
+pub(crate) fn smoke_import(root: &Path, bytes: &[u8]) -> Result<ResolvedSkill, String> {
     let item = inspect(root, "SKILL.md", bytes)?.item;
     install(root, "SKILL.md", bytes, &item.skill.digest)?;
     activate(root, &item.skill.skill_id, &item.skill.digest, false)?;

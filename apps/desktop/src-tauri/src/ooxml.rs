@@ -370,6 +370,10 @@ struct Photo {
     bytes: Vec<u8>,
 }
 
+pub(crate) fn valid_photo(filename: &str, data: &[u8]) -> bool {
+    Photo::read(filename, data).is_some()
+}
+
 impl Photo {
     fn read(filename: &str, data: &[u8]) -> Option<Self> {
         let ext = filename.rsplit_once('.')?.1.to_ascii_lowercase();

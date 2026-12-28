@@ -72,7 +72,7 @@ pub fn build(
     }
 }
 
-fn extension(name: &str) -> String {
+pub(crate) fn extension(name: &str) -> String {
     name.rsplit_once('.')
         .map(|(_, ext)| ext.to_ascii_lowercase())
         .unwrap_or_default()
@@ -82,7 +82,7 @@ fn valid_char(ch: char) -> bool {
     (!ch.is_control() || matches!(ch, '\t' | '\n' | '\r')) && !matches!(ch, '\u{fffe}' | '\u{ffff}')
 }
 
-fn utf8<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
+pub(crate) fn utf8<'a>(name: &str, bytes: &'a [u8]) -> Result<&'a str, String> {
     let s = std::str::from_utf8(bytes)
         .map_err(|_| format!("{name} 请保存为 UTF-8 编码"))?
         .trim_start_matches('\u{feff}');

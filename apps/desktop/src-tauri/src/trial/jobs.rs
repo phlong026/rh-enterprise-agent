@@ -21,6 +21,7 @@ use std::{
 };
 #[cfg(test)]
 mod tests;
+mod workflow;
 
 const STALE: &str = "任务版本已更新，请重新打开后核对";
 const INVALID: &str = "任务未找到或记录不完整";
@@ -103,12 +104,16 @@ pub struct Job {
     pub receipt: Option<Publication>,
     pub inference: Option<Inference>,
     pub approved_fields: Option<Value>,
+    #[serde(default)]
+    pub batch: Option<workflow::Batch>,
 }
 #[derive(Serialize, Deserialize, Clone)]
 pub(super) struct Record {
     job: Job,
     pub(super) sources: Vec<Source>,
     request_hash: String,
+    #[serde(default)]
+    denied_inputs: Vec<String>,
 }
 impl Record {
     fn check(&self, generation: u64) -> Result<(), String> {
@@ -229,6 +234,19 @@ fn persist(
         )
         .map_err(|_| DB)?;
     }
+    if matches!(
+        event,
+        "batch.acknowledged" | "model.intent" | "model.result" | "model.query"
+    ) {
+        // 只更新当前版本的复核状态，同版成果字节和摘要必须仍与草稿归档一致。
+        let changed = tx.execute(
+            "UPDATE meta SET value=?1 WHERE key=?2 AND EXISTS(SELECT 1 FROM office_drafts WHERE task_id=?3 AND revision=?4 AND sha256=?5)",
+            params![encoded(&record.job)?,format!("draft.{}.{}",h.id,h.revision),h.id,h.revision,record.job.sha256]
+        ).map_err(|_|DB)?;
+        if changed != 1 {
+            return Err(INVALID.into());
+        }
+    }
     if let Some(p) = &record.job.receipt {
         if event == "publish.intent" {
             tx.execute("INSERT INTO recovery_intents(request_id,tenant,subject,task_id,action,payload_digest,target_path,status,created_at,updated_at) VALUES(?1,'local','default',?2,'publish',?3,?4,'pending',?5,?5)",
@@ -243,6 +261,7 @@ fn persist(
     }
     let fact = json!({"label":description,"sha256":record.job.sha256,
         "skill":record.job.skill.as_ref().map(|s|&s.digest),
+        "batch":record.job.batch.as_ref().map(|b|(&b.digest,b.completed.last(),&b.rejected,b.confirmed)),
         "inference":record.job.inference.as_ref().map(|i|(&i.request_id,&i.status,i.cost_cents)),
         "publication":record.job.receipt.as_ref().map(|p|(&p.request_id,&p.receipt_id))});
     tx.execute(
@@ -322,6 +341,7 @@ fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> R
         job,
         sources,
         request_hash,
+        denied_inputs: Vec::new(),
     };
     run(
         root,
@@ -410,6 +430,7 @@ fn run(
     job.error.clear();
     job.approved_fields = None;
     job.inference = None;
+    job.batch = None;
     if r.sources.is_empty() || (job.skill.is_none() && port.is_none()) {
         persist(
             store,
@@ -436,6 +457,9 @@ fn run(
     let cancelled = || !current(store, root, scope, &id, expected_generation);
     let result = (|| {
         let mut expected = String::new();
+        if r.job.skill.is_some() && r.denied_inputs.contains(&workflow::input_key(r)?) {
+            return Err("相同技能和材料的批次已拒绝。请更正材料后再试，未请求模型".into());
+        }
         if let Some(port) = port {
             if super::is_managed(root) {
                 return Err("受管任务请手动选择获准技能，生成后可使用企业模型复核".to_owned());
@@ -469,7 +493,6 @@ fn run(
             ));
         }
         let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
-        session::check_tool(root, "validate_office_result")?;
         r.job.head.skill_name = skill.name.clone();
         r.step(format!(
             "已载入 {} v{}，核对技能包及生效回执",
@@ -502,30 +525,13 @@ fn run(
             options.page_notes[0] = skill.note.clone();
         }
         r.job.options = options;
-        if cancelled() {
-            return Err(STALE.into());
-        }
-        let bytes = r
-            .sources
-            .iter()
-            .map(|s| Ok((s.info.name.clone(), s.read()?)))
-            .collect::<Result<Vec<_>, String>>()?;
-        r.step(format!("已核对 {} 份原件的内容摘要", bytes.len()));
-        let draft = office::build(&skill.kind, &bytes, &r.job.options)?;
-        if !expected.is_empty() && draft.extension != expected {
-            return Err(UNSAFE.into());
-        }
-        if cancelled() {
-            return Err(STALE.into());
-        }
-        let verified = rt.verify(root, &skill.kind, &draft)?;
-        if draft.can_finalize && !verified {
-            return Err(UNSAFE.into());
-        }
-        skill_runtime::resolve_pinned(root, &skill)?;
-        if verified {
-            r.step("独立办公进程已复核数值或行动编号");
-        }
+        let (draft, verified) =
+            workflow::execute_checked(root, scope, rt, store, r, &expected, |_| {
+                if session::scope(root)? != scope {
+                    return Err(STALE.into());
+                }
+                Ok(())
+            })?;
         if !skill.note.is_empty() {
             r.job.warnings.push(format!("技能提醒 · {}", skill.note));
         }
@@ -539,6 +545,9 @@ fn run(
         Ok(draft.bytes)
     })();
     session::with_current(root, scope, || {
+        if let Some(stopped) = find(store, &id)?.filter(|x| x.job.head.status == "cancelled") {
+            return Ok(stopped.job);
+        }
         match result {
             Ok(bytes) => {
                 let step = if r.job.can_finalize {
@@ -565,25 +574,36 @@ fn run(
 }
 
 fn cancel(root: &Path, id: &str, generation: u64) -> Result<Job, String> {
+    let scope = session::scope(root)?;
     let store = open(root)?;
-    let mut record = load(&store, id)?;
-    record.check(generation)?;
-    if record.locked() {
-        return Err(LOCKED.into());
-    }
-    if matches!(record.job.head.status.as_str(), "done" | "cancelled") {
-        return Err("该任务已结束".into());
-    }
-    record.job.can_finalize = false;
-    persist(
-        &store,
-        &mut record,
-        "cancelled",
-        "task.cancelled",
-        "已取消，保留只读历史",
-        None,
-    )?;
-    Ok(record.job)
+    session::with_current(root, &scope, || {
+        let mut record = load(&store, id)?;
+        // 同一批次的读步骤会连续产生新回执，允许用本轮已显示的处理进度停止。
+        let same_run =
+            record.job.head.status == "preparing"
+                && record.job.batch.as_ref().is_some_and(|b| {
+                    (b.started..=record.job.head.generation).contains(&generation)
+                });
+        if !same_run {
+            record.check(generation)?;
+        }
+        if record.locked() {
+            return Err(LOCKED.into());
+        }
+        if matches!(record.job.head.status.as_str(), "done" | "cancelled") {
+            return Err("该任务已结束".into());
+        }
+        record.job.can_finalize = false;
+        persist(
+            &store,
+            &mut record,
+            "cancelled",
+            "task.cancelled",
+            "已取消，保留只读历史",
+            None,
+        )?;
+        Ok(record.job)
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -634,6 +654,9 @@ fn prepare(
     let r = load(&store, id)?;
     review(&r, expected_generation, digest)?;
     let job = &r.job;
+    if workflow::pending(job) {
+        return Err("请先逐项确认当前草稿的技能检查项".into());
+    }
     files::check_target(&path, &job.extension)?;
     skill_runtime::resolve_pinned(root, job.skill.as_ref().ok_or(UNSAFE)?)?;
     let policy = super::managed_skill_policy(root)?.map(|p| p.revocation_seq);
@@ -678,6 +701,9 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
     let store = open(root)?;
     let mut r = load(&store, &ticket.task_id)?;
     review(&r, ticket.generation, &ticket.sha256)?;
+    if workflow::pending(&r.job) {
+        return Err(UNSAFE.into());
+    }
     if sha256_hex(encoded(&r)?.as_bytes()) != ticket.binding {
         return Err(STALE.into());
     }
@@ -943,7 +969,6 @@ pub(super) fn smoke_business(
     rt: &Runtime,
     port: Option<u16>,
 ) -> Result<Value, String> {
-    let personal = skill_runtime::smoke_personal(root)?;
     let mut outcomes = Vec::new();
     for (id, kind, ext) in [
         ("A", "recon", "xlsx"),
@@ -964,13 +989,8 @@ pub(super) fn smoke_business(
             options.next_week = "完成庭院铺装并核对工程量".into();
         }
         let task_id = random_token("check")?;
-        let skill_id = if kind == "weekly" {
-            personal.skill_id.clone()
-        } else if port.is_some() {
-            String::new()
-        } else {
-            format!("builtin-{kind}")
-        };
+        let personal = skill_runtime::smoke_import(root, &rt.sample_skill(kind)?)?;
+        let skill_id = personal.skill_id.clone();
         let mut j = create(
             root,
             rt,
@@ -989,13 +1009,27 @@ pub(super) fn smoke_business(
         }
         let p = &j.preview;
         let verified = match kind {
-            "recon" => p["net_difference_cents"] == -8000,
+            "recon" => {
+                p["net_difference_cents"] == -8000
+                    && j.batch
+                        .as_ref()
+                        .is_some_and(|b| b.checklist.len() == 2 && b.completed.len() == 7)
+            }
             "weekly" => {
                 p["pages"][0]["title"] == personal.title
+                    && p["pages"][4]["title"] == "现场复核"
+                    && j.batch
+                        .as_ref()
+                        .is_some_and(|b| b.checklist.len() == 2 && b.completed.len() == 8)
                     && p["metrics"]["actual_pct"] == 74
                     && p["metrics"]["vs_planned_pp"] == -5
             }
-            "minutes" => p["actions"].as_array().is_some_and(|rows| rows.len() == 2),
+            "minutes" => {
+                p["actions"].as_array().is_some_and(|rows| rows.len() == 2)
+                    && j.batch
+                        .as_ref()
+                        .is_some_and(|b| b.checklist.len() == 2 && b.completed.len() == 5)
+            }
             _ => false,
         };
         if !verified {
@@ -1010,6 +1044,9 @@ pub(super) fn smoke_business(
             {
                 return Err(format!("样例 {id} 未完成模型复核"));
             }
+        }
+        if workflow::pending(&j) {
+            j = workflow::acknowledge(root, &task_id, j.head.generation)?;
         }
         let file = format!("荣赫试用-{id}.{ext}");
         let ticket = prepare(
@@ -1026,7 +1063,7 @@ pub(super) fn smoke_business(
         let proof = check_publication(root, &task_id)?;
         let skill = proof.skill.ok_or(INVALID)?;
         let report = json!({"file":file,"kind":kind,"skill_id":skill.skill_id,"version":skill.version,"skill_digest":skill.digest,
-            "sha256":proof.sha256,"receipt":proof.receipt.ok_or(INVALID)?.receipt_id,"model":proof.inference,"verified":true});
+            "sha256":proof.sha256,"receipt":proof.receipt.ok_or(INVALID)?.receipt_id,"model":proof.inference,"batch":proof.batch,"verified":true});
         #[cfg(test)]
         println!("TRIAL_SMOKE {report}");
         outcomes.push(report);
@@ -1252,20 +1289,27 @@ pub async fn trial_action(
     action: String,
 ) -> Result<Job, String> {
     command(app, scope, move |root, _| {
-        load(&open(root)?, &id)?.check(generation)?;
-        match action.as_str() {
-            "cancel" => cancel(root, &id, generation),
-            "check_model" => query_or_stop(root, &id, generation),
-            "check_output" => check_publication(root, &id),
-            "reveal" => {
-                let j = check_publication(root, &id)?;
-                files::reveal(Path::new(&j.receipt.as_ref().ok_or(INVALID)?.target))?;
-                Ok(j)
-            }
-            _ => Err("未知任务操作".into()),
-        }
+        act(root, &id, generation, &action)
     })
     .await
+}
+
+fn act(root: &Path, id: &str, generation: u64, action: &str) -> Result<Job, String> {
+    if action == "cancel" {
+        return cancel(root, id, generation);
+    }
+    load(&open(root)?, id)?.check(generation)?;
+    match action {
+        "acknowledge" => workflow::acknowledge(root, id, generation),
+        "check_model" => query_or_stop(root, id, generation),
+        "check_output" => check_publication(root, id),
+        "reveal" => {
+            let j = check_publication(root, id)?;
+            files::reveal(Path::new(&j.receipt.as_ref().ok_or(INVALID)?.target))?;
+            Ok(j)
+        }
+        _ => Err("未知任务操作".into()),
+    }
 }
 
 #[tauri::command]

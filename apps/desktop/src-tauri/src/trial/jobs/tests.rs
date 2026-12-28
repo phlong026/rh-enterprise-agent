@@ -213,6 +213,17 @@ fn offline_business_to_receipt() {
     let (_dir, root, rt) = demo();
     let report = smoke_business(&root, &rt, None).unwrap();
     assert_eq!(report["artifacts"].as_array().unwrap().len(), 3);
+    for (row, count) in report["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([7, 8, 5])
+    {
+        assert!(row["skill_id"].as_str().unwrap().starts_with("personal-"));
+        assert_eq!(row["batch"]["completed"].as_array().unwrap().len(), count);
+        assert_eq!(row["batch"]["confirmed"], true);
+        assert_eq!(row["batch"]["checklist"].as_array().unwrap().len(), 2);
+    }
 }
 
 #[test]
@@ -368,5 +379,190 @@ fn after_interruption_recover_receipt_only_for_bound_target() {
     assert_eq!(
         std::fs::read_dir(root.join("artifacts")).unwrap().count(),
         1
+    );
+}
+
+#[test]
+fn ac20b_personal_workflow_checks_entire_batch_before_draft_and_requires_review() {
+    let (_dir, root, rt) = demo();
+    let skill = skill_runtime::smoke_personal(&root).unwrap();
+    let mut request = req("weekly");
+    request.skill_id = skill.skill_id;
+    request.options = weekly_options();
+    // 表格符合要求但缺少一张必需照片。整批预审必须拒绝，不能先完成前面的动作。
+    let mut inputs = sample(&rt, "C");
+    inputs.pop();
+    let failed = create(&root, &rt, request, inputs).unwrap();
+    let id = &failed.head.id;
+    assert_eq!(failed.head.status, "failed");
+    assert_eq!(failed.head.revision, 0);
+    let stored = open(&root).unwrap();
+    let log = serde_json::to_value(&load(&stored, id).unwrap().job).unwrap();
+    assert_eq!(log["batch"]["completed"], json!([]));
+    assert!(log["batch"]["rejected"].as_str().unwrap().contains("照片"));
+    let retry = revise(
+        &root,
+        &rt,
+        id,
+        failed.head.generation,
+        "",
+        weekly_options(),
+        None,
+        Some(1),
+    )
+    .unwrap();
+    assert!(retry.error.contains("已拒绝"), "{}", retry.error);
+    assert_eq!(
+        stored
+            .conn
+            .query_row("SELECT count(*) FROM office_drafts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let current = revise(
+        &root,
+        &rt,
+        id,
+        retry.head.generation,
+        "",
+        weekly_options(),
+        Some(sample(&rt, "C")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(current.head.status, "review", "{}", current.error);
+    assert_eq!(current.preview["pages"][4]["title"], "现场复核");
+    let data = serde_json::to_value(&current).unwrap();
+    let batch = &data["batch"];
+    assert_eq!(batch["confirmed"], false);
+    assert_eq!(batch["checklist"].as_array().unwrap().len(), 2);
+    assert!(batch["checklist"][0].as_str().unwrap().contains('5'));
+    assert_eq!(batch["completed"].as_array().unwrap().len(), 8);
+    assert_eq!(batch["actions"].as_array().unwrap().len(), 8);
+    let dest = root.join("artifacts/确认周报.pptx");
+    assert!(
+        prepare(
+            &root,
+            id,
+            current.head.generation,
+            &current.sha256,
+            dest.clone()
+        )
+        .is_err()
+    );
+    assert!(!dest.exists());
+    assert_eq!(
+        std::fs::read_dir(root.join("artifacts")).unwrap().count(),
+        0
+    );
+}
+
+#[test]
+fn ac20a_cancel_after_real_read_preserves_checkpoint_and_stops_before_build() {
+    let (_dir, root, rt) = demo();
+    let store = open(&root).unwrap();
+    let request = req("minutes");
+    let skill = skill_runtime::resolve(&root, &request.skill_id).unwrap();
+    let mut job = Job::default();
+    job.head.id = request.id;
+    job.head.title = request.title;
+    job.head.created_at = now();
+    job.skill = Some(skill);
+    let sources = sample(&rt, "D");
+    job.head.files = sources.iter().map(|s| s.info.clone()).collect();
+    let mut r = Record {
+        job,
+        sources,
+        request_hash: "isolated".into(),
+        denied_inputs: vec![],
+    };
+    persist(&store, &mut r, "preparing", "draft.started", "开始", None).unwrap();
+    let first = r.job.head.generation;
+    let id = r.job.head.id.clone();
+    let result = workflow::execute_checked(&root, "local", &rt, &store, &mut r, "", |completed| {
+        if completed == 1 {
+            let stopped = act(&root, &id, first, "cancel")?;
+            assert_eq!(stopped.head.status, "cancelled");
+        }
+        Ok(())
+    });
+    assert!(result.is_err());
+    drop(store);
+    let store = open(&root).unwrap();
+    let job = load(&store, &id).unwrap().job;
+    assert_eq!(job.head.status, "cancelled");
+    let b = serde_json::to_value(&job).unwrap();
+    assert_eq!(b["batch"]["completed"].as_array().unwrap().len(), 1);
+    assert!(
+        b["batch"]["completed"][0]["label"]
+            .as_str()
+            .unwrap()
+            .contains("原件")
+    );
+    assert_eq!(
+        b["batch"]["completed"][0]["receipt"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        store
+            .conn
+            .query_row("SELECT count(*) FROM office_drafts", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert!(act(&root, &id, first, "cancel").is_err());
+    assert!(store.list_events(&id).unwrap().len() >= 4);
+}
+
+#[test]
+fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
+    let (_dir, root, rt) = demo();
+    let mut request = req("weekly");
+    request.skill_id = skill_runtime::smoke_personal(&root).unwrap().skill_id;
+    request.options = weekly_options();
+    let v1 = create(&root, &rt, request, sample(&rt, "C")).unwrap();
+    let id = &v1.head.id;
+    let checked = workflow::acknowledge(&root, id, v1.head.generation).unwrap();
+    assert!(!workflow::pending(&checked));
+    assert!(workflow::acknowledge(&root, id, checked.head.generation).is_err());
+    let save = prepare(
+        &root,
+        id,
+        checked.head.generation,
+        &checked.sha256,
+        root.join("artifacts/旧版.pptx"),
+    )
+    .unwrap();
+    let mut next = checked.options.clone();
+    next.page_titles[4] = "现场负责人意见".into();
+    let v2 = revise(
+        &root,
+        &rt,
+        id,
+        checked.head.generation,
+        "",
+        next,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(v2.preview["pages"][4]["title"], "现场负责人意见");
+    assert!(workflow::pending(&v2));
+    assert_eq!(v2.head.revision, 2);
+    assert!(confirm(&root, &save.id).is_err());
+    assert!(workflow::acknowledge(&root, id, v1.head.generation).is_err());
+    let old = snapshot(&open(&root).unwrap(), id, 1).unwrap();
+    assert!(!workflow::pending(&old));
+    assert!(old.batch.as_ref().unwrap().confirmed);
+    assert!(!old.can_finalize);
+    assert_eq!(old.sha256, v1.sha256);
+    assert_ne!(
+        old.batch.as_ref().unwrap().digest,
+        v2.batch.as_ref().unwrap().digest
     );
 }
