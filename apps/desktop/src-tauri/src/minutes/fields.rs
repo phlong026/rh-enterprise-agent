@@ -29,12 +29,47 @@ enum Field {
     Due,
 }
 
+// 这些更正本身已点明时间，即使新期限只写“下周”或尚未给出，也不再沿用原日期。
+fn rescheduled(part: &str) -> bool {
+    let change = part.trim_start_matches(['已', '现', '又']);
+    if ["延期", "顺延", "推迟", "延后"]
+        .iter()
+        .any(|word| change.starts_with(word))
+    {
+        return true;
+    }
+    // “提前到场”“场地改至二楼”不涉及已确认的期限。
+    contains_any(
+        part,
+        &[
+            "延期",
+            "顺延",
+            "推迟",
+            "延后",
+            "延至",
+            "提前至",
+            "提前到",
+            "改至",
+            "改到",
+            "调整至",
+            "调整到",
+            "调整为",
+            "更正为",
+            "改为",
+        ],
+    ) && (contains_any(part, DEADLINE_LABELS)
+        || dates_in(part).next().is_some()
+        || contains_any(part, &["下周", "本周", "下月", "月底", "明天", "后天"]))
+}
+
 fn referenced_field(part: &str) -> Option<Field> {
     if contains_any(part, &["责任人", "负责", "人选", "改由"]) {
         Some(Field::Owner)
     } else if contains_any(part, DEADLINE_LABELS)
-        || contains_any(part, &["日期", "时间", "日前"])
-        || dates_in(part).next().is_some()
+        || rescheduled(part)
+        // “若某日获批”中的日期属于前置条件，不能打断条件对下一分句的限定。
+        || (!conditional(part)
+            && (contains_any(part, &["日期", "时间", "日前"]) || dates_in(part).next().is_some()))
     {
         Some(Field::Due)
     } else {
@@ -78,8 +113,11 @@ fn qualified(text: &str, field: Field) -> bool {
     for part in clauses(text) {
         let target = referenced_field(part);
         let condition = conditional(part);
-        if target == Some(field) && (condition || conditional_prefix)
-            || target.or(previous) == Some(field) && (uncertain(part) || part.starts_with('或'))
+        if target == Some(field)
+            && (condition || conditional_prefix || field == Field::Due && rescheduled(part))
+            || !condition
+                && target.or(previous) == Some(field)
+                && (uncertain(part) || part.starts_with('或'))
         {
             return true;
         }

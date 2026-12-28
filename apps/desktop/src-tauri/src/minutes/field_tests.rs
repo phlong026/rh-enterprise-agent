@@ -51,6 +51,8 @@ fn docx_input_keeps_confirmed_fields_independent_of_adjacent_alternatives() {
       <w:p><w:r><w:t>行动项：由小</w:t></w:r><w:r><w:t>林负责，2026年12月29日前完成。</w:t></w:r></w:p>
       <w:p><w:r><w:t>行动项：由张三负责，尚未</w:t></w:r><w:r><w:t>确认，截止：2026-12-29。</w:t></w:r></w:p>
       <w:p><w:r><w:t>行动项：由小林负责，截止：2026-12-29，待领导确认。</w:t></w:r></w:p>
+      <w:p><w:r><w:t>行动项：由小林负责，截止：2026-12-29，延</w:t></w:r><w:r><w:t>期至2027-01-08。</w:t></w:r></w:p>
+      <w:p><w:r><w:t>行动项：若2026年12月29日获</w:t></w:r><w:r><w:t>批，由小林负责。</w:t></w:r></w:p>
     </w:body></w:document>"#.as_bytes()).unwrap();
     let bytes = zip.finish().unwrap().into_inner();
     let source = ooxml::docx_paragraphs(&bytes).unwrap().join("\n");
@@ -75,10 +77,116 @@ fn docx_input_keeps_confirmed_fields_independent_of_adjacent_alternatives() {
                 "2026-12-29",
             ),
             ("由小林负责，截止：2026-12-29，待领导确认", "小林", "待补"),
+            (
+                "由小林负责，截止：2026-12-29，延期至2027-01-08",
+                "小林",
+                "待补",
+            ),
+            ("若2026年12月29日获批，由小林负责", "待补", "待补"),
         ],
     );
     assert!(draft.warnings.iter().any(|w| w == "第 1 条行动日期待补"));
     assert!(draft.warnings.iter().any(|w| w == "第 2 条行动责任人待补"));
+    assert!(draft.warnings.iter().any(|w| w == "第 6 条行动日期待补"));
+    assert!(
+        draft
+            .warnings
+            .iter()
+            .any(|w| w == "第 7 条行动责任人和日期待补")
+    );
+}
+
+#[test]
+fn corrected_dates_do_not_preserve_an_obsolete_deadline_or_erase_an_owner() {
+    for correction in [
+        "延期至2027-01-08",
+        "推迟到2027年1月8日",
+        "提前至2026-12-24",
+        "改至2027-01-08",
+        "更正为2027-01-08",
+        "调整为2027-01-08",
+        "顺延至下周",
+        "改到下周五",
+        "调整为下周五",
+        "已延期",
+    ] {
+        for quote in [
+            format!("由小林负责，截止：2026-12-29，{correction}"),
+            format!("截止：2026-12-29，由小林负责，{correction}"),
+        ] {
+            assert_document(&format!("行动项：{quote}。"), &[(&quote, "小林", "待补")]);
+        }
+    }
+}
+
+#[test]
+fn dated_conditions_gate_only_the_dependent_field() {
+    for (quote, owner, due) in [
+        ("若2026年12月29日获批，由小林负责", "待补", "待补"),
+        ("若2026年12月29日前获批，由小林负责", "待补", "待补"),
+        (
+            "截止：2027-01-08，若2026-12-29获批，由小林负责",
+            "待补",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，若2026年12月29日获批，截止：2027-01-08",
+            "小林",
+            "待补",
+        ),
+        (
+            "由小林负责，2026-12-29已获批，截止：2027-01-08",
+            "小林",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，截止：2027-01-08，请提前准备材料",
+            "小林",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，截止：2027-01-08，请提前到场",
+            "小林",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，截止：2027-01-08，材料已提前到货",
+            "小林",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，截止：2027-01-08，场地改至二楼",
+            "小林",
+            "2027-01-08",
+        ),
+        (
+            "由小林负责，截止：2027-01-08，无需延期",
+            "小林",
+            "2027-01-08",
+        ),
+    ] {
+        assert_document(&format!("行动项：{quote}。"), &[(quote, owner, due)]);
+    }
+}
+
+#[test]
+fn verification_rejects_an_overridden_date_and_a_conditional_assignment() {
+    let source = "行动项：由小林负责，截止：2026-12-29，延期至2027-01-08。\n行动项：若2026年12月29日获批，由小林负责。";
+    let (mut doc, _) = from_notes("", source).unwrap();
+    doc.actions[0].due = Some("2026-12-29".into());
+    doc.actions[1].owner = Some("小林".into());
+    let issues = verify_minutes(&doc, source);
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.action_index == 1 && issue.field == "due")
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue.action_index == 2 && issue.field == "owner")
+    );
+    assert!(!can_finalize_minutes(&doc, source));
 }
 
 #[test]
@@ -164,6 +272,11 @@ fn explicit_field_references_override_adjacency_for_corrections() {
         ),
         ("由张三负责，截止日期尚未确定", "张三", "待补"),
         ("截止：2026-12-29，责任人待领导确认", "待补", "2026-12-29"),
+        (
+            "由小林负责，截止：2026-12-29，责任人改为待定",
+            "待补",
+            "2026-12-29",
+        ),
         ("由小林负责，若获批，截止：2026-12-29", "小林", "待补"),
         (
             "由小林负责，需确认材料，截止：2026-12-29",
