@@ -8,6 +8,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const load = file => readFileSync(new URL(file, import.meta.url), "utf8");
+test("安装包校验行可直接在 Mac 和 Windows 复核",()=>{
+  const script=load("Build-Trial.ps1");
+  assert.ok(script.includes("GetFileName($output) + [char]10"));
+  assert.ok(!script.includes("[Environment]::NewLine"));
+});
 test("WinPS 5.1 source is BOM encoded, bootstraps are ASCII and never change execution policy",()=>{
   for(const file of ["Install.cmd","Install-Trial.ps1","Uninstall-Trial.ps1","Trial-Common.ps1","Test-Trial.ps1","Test-Shortcut.ps1","Build-Trial.ps1"]){
     const source=load(file);

@@ -15,6 +15,11 @@ test("只打包运行时、许可、固定脚本与试用样例，不复制工�
  assert.ok(result.files["samples/trial-skills/weekly-v2.zip"]);
  assert.ok(result.files.LICENSE);
  assert.ok(result.files["agent-host.mjs"]);
+ for(const name of Object.keys(result.files)){
+   if(name==="agent-host.mjs"||name.startsWith("samples/")&&[".md",".csv",".txt"].some(ext=>name.endsWith(ext))){
+     assert.ok(!(await readFile(join(path,name))).includes(13),name+" 在不同平台必须保留相同的 LF 字节");
+   }
+ }
  assert.ok(!Object.keys(result.files).some(f=>f.includes("..")||f.includes(".sqlite")||f.includes(".env")||f.startsWith("/")));
  assert.equal((JSON.parse(await readFile(join(path,"manifest.json"),"utf8"))).node_sha256,result.node_sha256);
  await writeFile(join(path,"keep.txt"),"用户文件");

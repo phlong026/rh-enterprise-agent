@@ -79,7 +79,7 @@ try {
     [IO.File]::Move($stage,$output)
     $check = [IO.File]::Open($output + '.sha256',[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
     try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes($sha + '  ' + [IO.Path]::GetFileName($output) + [Environment]::NewLine)
+        $bytes = [Text.Encoding]::UTF8.GetBytes($sha + '  ' + [IO.Path]::GetFileName($output) + [char]10)
         $check.Write($bytes,0,$bytes.Length)
     } finally { $check.Dispose() }
     Write-Host ('已构建 Windows x64 安装包 ' + $output)

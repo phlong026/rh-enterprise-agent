@@ -1,0 +1,7 @@
+# 随包业务样例、技能及工具脚本按内容摘要识别，保留跨平台一致的字节。
+/samples/**/*.csv text eol=lf
+/samples/**/*.txt text eol=lf
+/samples/**/*.md text eol=lf
+/samples/**/*.png binary
+/samples/**/*.zip binary
+/packages/agent-host/agent-host.mjs text eol=lf
