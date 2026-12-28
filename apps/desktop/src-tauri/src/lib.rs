@@ -23,6 +23,7 @@ mod store;
 mod table;
 mod task_state;
 mod upgrade;
+mod weekly;
 
 use serde::Serialize;
 use tauri::Manager;
