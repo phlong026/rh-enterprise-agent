@@ -10,7 +10,7 @@ import "./SkillsView.css";
 import SkillBodyReader from "./SkillsViewBody";
 
 type Props = {
-  onUse?: (skillId: string) => void;
+  onUse?: (skill: TrialSkill) => boolean | void;
   onChange?: (rows: TrialSkill[]) => void;
   managed?: boolean;
   scope?: string;
@@ -166,7 +166,7 @@ function SkillCard({ versions, scope, busy, onUse, onReview, mutate }: CardProps
       <span>{sourceNames[row.source]} · v{row.version}</span>
       <span data-testid={"state-" + id} className={"skill-state is-" + row.state}>{stateNames[row.state]}</span>
       {row.state === "active" && onUse && <button disabled={busy} className="skill-link" data-testid={"use-" + id}
-        onClick={() => onUse(id)}>选用</button>}
+        onClick={() => onUse(row)}>选用</button>}
       {row.state === "active" && <button data-testid={"toggle-" + id} disabled={busy || row.mandatory}
         title={row.mandatory ? "企业强制技能不可停用，请联系管理员" : undefined}
         onClick={() => mutate(() => disableTrialSkill(row), "技能已停用，原装载回执已撤销")}>停用</button>}
@@ -436,7 +436,7 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
     </section>}
     <ul data-testid="skill-list" className="skill-grid">
       {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy || loading} scope={folderScope}
-        onUse={onUse} onReview={setReview} mutate={mutate} />)}
+        onUse={onUse && ((row) => { if (onUse(row) === false) setRefresh(n => n + 1); })} onReview={setReview} mutate={mutate} />)}
       {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
         ? "当前分组没有匹配的技能" : isolated ? "没有与介质授权匹配的企业技能，请联系管理员核对。" : tab === "personal"
           ? managed ? "还没有个人技能。可从本地导入技能包。"

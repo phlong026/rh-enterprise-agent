@@ -55,3 +55,46 @@ fn ac14a_new_receipt_requires_fresh_choice_but_reuses_unconsumed_selection() {
     assert_eq!(send(input.clone()).unwrap().sha256, job.sha256);
     assert!(files::take("local", &input.files).is_err());
 }
+
+#[test]
+fn ac14b_revise_rechecks_replacement_before_claiming_fresh_files() {
+    let (_tmp, root, rt) = demo();
+    let old = skill_runtime::smoke_personal(&root).unwrap();
+    let mut text = req("weekly");
+    text.skill_id.clear();
+    let initial = create(&root, &rt, text, vec![]).unwrap();
+    assert_eq!(initial.head.status, "awaiting");
+    let files = files::issue(&root, "local", rt.sample_files("C").unwrap())
+        .unwrap()
+        .into_iter()
+        .map(|p| p.id)
+        .collect::<Vec<_>>();
+    let mut data = json!({
+        "id":initial.head.id,"generation":initial.head.generation,
+        "skill_id":old.skill_id, "files":files, "options":weekly_options(),
+        "model_port":null
+    });
+    let submit = |v: Value| revise_request(&root, &rt, serde_json::from_value(v).unwrap());
+    let next =
+        skill_runtime::lifecycle::upgrade_weekly(&root, &rt.sample_skill("weekly-v2").unwrap());
+    for (pin, digest) in [
+        (Value::Null, Value::Null),
+        (json!(old.activation_id), json!(old.digest)),
+        (json!(next.activation_id), json!(old.digest)),
+        (json!(old.activation_id), json!(next.digest)),
+    ] {
+        data["skill_pin"] = pin;
+        data["skill_digest"] = digest;
+        assert!(submit(data.clone()).unwrap_err().contains("重新选择"));
+        let saved = load(&open(&root).unwrap(), &initial.head.id).unwrap();
+        assert_eq!(saved.job.head.generation, initial.head.generation);
+        assert!(saved.sources.is_empty() && saved.job.skill.is_none());
+    }
+    data["skill_pin"] = json!(next.activation_id);
+    data["skill_digest"] = json!(next.digest);
+    let updated = submit(data).unwrap();
+    assert_eq!(updated.head.status, "review");
+    assert_eq!(updated.skill.as_ref(), Some(&next));
+    assert_eq!(updated.head.files.len(), 3);
+    assert!(files::take("local", &files).is_err());
+}

@@ -4,6 +4,7 @@ import TaskProgress,{activeProgress,displayPhase} from "../components/TaskProgre
 import {Attachments,OfficeFields} from "../components/InputCard";
 import {blankDraft,blankOptions,byteText,combined,descFor,pickFiles,phases,timeText,type Attachment,type Draft,type Job,type Ticket,type TrialApi} from "../lib/trial";
 import {inProject,type TrialSkill} from "../lib/skillRuntime";
+import {selectSkill as verifyChoice,withSkill} from "../lib/skillSelection";
 import OfficePreview from "./OfficePreview";
 import RevisionDiff from "./RevisionDiff";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
@@ -81,12 +82,14 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
  const active=skills.find(s=>s.skill_id===j.skill?.skill_id);
  const pinnedProject=j.skill?.project??(active?.digest===j.skill?.digest?active?.project:undefined);
  const usingOriginal=!!j.skill&&draft.skill_id===j.skill.skill_id;
- const current=usingOriginal?j.skill:skills.find(s=>s.skill_id===draft.skill_id);
+ const replacement=!usingOriginal&&draft.skill_id?verifyChoice(skills,draft):undefined;
+ const current=usingOriginal?j.skill:replacement?.skill;
  function selectSkill(skill_id:string){
     const project=draft.options.project;
     // 旧模板填入的标题、备注和复核目标不可当成新技能的用户输入。
     const options=!j.skill?draft.options:{...(skill_id===j.skill.skill_id?j.options:blankOptions()),project};
-    setDraft({...draft,skill_id,options});
+    const next=withSkill({...draft,options},skills.find(s=>s.skill_id===skill_id&&s.skill_id!==j.skill?.skill_id));
+    setDraft({...next,skill_id});
  }
  const review=j.inference;
  const pending=review?.status==="pending"||review?.status==="needs_review";
@@ -275,11 +278,12 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
    {!old&&edit&&canRevise&&<section className="paper edit-block">
       <h2>{j.sha256?"修改并生成新版本":"补充任务材料"}</h2>
       <label className="stack">使用技能
-      <select value={draft.skill_id} onChange={e=>selectSkill(e.target.value)}>
+      <select value={replacement?.error?"":draft.skill_id} onChange={e=>selectSkill(e.target.value)}>
         <option value="">请选择已生效的技能</option>
         {j.skill&&(!pinnedProject||pinnedProject===draft.options.project.trim())&&<option value={j.skill.skill_id}>{j.skill.name} · 本任务 v{j.skill.version}</option>}
         {skills.filter(s=>s.skill_id!==j.skill?.skill_id&&inProject(s,draft.options.project)).map(s=><option key={s.skill_id} value={s.skill_id}>{s.name} · {s.source==="personal"?"个人":s.source==="enterprise"?"企业":"内置"} v{s.version}</option>)}
       </select></label>
+      {replacement?.error&&<p className="warning" role="alert">{replacement.error}</p>}
       {usingOriginal&&active&&active.version!==j.skill?.version&&<p className="small-hint">本次修改沿用 v{j.skill?.version}，新任务使用 v{active.version}。</p>}
       {j.skill&&<p className="small-hint">切换技能会重置本次编辑的参数，保留项目和材料。</p>}
       <p>{descFor(current?.kind)}</p>
@@ -288,10 +292,10 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
        {h.files.length>0&&<span className="small-hint">{draft.files.length?"本次所选将整组替换原材料":"未重新选择时沿用以上原件"}</span>}</div>
       <OfficeFields kind={current?.kind} page={page} options={draft.options} update={options=>{
         const project=usingOriginal?pinnedProject:current?.project;
-        setDraft({...draft,options,skill_id:project&&project!==options.project.trim()?"":draft.skill_id});
+        setDraft(project&&project!==options.project.trim()?withSkill({...draft,options},undefined):{...draft,options});
       }}/>
       <div className="row end">{j.sha256&&<button className="soft-btn" onClick={showOriginal} disabled={!!busy}>放弃修改</button>}
-       <button className="dark-btn" disabled={!!busy||!draft.skill_id||(!draft.files.length&&!h.files.length)} onClick={()=>run(generating,()=>api.revise(h,draft,port),"revise")}>{j.sha256?"生成新版本":"生成草稿"}</button></div>
+       <button className="dark-btn" disabled={!!busy||!current||(!draft.files.length&&!h.files.length)} onClick={()=>run(generating,()=>api.revise(h,draft,port),"revise")}>{j.sha256?"生成新版本":"生成草稿"}</button></div>
    </section>}
    {!old&&(!edit||pending)&&(j.approved_fields||review)&&<section className="model-review paper">
      <h2><Icon name="model"/>{managed?"企业模型复核":"本机模型复核"}</h2>

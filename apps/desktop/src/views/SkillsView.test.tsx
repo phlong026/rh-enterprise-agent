@@ -135,7 +135,7 @@ it("显式选用生效版本，固定与停用绑定 ID 和当前摘要", async 
   const change = vi.fn();
   render(<SkillsView onUse={use} onChange={change} />);
   fireEvent.click(await screen.findByTestId("use-builtin-weekly"));
-  expect(use).toHaveBeenCalledWith("builtin-weekly");
+  expect(use).toHaveBeenCalledWith(active);
   fireEvent.click(screen.getByTestId("pin-builtin-weekly"));
   await waitFor(() => expect(call).toHaveBeenCalledWith("pin_trial_skill", { skillId: "builtin-weekly", pinned: true }));
   await waitFor(() => expect(change).toHaveBeenCalledWith(catalog));
@@ -338,7 +338,7 @@ it("我的技能按需展开五个随包样例，仅在手动确认、申请生�
   expect(call).toHaveBeenCalledWith("activate_trial_skill", { skillId: personal.skill_id, digest: "d2", rollback: false });
   expect(onUse).not.toHaveBeenCalled();
   fireEvent.click(use);
-  expect(onUse).toHaveBeenCalledWith("personal-work");
+  expect(onUse).toHaveBeenCalledWith(expect.objectContaining({skill_id:"personal-work",state:"active"}));
 });
 
 it("升级 ZIP 要先比对版本，取消、重复及缺少依赖均不写入", async () => {
@@ -496,7 +496,7 @@ it("隔离介质只接受本次获准的企业包摘要，申请生效后不向�
   expect(call).toHaveBeenCalledWith("activate_trial_skill", { skillId: mandatory.skill_id, digest: mandatory.digest, rollback: false });
   expect(onUse).not.toHaveBeenCalled();
   fireEvent.click(await screen.findByTestId("use-s-minutes"));
-  expect(onUse).toHaveBeenCalledWith("s-minutes");
+  expect(onUse).toHaveBeenCalledWith(mandatory);
 });
 
 it("隔离会话变化时清空版本确认，上一会话的技能回执不能更新当前技能清单", async () => {

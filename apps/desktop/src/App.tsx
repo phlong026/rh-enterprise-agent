@@ -264,6 +264,18 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
       }
    }finally{if(!released)release();}
  }
+ function useCard(shown:TrialSkill){
+    const project=shown.project||draftRef.current.options.project;
+    const d=draftRef.current;
+    const choice=selectSkill(active,withSkill({...d,options:{...d.options,project}},shown));
+    if(!choice.skill){
+       setError(choice.error||"该技能已变化，请重新选择来源和版本。");
+       void loadSkills();
+       return false;
+    }
+    onNew(project,shown.skill_id);
+    return true;
+ }
  function onNew(project:string,skillId?:string,preference?:FormatPreference){
     const d=draftRef.current;
     const keep=active.some(s=>s.skill_id===d.skill_id&&inProject(s,project));
@@ -298,7 +310,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView scope={scope} onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
+       {view==="skills"&&<SkillsView scope={scope} onUse={useCard} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
        {view==="timers"&&<ScheduleView managed={!!identity} scope={scope} offline={!!identity?.offline}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}

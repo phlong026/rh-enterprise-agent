@@ -66,7 +66,7 @@ export function trial(scope:string) {
       return row.project===p.project&&row.applied_skill===skillId;
     },
     create:(id:string,d:Draft,port:number|null)=>call<Job>("trial_create",{request:{id,title:d.title.trim(),skill_id:d.skill_id,skill_pin:d.skill_pin,skill_digest:d.skill_digest,preference:d.preference,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
-    revise:(h:Header,d:Draft,port:number|null)=>call<Job>("trial_revise",{request:{id:h.id,generation:h.generation,skill_id:d.skill_id,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
+    revise:(h:Header,d:Draft,port:number|null)=>call<Job>("trial_revise",{request:{id:h.id,generation:h.generation,skill_id:d.skill_id,skill_pin:d.skill_pin,skill_digest:d.skill_digest,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
     photos:(j:Job)=>call<string[]>("trial_photos",{id:j.head.id,revision:j.head.revision,sha:j.sha256}),
     action:(h:Header,action:"check_output"|"reveal"|"cancel"|"check_model"|"acknowledge")=>call<Job>("trial_action",{id:h.id,generation:h.generation,action}),
     review:(j:Job,port:number|null)=>call<Job>("trial_model",{id:j.head.id,generation:j.head.generation,sha:j.sha256,port}),

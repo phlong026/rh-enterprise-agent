@@ -367,3 +367,24 @@ it("AC07B 已收取的任务返回异常时，仅在仍查看这笔任务时提�
   expect(screen.queryByRole("alert")).toBeNull();
   expect(draft.value).toBe("我在编辑另一条");
 });
+
+it("AC14B 列表仍显示旧技能时，重新聚焦后选用不会带入相同编号的新回执",async()=>{
+ const base=vi.mocked(invoke).getMockImplementation()!;
+ let current={...skill,files:[],activation_id:"first",digest:"first-body",pinned:false};
+ vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>
+   cmd==="list_trial_skills"?[current]:base(cmd,args)) as typeof invoke);
+ await openHome();
+ fireEvent.click(screen.getByTestId("nav-skills"));
+ const select=await screen.findByTestId("use-builtin-recon");
+ const before=calls("list_trial_skills").length;
+ current={...current,activation_id:"re-enabled"};
+ await act(async()=>{fireEvent.focus(window);});
+ expect(calls("list_trial_skills").length).toBeGreaterThan(before);
+ fireEvent.click(select);
+ expect(screen.getByRole("alert").textContent).toContain("重新选择");
+ expect(screen.queryByTestId("task-input")).toBeNull();
+ expect(calls("trial_create")).toHaveLength(0);
+ await waitFor(()=>expect(calls("list_trial_skills").length).toBeGreaterThan(before+1));
+ fireEvent.click(await screen.findByTestId("use-builtin-recon"));
+ expect(await screen.findByTestId("task-input")).toBeTruthy();
+});

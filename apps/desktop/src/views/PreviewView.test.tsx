@@ -609,3 +609,30 @@ it("V2-14 预览失败后恢复时，不沿用故障前未提交的勾选",()=>{
  expect(firstItem().checked).toBe(false);
  expect(approval().disabled).toBe(true);
 });
+
+it.each([{version:"2.0.0"},{digest:"changed"},{activation_id:"reactivated"}])("AC14B 修订改选另一技能后目录变化 %o，须重选才提交新凭据",async changes=>{
+ const job={...j,head:{...j.head,files:[{name:"例会.txt",size:50,sha256:"input"}]}};
+ const first={...j.skill!,skill_id:"other-skill",state:"active",source:"personal"} as import("../lib/skillRuntime").TrialSkill;
+ const next={...first,...changes};
+ vi.mocked(invoke).mockClear().mockResolvedValueOnce(job);
+ const api=trial("local");
+ const node=(s:typeof first)=><PreviewView api={api} job={job} skills={[s]} update={vi.fn()} port={null} managed={false} refresh={vi.fn()} onSettings={vi.fn()}/>;
+ const view=render(node(first));
+ fireEvent.click(screen.getByRole("button",{name:"修改草稿"}));
+ const selector=screen.getByLabelText(/使用技能/) as HTMLSelectElement;
+ fireEvent.change(selector,{target:{value:first.skill_id}});
+ const submit=screen.getByRole("button",{name:"生成新版本"}) as HTMLButtonElement;
+ expect(submit.disabled).toBe(false);
+ view.rerender(node(next));
+ expect(submit.disabled).toBe(true);
+ expect(selector.value).toBe("");
+ expect(screen.getByText(/请重新选择技能/)).toBeTruthy();
+ fireEvent.click(submit);
+ expect(invoke).not.toHaveBeenCalled();
+ fireEvent.change(selector,{target:{value:next.skill_id}});
+ expect(submit.disabled).toBe(false);
+ await act(async()=>{fireEvent.click(submit);});
+ expect(invoke).toHaveBeenCalledWith("trial_revise",expect.objectContaining({request:expect.objectContaining({
+   skill_id:next.skill_id,skill_pin:next.activation_id,skill_digest:next.digest,
+ })}));
+});

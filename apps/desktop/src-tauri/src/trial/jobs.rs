@@ -421,25 +421,15 @@ fn create_new(
     job.head.id = request.id;
     job.head.title = request.title.trim().to_owned();
     job.head.created_at = now();
-    const CHANGED: &str = "技能内容或生效回执已变化，请重新选择技能。";
     let bound = request.skill_pin.is_some() || request.skill_digest.is_some();
     if !request.skill_id.is_empty() {
         let skill = skill_runtime::resolve(root, &request.skill_id)?;
         if prepared.is_none() || bound {
-            let pin = if skill.activation_id.is_empty() {
-                &skill.digest
-            } else {
-                &skill.activation_id
-            };
-            if request.skill_pin.as_ref() != Some(pin)
-                || request.skill_digest.as_ref() != Some(&skill.digest)
-            {
-                return Err(CHANGED.into());
-            }
+            verify_selection(&skill, &request.skill_pin, &request.skill_digest)?;
         }
         job.skill = Some(skill);
     } else if bound {
-        return Err(CHANGED.into());
+        return Err(SELECTION_CHANGED.into());
     }
     if let Some(choice) = &request.preference {
         const RESELECT: &str = "项目或偏好已变化，请重新选择技能。";
@@ -476,22 +466,30 @@ fn create_new(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn revise(
-    root: &Path,
-    rt: &Runtime,
-    id: &str,
-    generation: u64,
-    skill_id: &str,
-    options: OfficeOptions,
-    inputs: Option<Vec<Source>>,
-    port: Option<u16>,
-) -> Result<Job, String> {
-    check_options(&options)?;
+const SELECTION_CHANGED: &str = "技能内容或生效回执已变化，请重新选择技能。";
+
+fn verify_selection(
+    skill: &ResolvedSkill,
+    pin: &Option<String>,
+    digest: &Option<String>,
+) -> Result<(), String> {
+    let activation = if skill.activation_id.is_empty() {
+        &skill.digest
+    } else {
+        &skill.activation_id
+    };
+    if pin.as_ref() != Some(activation) || digest.as_ref() != Some(&skill.digest) {
+        return Err(SELECTION_CHANGED.into());
+    }
+    Ok(())
+}
+
+fn revise_request(root: &Path, rt: &Runtime, request: RevisionRequest) -> Result<Job, String> {
+    check_options(&request.options)?;
     let scope = session::scope(root)?;
     let store = open(root)?;
-    let mut record = load(&store, id)?;
-    record.check(generation)?;
+    let mut record = load(&store, &request.id)?;
+    record.check(request.generation)?;
     if record.locked() {
         return Err(LOCKED.into());
     }
@@ -504,17 +502,24 @@ fn revise(
     if record.job.head.revision >= LIMIT as u32 {
         return Err("草稿版本已达上限，请新建任务".into());
     }
-    if !skill_id.is_empty() {
-        // 编辑器会再次传入当前技能 ID。只有主动改选其他技能才绑定新的生效回执。
-        record.job.skill = Some(match record.job.skill.as_ref() {
-            Some(previous) if previous.skill_id == skill_id => {
-                skill_runtime::resolve_pinned(root, previous)?
-            }
-            _ => skill_runtime::resolve(root, skill_id)?,
-        });
-    }
-    if let Some(sources) = inputs {
-        record.sources = sources;
+    let bound = request.skill_pin.is_some() || request.skill_digest.is_some();
+    if !request.skill_id.is_empty() {
+        // 沿用原任务时复核历史回执。只有改选时才使用目录里的当前生效版。
+        let original = record
+            .job
+            .skill
+            .as_ref()
+            .filter(|s| s.skill_id == request.skill_id);
+        let skill = match original {
+            Some(s) => skill_runtime::resolve_pinned(root, s)?,
+            None => skill_runtime::resolve(root, &request.skill_id)?,
+        };
+        if original.is_none() || bound {
+            verify_selection(&skill, &request.skill_pin, &request.skill_digest)?;
+        }
+        record.job.skill = Some(skill);
+    } else if bound {
+        return Err(SELECTION_CHANGED.into());
     }
     session::require_task(
         root,
@@ -523,9 +528,20 @@ fn revise(
             .skill
             .as_ref()
             .map_or("", |s| s.skill_id.as_str()),
-        port,
+        request.model_port,
     )?;
-    run(root, &scope, rt, &store, &mut record, options, port)
+    if !request.files.is_empty() {
+        record.sources = files::take(&scope, &request.files)?;
+    }
+    run(
+        root,
+        &scope,
+        rt,
+        &store,
+        &mut record,
+        request.options,
+        request.model_port,
+    )
 }
 
 fn current(store: &Store, root: &Path, scope: &str, id: &str, generation: u64) -> bool {
@@ -1427,6 +1443,8 @@ pub struct RevisionRequest {
     id: String,
     generation: u64,
     skill_id: String,
+    skill_pin: Option<String>,
+    skill_digest: Option<String>,
     files: Vec<String>,
     options: OfficeOptions,
     model_port: Option<u16>,
@@ -1440,22 +1458,7 @@ pub async fn trial_revise(
 ) -> Result<Job, String> {
     command(app, scope, move |root, app| {
         let rt = Runtime::from_app(app)?;
-        load(&open(root)?, &request.id)?.check(request.generation)?;
-        let inputs = if request.files.is_empty() {
-            None
-        } else {
-            Some(files::take(&session::scope(root)?, &request.files)?)
-        };
-        revise(
-            root,
-            &rt,
-            &request.id,
-            request.generation,
-            &request.skill_id,
-            request.options,
-            inputs,
-            request.model_port,
-        )
+        revise_request(root, &rt, request)
     })
     .await
 }

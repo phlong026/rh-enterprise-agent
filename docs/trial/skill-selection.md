@@ -25,12 +25,14 @@
 
 桌面调用 `trial_create` 时，选定了技能的请求须同时带上 `skill_pin`（当前生效回执，若为空则用摘要）和 `skill_digest`（原件摘要）。宿主核对后才消耗文件选择。自动分配且尚未选定技能时不传这两个字段。旧任务继续使用已存的技能快照，重放同一请求不会再次生成。
 
+从技能卡片选用时，以卡片显示的版本、摘要及生效回执为准。它们与当前目录不一致时会刷新目录，需再次选用。改稿的 `trial_revise` 若选择其他技能或在待补任务上首次选择技能，也必须传入相同的两项凭据。目录变化会暂停生成并保留未提交的材料。沿用原任务技能时，宿主仍检查任务原来绑定的生效版，不会自动切换到新版本。
+
 在已有依赖的开发环境中，从仓库根目录运行以下检查。
 
 ```sh
 cd apps/desktop
 ./node_modules/.bin/tsc --noEmit
-./node_modules/.bin/vitest run src/lib/skillSelection.test.ts src/components/InputCard.test.tsx src/App.test.tsx
+./node_modules/.bin/vitest run src/lib/skillSelection.test.ts src/components/InputCard.test.tsx src/App.test.tsx src/views/PreviewView.test.tsx src/views/SkillsView.test.tsx
 ```
 
 前端自动化用例使用合成目录和模拟的宿主回执，检查提交时的技能编号、内容摘要、生效回执、模型端口和拦截行为。它们不调用真实模型，不读员工文件，也不覆盖安装包和真实岗位验收。

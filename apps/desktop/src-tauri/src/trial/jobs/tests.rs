@@ -637,3 +637,53 @@ mod preview;
 mod progress;
 mod project;
 mod selection;
+
+#[allow(clippy::too_many_arguments)]
+fn revise(
+    root: &Path,
+    rt: &Runtime,
+    id: &str,
+    generation: u64,
+    skill_id: &str,
+    options: OfficeOptions,
+    inputs: Option<Vec<Source>>,
+    model_port: Option<u16>,
+) -> Result<Job, String> {
+    let original = load(&open(root)?, id)?.job.skill;
+    let selected = if skill_id.is_empty() || original.is_some_and(|s| s.skill_id == skill_id) {
+        None
+    } else {
+        Some(skill_runtime::resolve(root, skill_id)?)
+    };
+    let files = match inputs {
+        None => vec![],
+        Some(items) => files::issue(
+            root,
+            &session::scope(root)?,
+            items.into_iter().map(|s| s.path).collect(),
+        )?
+        .into_iter()
+        .map(|f| f.id)
+        .collect(),
+    };
+    revise_request(
+        root,
+        rt,
+        RevisionRequest {
+            id: id.into(),
+            generation,
+            skill_id: skill_id.into(),
+            skill_pin: selected.as_ref().map(|s| {
+                if s.activation_id.is_empty() {
+                    s.digest.clone()
+                } else {
+                    s.activation_id.clone()
+                }
+            }),
+            skill_digest: selected.map(|s| s.digest),
+            files,
+            options,
+            model_port,
+        },
+    )
+}
