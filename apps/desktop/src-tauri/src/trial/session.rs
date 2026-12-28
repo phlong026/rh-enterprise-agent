@@ -35,6 +35,40 @@ mod tests {
     }
 
     #[test]
+    fn confidential_model_matches_signed_role_sequence_and_private_endpoint() {
+        let (private, public) = crate::crypto::generate_ed25519_keypair();
+        let policy = |ids: &[&str]| {
+            let sig = crate::crypto::ed25519_sign_hex(
+                &private,
+                format!("rh-model-policy-v1|工程|9|{}", ids.join(",")).as_bytes(),
+            );
+            json!({"role":"工程","revocation_seq":9,"allowed_models":ids,"signature":sig})
+        };
+        let one = policy(&["local-llama"]);
+        assert_eq!(
+            private_model(&public, "工程", 9, one.clone()).unwrap(),
+            "local-llama"
+        );
+        assert_eq!(
+            private_model(
+                &public,
+                "工程",
+                9,
+                policy(&["intranet-qwen", "local-llama"])
+            )
+            .unwrap(),
+            "intranet-qwen"
+        );
+        assert!(private_model(&public, "工程", 10, one.clone()).is_err());
+        assert!(private_model(&public, "财务", 9, one.clone()).is_err());
+        assert!(private_model(&public, "工程", 9, policy(&["cloud-approved"])).is_err());
+        assert!(private_model(&public, "工程", 9, policy(&[])).is_err());
+        let mut changed = one;
+        changed["allowed_models"] = json!(["intranet-qwen"]);
+        assert!(private_model(&public, "工程", 9, changed).is_err());
+    }
+
+    #[test]
     fn reject_older_policy_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let (sk, key) = crate::crypto::generate_ed25519_keypair();
@@ -284,15 +318,83 @@ pub fn fetch_skill_packages(root: &Path) -> Result<Vec<Value>, String> {
     Ok(packs)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelPolicy {
+    allowed_models: Vec<String>,
+    role: String,
+    revocation_seq: u64,
+    signature: String,
+}
+
+fn private_model(key: &str, role: &str, seq: u64, value: Value) -> Result<String, String> {
+    use crate::routing::{Endpoint, EndpointKind, TaskClass, route};
+    let policy: ModelPolicy = serde_json::from_value(value).map_err(|_| BIND_ERR)?;
+    if policy.role != role
+        || policy.revocation_seq != seq
+        || policy.allowed_models.len() > 3
+        || policy
+            .allowed_models
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+    {
+        return Err(BIND_ERR.into());
+    }
+    let endpoints = policy
+        .allowed_models
+        .iter()
+        .map(|id| {
+            let kind = match id.as_str() {
+                "local-llama" => EndpointKind::LocalModel,
+                "intranet-qwen" => EndpointKind::IntranetModel,
+                "cloud-approved" => EndpointKind::CloudModel,
+                _ => return Err(BIND_ERR),
+            };
+            Ok(Endpoint {
+                kind,
+                available: true,
+                version: seq.to_string(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let signed = format!(
+        "rh-model-policy-v1|{role}|{seq}|{}",
+        policy.allowed_models.join(",")
+    );
+    crate::crypto::ed25519_verify_hex(key, signed.as_bytes(), &policy.signature)
+        .map_err(|_| BIND_ERR)?;
+    let selected = route(
+        TaskClass::Confidential,
+        Some(EndpointKind::IntranetModel),
+        &endpoints,
+    );
+    match selected.endpoint {
+        Some(EndpointKind::IntranetModel) => Ok("intranet-qwen".to_owned()),
+        Some(EndpointKind::LocalModel) => Ok("local-llama".to_owned()),
+        _ => Err("岗位没有可用的私有模型。未发送汇总，请联系管理员".into()),
+    }
+}
+
+pub(super) fn choose_model(root: &Path) -> Result<String, String> {
+    let s = session_for(root)?;
+    let p = s.policy()?;
+    let names = s.fetch("/v1/model-policy", None)?;
+    if scope(root)? != s.identity.scope {
+        return Err(SESSION_ERR.into());
+    }
+    private_model(&s.key, &p.role, p.revocation_seq, names)
+}
+
 pub(super) fn infer(
     root: &Path,
     id: &str,
+    model: &str,
     fields: &Value,
     cancelled: impl Fn() -> bool,
 ) -> Result<Value, String> {
     let s = session_for(root)?;
     s.policy()?;
-    let body = json!({"request_id":id,"model":"intranet-qwen","confidential":true,"summary_fields":fields});
+    let body = json!({"request_id":id,"model":model,"confidential":true,"summary_fields":fields});
     let result = transport::request(
         s.identity.port,
         "/v1/gateway/infer",

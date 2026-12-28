@@ -77,6 +77,8 @@ pub struct Publication {
 pub struct Inference {
     pub request_id: String,
     pub route: String,
+    #[serde(default)]
+    pub model: String,
     pub status: String,
     pub fields: Value,
     pub output: String,
@@ -786,8 +788,14 @@ fn check_publication(root: &Path, id: &str) -> Result<Job, String> {
 }
 
 fn read_inference(i: &mut Inference, response: &Value) -> Result<(), String> {
+    // 旧版受管回执仅支持首个内网模型，兼容恢复时仍核对这一固定值。
+    let expected = if i.model.is_empty() && i.route == "enterprise" {
+        "intranet-qwen"
+    } else {
+        &i.model
+    };
     if response["request_id"] != i.request_id
-        || response["model"] != "intranet-qwen"
+        || response["model"] != expected
         || response["status"] != "settled"
     {
         return Err(LOCKED.into());
@@ -840,12 +848,15 @@ fn review_model(
     if Some(&fields) != r.job.approved_fields.as_ref() {
         return Err(STALE.into());
     }
-    if port.is_none() && fields["actual_pct"].is_f64() {
-        return Err("企业试用网关暂不接收小数百分比，未进行取整或请求".into());
-    }
+    let selected_model = if port.is_none() {
+        session::choose_model(root)?
+    } else {
+        "default_model".to_owned()
+    };
     let request_id = random_token("review")?;
     let managed = port.is_none();
     r.job.inference = Some(Inference {
+        model: selected_model.clone(),
         route: if managed {
             "enterprise".into()
         } else {
@@ -881,7 +892,7 @@ fn review_model(
             i.cost_cents = Some(0);
         })
     } else {
-        session::infer(root, &request_id, &fields, cancelled)
+        session::infer(root, &request_id, &selected_model, &fields, cancelled)
             .and_then(|data| read_inference(i, &data))
     };
     let step = if let Err(e) = result {

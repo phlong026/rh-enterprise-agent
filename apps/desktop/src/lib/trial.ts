@@ -10,7 +10,7 @@ export type Phase="preparing"|"awaiting"|"failed"|"review"|"publishing"|"done"|"
 export const phases:Record<Phase,string>={preparing:"处理中",awaiting:"待补材料",failed:"未完成",review:"待确认",publishing:"待核对",done:"已完成",cancelled:"已取消"};
 export type Header={id:string;title:string;project:string;status:Phase;skill_name:string;files:FileInfo[];generation:number;revision:number;created_at:number;updated_at:number};
 export type Publication={request_id:string;receipt_id:string;target:string;sha256:string;at:number;revision:number;inputs:string[];skill_digest:string};
-export type Review={request_id:string;route:"enterprise"|"local";status:"settled"|"pending"|"needs_review"|"failed"|"cancelled";fields:Record<string,number>;output:string;error:string;tokens:number|null;cost_cents:number|null;revision:number};
+export type Review={request_id:string;route:"enterprise"|"local";model:string;status:"settled"|"pending"|"needs_review"|"failed"|"cancelled";fields:Record<string,number>;output:string;error:string;tokens:number|null;cost_cents:number|null;revision:number};
 export type Job={
   head:Header;skill:Pick<TrialSkill,"skill_id"|"name"|"kind"|"version"|"digest"|"title"|"note"|"activation_id">|null;
   options:OfficeOptions;preview:unknown;sha256:string;extension:string;warnings:string[];can_finalize:boolean;

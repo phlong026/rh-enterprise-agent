@@ -6,6 +6,10 @@ const j:Job={head:{id:"existing",title:"整理工程例会",project:"云栖庭�
   extension:"docx",skill:{name:"会议纪要",kind:"minutes",skill_id:"builtin-minutes",title:"",note:"",digest:"sha256:abc",activation_id:"a",version:"1.0.0"},options:blankOptions(),
   preview:{title:"工程例会",decisions:["下周进场"],actions:[{index:1,text:"安排丈量",owner:"待补",due:"待补",source_quote:"安排丈量"}]},sha256:"digest",can_finalize:true,steps:[],receipt:null,inference:null,approved_fields:{action_count:1},warnings:[],error:""};
 const grant={id:"once",revision:2,generation:4,sha256:"digest",task_id:"existing",target:"试用.docx",bytes:1202,expires_at:Date.now()+50000};
+it("请求记录标明本次模型路由，供查单核对",()=>{
+ setup({...j,inference:{request_id:"review-one",route:"enterprise",model:"local-llama",revision:2,status:"settled",fields:{action_count:1},tokens:12,output:"核对一项",error:"",cost_cents:100}});
+ expect(screen.getByText("local-llama")).toBeTruthy();
+});
 function setup(job=j){
  const api={...trial("local"),prepare:vi.fn(async()=>grant),confirm:vi.fn(async()=>({...j,head:{...j.head,status:"done" as const},receipt:{receipt_id:"local-proof",target:"试用.docx",sha256:j.sha256,request_id:"once",at:2,revision:2,inputs:[],skill_digest:"abc"}})),job:vi.fn(async()=>({...j,head:{...j.head,revision:1},can_finalize:false,sha256:"old"})),review:vi.fn(async()=>j)};
  const update=vi.fn();

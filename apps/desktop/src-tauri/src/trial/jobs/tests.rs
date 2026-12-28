@@ -241,6 +241,16 @@ fn managed_office_and_ledger() {
         "members",
         json!({"tenant_id":"trial","subject":"staff","device_id":"pc","department":"项目部","role":"工程"}),
     );
+    let route = std::env::var("RH_TEST_ROUTE").unwrap_or_else(|_| "local-llama".to_string());
+    if route == "local-llama" {
+        command(
+            "role",
+            json!({"role":"工程","config":{
+                "allowed_models":["local-llama"],"allowed_skills":["s-weekly","s-minutes"],
+                "allowed_tools":["validate_office_result","inspect_table_header"],"offline_minutes":30
+            }}),
+        );
+    }
     let mut pairing = command("pair", user.clone());
     pairing.as_object_mut().unwrap().remove("expires_at");
     pairing["port"] = json!(port);
@@ -253,13 +263,20 @@ fn managed_office_and_ledger() {
     let mut req = req("weekly");
     req.skill_id = skill.skill_id;
     req.options = weekly_options();
-    let j = create(&root, &rt, req, sample(&rt, "C")).unwrap();
+    let mut sources = sample(&rt, "C");
+    let table = root.join("tmp/带小数的工程进度.csv");
+    std::fs::write(&table, "分项,权重,本期完成率\n放样,25%,37%\n复核,75%,38%").unwrap();
+    sources[0] = Source::open(table).unwrap();
+    let j = create(&root, &rt, req, sources).unwrap();
     assert!(j.can_finalize, "{}", j.error);
+    assert_eq!(j.approved_fields.as_ref().unwrap()["actual_pct"], 37.75);
     let j = review_model(&root, &j.head.id, j.head.generation, &j.sha256, None).unwrap();
     let result = j.inference.as_ref().unwrap();
     assert_eq!(result.status, "settled", "{}", result.error);
     assert!(!result.output.is_empty());
     let ledger = session::query(&root, &result.request_id).unwrap();
+    assert_eq!(ledger["model"], route);
+    assert_eq!(serde_json::to_value(result).unwrap()["model"], route);
     assert_eq!(ledger["cost_cents"], 100);
     assert_eq!(ledger["status"], "settled");
     assert!(review_model(&root, &j.head.id, j.head.generation, &j.sha256, None).is_err());
@@ -280,7 +297,7 @@ fn managed_office_and_ledger() {
     assert_eq!(session::active_root(local.clone()).unwrap(), local);
     assert!(list(&open(&local).unwrap()).unwrap().is_empty());
     println!(
-        "MANAGED_REAL signed={} status={} count=1 trial_points=100 revoked_before_export=true logout_isolated=true",
+        "MANAGED_RECEIPT signed={} status={} route={route} actual_pct=37.75 count=1 trial_points=100 revoked_before_export=true logout_isolated=true",
         skill.digest, result.status
     );
 }

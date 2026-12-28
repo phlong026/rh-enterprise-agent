@@ -22,7 +22,8 @@ try {
   const child=spawn("cargo",["test","--locked","--offline","--manifest-path","apps/desktop/src-tauri/Cargo.toml","--lib",
     "managed_office_and_ledger","--","--ignored","--nocapture"],{
     cwd:new URL("../",import.meta.url),stdio:"inherit",timeout:240000,
-    env:{...process.env,RH_TEST_PORT:String(ctx.server.address().port),RH_TEST_ADMIN:adminToken}
+    env:{...process.env,RH_TEST_PORT:String(ctx.server.address().port),RH_TEST_ADMIN:adminToken,
+      RH_TEST_ROUTE:process.argv.includes("--default-route")?"intranet-qwen":"local-llama"}
   });
   const [status]=await once(child,"exit");
   if (status!==0 || ctx.getUpstreamCalls()!==1) throw Error("企业流程或单次调用核对失败");

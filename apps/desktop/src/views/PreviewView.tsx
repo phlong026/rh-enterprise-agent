@@ -156,7 +156,8 @@ export default function PreviewView({api,job:j,skills,update,port,managed,refres
      {review&&<>
        {review.output&&<p className="advice">{review.output}</p>}{review.error&&<p className="warning">{review.error}</p>}
        <small>{review.status==="settled"?"已结算":pending?"待核对":"未完成"}{review.tokens!==null?" · "+review.tokens+" tokens":""}{review.cost_cents!==null?(managed?" · "+review.cost_cents+" 试用积分":" · 本机执行"):""}</small>
-       <details><summary>请求记录</summary><code>{review.request_id}</code></details>
+       <details><summary>请求记录</summary><div className="facts"><span>请求号</span><code>{review.request_id}</code>
+         <span>模型标识</span><code>{review.model||"旧版本未记录"}</code></div></details>
        {pending&&<button className="soft-btn" onClick={()=>run("正在核对请求",async()=>accept(await api.action(h,"check_model")))} disabled={!!busy}>{managed?"查询原请求":"停止等待本机模型"}</button>}
      </>}
      {approve&&(!review||["failed","cancelled"].includes(review.status))&&<>
