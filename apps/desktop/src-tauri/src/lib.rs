@@ -20,6 +20,7 @@ mod skill_guard;
 mod skill_match;
 mod skillpack;
 mod settings;
+mod signoff;
 mod sheet_review;
 mod sidecar;
 mod skills;
