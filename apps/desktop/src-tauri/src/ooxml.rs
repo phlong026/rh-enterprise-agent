@@ -111,7 +111,7 @@ fn col_letter(idx: usize) -> String {
 
 fn inline_str_cell(ref_id: &str, text: &str) -> String {
     format!(
-        r#"<c r="{ref_id}" t="inlineStr"><is><t>{}</t></is></c>"#,
+        r#"<c r="{ref_id}" t="inlineStr" s="3"><is><t>{}</t></is></c>"#,
         xml_escape(text)
     )
 }
@@ -165,9 +165,13 @@ fn sheet(headers: &[&str], widths: &[u32], rows: &str, end: usize) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>
 <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>
 <sheetFormatPr defaultRowHeight="20"/><cols>{cols}</cols>
 <sheetData><row r="1" ht="27" customHeight="1">{labels}</row>{rows}</sheetData>{filter}
+<printOptions horizontalCentered="1"/>
+<pageMargins left="0.25" right="0.25" top="0.65" bottom="0.65" header="0.2" footer="0.2"/>
+<pageSetup paperSize="9" fitToWidth="1" fitToHeight="0" orientation="landscape"/>
 </worksheet>"#
     )
 }
@@ -177,7 +181,12 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
     let mut details = String::new();
     for (i, g) in result.groups.iter().enumerate() {
         let r = i + 2;
-        details.push_str(&format!(r#"<row r="{r}">"#));
+        let height = if g.reason.as_deref().is_some_and(|v| v.chars().count() > 14) {
+            r#" ht="60" customHeight="1""#
+        } else {
+            ""
+        };
+        details.push_str(&format!(r#"<row r="{r}"{height}>"#));
         for (col, value) in [("A", &g.store), ("B", &g.date), ("C", &g.doc_no)] {
             details.push_str(&inline_str_cell(&format!("{col}{r}"), value));
         }
@@ -233,7 +242,7 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
             "台账行号",
             "说明",
         ],
-        &[23, 16, 22, 22, 22, 22, 15, 26, 26, 64],
+        &[16, 14, 16, 18, 18, 18, 20, 12, 12, 30],
         &details,
         last,
     );
@@ -330,6 +339,11 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
     <sheet name="汇总" sheetId="2" r:id="rId2"/>
     <sheet name="待复核" sheetId="3" r:id="rId3"/>
   </sheets>
+  <definedNames>
+    <definedName name="_xlnm.Print_Titles" localSheetId="0">'收款差异明细'!$1:$1</definedName>
+    <definedName name="_xlnm.Print_Titles" localSheetId="1">'汇总'!$1:$1</definedName>
+    <definedName name="_xlnm.Print_Titles" localSheetId="2">'待复核'!$1:$1</definedName>
+  </definedNames>
 </workbook>"#;
 
     let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -346,7 +360,12 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
   <fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF173D46"/><bgColor indexed="64"/></patternFill></fill></fills>
   <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
-  <cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf><xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
+  <cellXfs count="4">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFill="1" applyFont="1" applyAlignment="1"><alignment vertical="center"/></xf>
+    <xf numFmtId="4" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyAlignment="1"><alignment vertical="center" horizontal="right" indent="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="center" horizontal="left" wrapText="1"/></xf>
+  </cellXfs>
   <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
   <dxfs count="0"/>
 </styleSheet>"#;
@@ -1363,7 +1382,7 @@ pub(crate) fn minutes_with_decisions(
         if is_header {
             line.push_str("<w:trPr><w:tblHeader/></w:trPr>");
         }
-        for (value, width) in values.into_iter().zip([850, 5260, 1600, 2036]) {
+        for (value, width) in values.into_iter().zip([850, 5800, 1360, 1736]) {
             let (color, fill) = if is_header {
                 ("FFFFFF", "173D46")
             } else if value == "待补" {
@@ -1421,7 +1440,7 @@ pub(crate) fn minutes_with_decisions(
         <w:bottom w:val="single" w:sz="4" w:color="B9D0CE"/><w:right w:val="single" w:sz="4" w:color="B9D0CE"/>
         <w:insideH w:val="single" w:sz="4" w:color="B9D0CE"/><w:insideV w:val="single" w:sz="4" w:color="B9D0CE"/>
       </w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="85" w:type="dxa"/><w:left w:w="90" w:type="dxa"/><w:bottom w:w="85" w:type="dxa"/><w:right w:w="90" w:type="dxa"/></w:tblCellMar></w:tblPr>
-      <w:tblGrid><w:gridCol w:w="850"/><w:gridCol w:w="5260"/><w:gridCol w:w="1600"/><w:gridCol w:w="2036"/></w:tblGrid>{rows_xml}
+      <w:tblGrid><w:gridCol w:w="850"/><w:gridCol w:w="5800"/><w:gridCol w:w="1360"/><w:gridCol w:w="1736"/></w:tblGrid>{rows_xml}
     </w:tbl>
     <w:p><w:pPr><w:spacing w:after="100"/></w:pPr></w:p>{sources}
     <w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1250" w:right="1080" w:bottom="1250" w:left="1080" w:header="600" w:footer="600" w:gutter="0"/></w:sectPr>
@@ -1498,7 +1517,7 @@ mod tests {
                     status: GroupStatus::AmountDiff,
                     flow_rows: vec![3],
                     ledger_rows: vec![3],
-                    reason: Some("差异".into()),
+                    reason: Some("同组多行（流水 2 行、台账 1 行），整组待复核，不自动合并".into()),
                 },
             ],
             net_difference_cents: Some(2000),
@@ -1507,6 +1526,29 @@ mod tests {
         };
         let bytes = build_recon_xlsx(&result).unwrap();
         assert!(is_zip_ooxml(&bytes));
+        {
+            let mut zip = ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            for sheet in 1..=3 {
+                let mut xml = String::new();
+                zip.by_name(&format!("xl/worksheets/sheet{sheet}.xml"))
+                    .unwrap()
+                    .read_to_string(&mut xml)
+                    .unwrap();
+                assert!(xml.contains(r#"<pageSetUpPr fitToPage="1"/>"#));
+                assert!(xml.contains(r#"fitToWidth="1" fitToHeight="0" orientation="landscape""#));
+                if sheet == 1 {
+                    assert!(xml.contains(r#"<c r="C3" t="inlineStr" s="3">"#));
+                    assert!(xml.contains(r#"<c r="J3" t="inlineStr" s="3">"#));
+                    assert!(xml.contains(r#"<row r="3" ht="60" customHeight="1">"#));
+                }
+            }
+            let mut book = String::new();
+            zip.by_name("xl/workbook.xml")
+                .unwrap()
+                .read_to_string(&mut book)
+                .unwrap();
+            assert_eq!(book.matches("_xlnm.Print_Titles").count(), 3);
+        }
 
         let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes)).unwrap();
         let range = wb.worksheet_range("收款差异明细").unwrap();
@@ -1581,6 +1623,9 @@ mod tests {
             .unwrap();
         assert!(xml.contains("小林"));
         assert!(xml.contains("待补"));
+        // 会议纪要样本的常见行动项不能只剩一个字换行，表格和单元格须等宽。
+        assert!(xml.contains(r#"<w:gridCol w:w="5800"/>"#));
+        assert_eq!(xml.matches(r#"<w:tcW w:w="5800" "#).count(), 3);
     }
 
     #[test]
