@@ -268,8 +268,8 @@ it.each([
   ["installed","unconfirmed","生效未确认","刷新目录"],
   ["active","scan_unavailable","扫描不可用","重新核验"],
 ])("T12 重复导入 %s / %s 展示宿主核对结果和人工处理路径，不重复写入",async(state,verification,label,hint)=>{
-  const entry={...personal,state};
-  const existing={state,verification};
+  const entry={...personal,state,activation_id:state==="active"?"receipt-id":""};
+  const existing={state,verification,activation_id:entry.activation_id};
   call.mockImplementation(async cmd=>cmd==="inspect_trial_skill_folder"
     ? {item:personal,existing,current_version:"1.0.0",duplicate:true,ticket:null}:[entry]);
   render(<SkillsView onUse={vi.fn()} />);
@@ -297,7 +297,8 @@ it("T16 盘点按各个已存副本分别展示缺件、停用、隔离、待启
     if(cmd!=="inspect_trial_skill")return catalog;
     const number=Number((args as {filename:string}).filename.split(".")[0]);
     const [state,verification]=checks[number];
-    return {item:{...personal,digest:"d"+number},current_version:null,duplicate:true,existing:verification?{state,verification}:undefined};
+    return {item:{...personal,digest:"d"+number},current_version:null,duplicate:true,
+      existing:verification?{state,verification,activation_id:state==="active"?"receipt-id":""}:undefined};
   });
   render(<SkillsView />);
   personalTab();

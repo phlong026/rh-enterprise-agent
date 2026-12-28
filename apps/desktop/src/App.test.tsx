@@ -373,6 +373,95 @@ it("AC07B 已收取的任务返回异常时，仅在仍查看这笔任务时提�
   expect(draft.value).toBe("我在编辑另一条");
 });
 
+describe("T12/T16 本机盘点结果与工作台选择一致",()=>{
+  const original={...skill,skill_id:"personal-accounts",source:"personal",name:"个人收款核验",
+    version:"1.2.0",files:[],activation_id:"loaded-first",digest:"pkg-a",pinned:false,description:"核对流水",license:"合成测试"};
+  const company={...original,skill_id:"s-recon",source:"enterprise",name:"企业对账"};
+  const click=(id:string)=>fireEvent.click(screen.getByTestId(id));
+  let row=original;
+  let checked="copy_invalid";
+  beforeEach(()=>{
+    row={...original};checked="copy_invalid";
+    const base=vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation(async(cmd,args)=>{
+      if(cmd==="list_trial_skills")return [row,company];
+      if(cmd==="inspect_trial_skill")return {item:{...row,state:"installed",activation_id:""},duplicate:true,
+        existing:checked==="legacy"?{state:"active",verification:"verified"}:
+          {state:"active",verification:checked,activation_id:row.activation_id},current_version:null};
+      return base(cmd,args);
+    });
+  });
+  async function personal(){
+    click("nav-skills");
+    click("tab-personal");
+    return await screen.findByTestId("state-personal-accounts");
+  }
+  async function inspect(){
+    fireEvent.change(screen.getByTestId("skill-inventory-files"),{target:{files:[new File(["合成"],"原包.zip")]}});
+    return (await screen.findByTestId("skill-inventory-results")).textContent;
+  }
+  it("离开再返回和窗口重新聚焦都不会把已知副本异常的版本恢复为可选",async()=>{
+    await openHome();await personal();
+    expect(await inspect()).toContain("副本异常");
+    expect(screen.queryByTestId("use-personal-accounts")).toBeNull();
+    click("nav-home");
+    await act(async()=>{fireEvent.focus(window);});
+    expect((await personal()).textContent).toContain("副本异常");
+    expect(screen.queryByTestId("use-personal-accounts")).toBeNull();
+    expect(calls("inspect_trial_skill")).toHaveLength(1);
+    expect(calls("install_trial_skill")).toHaveLength(0);
+    expect(calls("activate_trial_skill")).toHaveLength(0);
+  });
+  it("首页菜单与已填写草稿都拒绝失效个人版本，企业同摘要技能仍可选",async()=>{
+    const input=await openHome();change(input,"整理个人收款核验");
+    await personal();
+    click("use-personal-accounts");
+    expect((await screen.findByTestId("task-skill")).textContent).toContain(row.name);
+    await personal();await inspect();click("nav-home");
+    expect(screen.getByTestId("task-skill").textContent).not.toContain(row.name);
+    click("task-skill");
+    expect(screen.queryByRole("button",{name:/个人收款核验.*个人/})).toBeNull();
+    expect(screen.getByRole("button",{name:/企业对账.*企业/})).toBeTruthy();
+    click("task-skill");submit();
+    expect(await screen.findByText(/请重新选择/)).toBeTruthy();
+    expect(calls("trial_create")).toHaveLength(0);
+    expect((screen.getByTestId("task-input") as HTMLTextAreaElement).value).toBe("整理个人收款核验");
+  });
+  it("单包复核发现回执异常后，文字点名不能悄悄转成同类型的企业技能或普通任务",async()=>{
+    checked="receipt_invalid";
+    await openHome();await personal();
+    fireEvent.change(screen.getByTestId("skill-file"),{target:{files:[new File(["合成"],"原包.zip")]}});
+    expect((await screen.findByTestId("skill-review")).textContent).toContain("回执异常");
+    click("nav-home");change(screen.getByTestId("task-input"),"请用个人收款核验做对账");submit();
+    expect(calls("trial_create")).toHaveLength(0);
+    expect(await screen.findByText(/请重新选择/)).toBeTruthy();
+  });
+  it("缺少生效编号的旧预检结果不能解除已有异常",async()=>{
+    await openHome();await personal();await inspect();click("nav-home");
+    await personal();checked="legacy";
+    expect(await inspect()).toContain("待核对");
+    expect(screen.queryByTestId("use-personal-accounts")).toBeNull();
+    click("nav-home");click("task-skill");
+    expect(screen.queryByRole("button",{name:/个人收款核验.*个人/})).toBeNull();
+  });
+  it.each(["复检通过","更换生效回执","更换版本和摘要"])("只有%s后对应技能可再次选用",async mode=>{
+    await openHome();await personal();await inspect();click("nav-home");
+    if(mode==="复检通过"){
+      expect((await personal()).textContent).toContain("副本异常");
+      checked="verified";
+      expect(await inspect()).toContain("已生效");
+    }else{
+      row=mode==="更换生效回执"?{...row,activation_id:"loaded-again"}:{...row,version:"2.0.0",digest:"pkg-b"};
+      await act(async()=>{fireEvent.focus(window);});
+      await personal();
+    }
+    click("use-personal-accounts");
+    const shown=await screen.findByTestId("task-skill");
+    expect(shown.textContent).toContain(row.name);
+    expect(shown.textContent).toContain(row.version);
+  });
+});
+
 it("AC14B 列表仍显示旧技能时，重新聚焦后选用不会带入相同编号的新回执",async()=>{
  const base=vi.mocked(invoke).getMockImplementation()!;
  let current={...skill,files:[],activation_id:"first",digest:"first-body",pinned:false};

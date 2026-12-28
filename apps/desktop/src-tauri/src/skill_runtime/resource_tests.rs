@@ -410,6 +410,32 @@ fn duplicate_check(root: &Path, bytes: &[u8]) -> Value {
 }
 
 #[test]
+fn t12_duplicate_result_identifies_current_activation_without_exposing_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let bytes = bundle("1.0.0", &template(512, "合成"));
+    let skill = add(root, &bytes);
+    let check = || duplicate_check(root, &bytes)["existing"].clone();
+    assert_eq!(check()["activation_id"], "");
+    activate(root, &skill.skill_id, &skill.digest, false).unwrap();
+    let first = resolve(root, &skill.skill_id).unwrap();
+    assert_eq!(check()["activation_id"], first.activation_id);
+    let save = path(root, &skill);
+    fs::rename(&save, root.join("暂移")).unwrap();
+    let failed = check();
+    assert_eq!(failed["activation_id"], first.activation_id);
+    assert_eq!(failed["verification"], "copy_invalid");
+    fs::rename(root.join("暂移"), &save).unwrap();
+    assert_eq!(check()["verification"], "verified");
+    disable(root, &skill.skill_id, &skill.digest).unwrap();
+    activate(root, &skill.skill_id, &skill.digest, false).unwrap();
+    let second = resolve(root, &skill.skill_id).unwrap();
+    assert_ne!(first.activation_id, second.activation_id);
+    assert_eq!(check()["activation_id"], second.activation_id);
+    assert!(check().get("receipt").is_none());
+}
+
+#[test]
 fn t12_preflight_does_not_initialize_storage_or_recreate_a_missing_skill_root() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();

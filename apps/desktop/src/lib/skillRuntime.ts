@@ -3,7 +3,9 @@ import { invoke } from "@tauri-apps/api/core";
 export type SkillKind = "weekly" | "recon" | "minutes";
 export type SampleSkillKind = SkillKind | "weekly-v2" | "needs-adaptation";
 export type TrialSkillSource = "builtin" | "enterprise" | "personal";
-export type TrialSkillState = "installed" | "pending_activation" | "active" | "standby" | "disabled" | "quarantined";
+type StoredSkillState = "installed" | "pending_activation" | "active" | "standby" | "disabled" | "quarantined";
+// needs_recheck 仅是当前工作台的选用限制，不写回宿主安装状态。
+export type TrialSkillState = StoredSkillState | "needs_recheck";
 
 export type WorkflowStep =
   | { tool: "require_columns"; source: number; columns: string[] }
@@ -66,10 +68,15 @@ export interface SkillInspection {
   current_version: string | null;
   duplicate: boolean;
   existing?: {
-    state: TrialSkillState;
+    state: StoredSkillState;
+    activation_id?: string;
     verification: "verified" | "copy_invalid" | "receipt_invalid" | "scan_unavailable" | "unconfirmed";
   };
 }
+
+// 生效编号来自已存副本。上传原包上的空值不能代替目录中的回执。
+export const skillCopyKey = (scope: string | undefined, row: TrialSkill, activation = row.activation_id) =>
+  JSON.stringify([scope ?? "local", row.source, row.skill_id, row.version, row.digest, activation ?? ""]);
 
 export type FolderInspection = SkillInspection & { ticket: string | null };
 

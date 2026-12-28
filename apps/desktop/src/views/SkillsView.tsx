@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
   inspectTrialSkillFolder, installTrialSkillFolder, openTrialSkillRoot, type FolderInspection,
-  listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, scanHealth, syncEnterpriseSkills,
+  listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, scanHealth, skillCopyKey, syncEnterpriseSkills,
   type ScanHealth, type SkillInspection,
   type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
@@ -12,6 +12,7 @@ import SkillBodyReader from "./SkillsViewBody";
 type Props = {
   onUse?: (skill: TrialSkill) => boolean | void;
   onChange?: (rows: TrialSkill[]) => void;
+  copyWarnings?: [CopyWarnings, Dispatch<SetStateAction<CopyWarnings>>];
   managed?: boolean;
   scope?: string;
   offline?: boolean;
@@ -19,6 +20,7 @@ type Props = {
 };
 type InventoryLine = { filename: string; verdict: string; detail: string };
 type ExistingNotice = Pick<InventoryLine, "verdict" | "detail">;
+export type CopyWarnings = Map<string, ExistingNotice>;
 type Review = {
   item: TrialSkill;
   current: TrialSkill | undefined;
@@ -29,7 +31,7 @@ type Review = {
 const sourceNames = { builtin: "内置", enterprise: "企业", personal: "个人" };
 const stateNames: Record<TrialSkillState, string> = {
   active: "可使用", installed: "已安装", standby: "历史版本", disabled: "已停用",
-  pending_activation: "待生效", quarantined: "已隔离",
+  pending_activation: "待生效", quarantined: "已隔离", needs_recheck: "待复核",
 };
 const actions = { weekly: "生成项目周报", recon: "核对流水与台账", minutes: "整理会议纪要" };
 
@@ -166,7 +168,7 @@ type CardProps = {
 function SkillCard({ versions, scope, busy, onUse, onReview, mutate, warnings }: CardProps) {
   const current = versions.find((v) => v.state === "active") ?? versions.find((v) => v.state === "disabled");
   const row = current ?? versions[0];
-  const warning = row.source === "personal" ? warnings.get(row.digest) : undefined;
+  const warning = row.source === "personal" ? warnings.get(skillCopyKey(scope, row)) : undefined;
   const id = row.skill_id;
   const pinText = row.pinned ? "取消固定" : "固定";
   const reader = (item: TrialSkill) => scope && !busy &&
@@ -205,7 +207,7 @@ function SkillCard({ versions, scope, busy, onUse, onReview, mutate, warnings }:
     <details className="skill-details"><summary>权限与版本详情</summary><Meta row={row} /></details>
     {versions.filter((v) => v !== row).map((v) => {
       const rollback = !!current && newer(current.version, v.version);
-      const issue = v.source === "personal" ? warnings.get(v.digest) : undefined;
+      const issue = v.source === "personal" ? warnings.get(skillCopyKey(scope, v)) : undefined;
       return <div className="skill-history" key={v.digest}>
         <div className="skill-line">
           <span>v{v.version} · {issue?.verdict ?? stateNames[v.state]}</span>
@@ -232,7 +234,7 @@ export default function SkillsView(props: Props) {
   return <SkillCatalog key={JSON.stringify([props.scope, props.managed, props.offline, props.isolated])} {...props} />;
 }
 
-function SkillCatalog({ onUse, onChange, managed = false, offline = false, isolated, scope }: Props) {
+function SkillCatalog({ onUse, onChange, copyWarnings, managed = false, offline = false, isolated, scope }: Props) {
   const folderScope = managed ? scope && scope !== "local" ? scope : undefined : "local";
   const [showImport, setShowImport] = useState(false);
   const [showExamples, setShowExamples] = useState(false);
@@ -242,7 +244,8 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [inventory, setInventory] = useState<InventoryLine[]>([]);
-  const [warnings, setWarnings] = useState(new Map<string, ExistingNotice>());
+  const localWarnings = useState<CopyWarnings>(() => new Map());
+  const [warnings, setWarnings] = copyWarnings ?? localWarnings;
   const inventoryInput = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState("");
@@ -296,10 +299,6 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
       const all = authorized(await operation());
       if (request !== generation.current) return;
       setRows(all);
-      setWarnings(previous => new Map([...previous].filter(([digest]) => {
-        const before = rows.find(row => row.digest === digest);
-        return before && all.some(row => row.digest === digest && row.activation_id === before.activation_id && row.state === before.state);
-      })));
       setReview(null);
       setNotice(success);
       onChange?.(all);
@@ -308,12 +307,23 @@ function SkillCatalog({ onUse, onChange, managed = false, offline = false, isola
 
   function checkDuplicate({item, duplicate, existing}: SkillInspection) {
     if (!duplicate) return undefined;
+    // 旧宿主的“已生效”没有对应的生效编号，不能替某一份已知异常的回执解锁。
+    if (existing?.state === "active" && existing.verification === "verified" && !existing.activation_id) {
+      existing = undefined;
+    }
     const notice = existingNotice(existing);
-    const listed = rows.find(row => row.source === "personal" && row.digest === item.digest);
+    if (item.source !== "personal") return notice;
+    const listed = rows.find(row => row.source === "personal" && row.skill_id === item.skill_id &&
+      row.version === item.version && row.digest === item.digest);
+    const key = skillCopyKey(scope, item, existing?.activation_id ?? listed?.activation_id);
     setWarnings(previous => {
       const next = new Map(previous);
-      if (existing?.verification === "verified" && existing.state === listed?.state) next.delete(item.digest);
-      else next.set(item.digest, notice);
+      if (existing?.verification === "verified") next.delete(key);
+      else next.set(key, notice);
+      // 目录在预检期间被另一窗口切换。新的回执不能为旧卡片解锁。
+      if (listed && existing && (key !== skillCopyKey(scope, listed) || existing.state !== listed.state)) {
+        next.set(skillCopyKey(scope, listed), existingNotice(undefined));
+      }
       return next;
     });
     return notice;

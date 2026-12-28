@@ -106,6 +106,7 @@ pub struct Inspection {
 struct ExistingCopy {
     state: String,
     verification: &'static str,
+    activation_id: String,
 }
 
 mod catalog;
@@ -312,6 +313,7 @@ fn inspect(root: &Path, filename: &str, bytes: &[u8]) -> Result<Inspection, Stri
         Some(ExistingCopy {
             state: stored.state.clone(),
             verification,
+            activation_id: stored.skill.activation_id.clone(),
         })
     } else {
         None

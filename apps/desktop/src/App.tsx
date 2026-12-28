@@ -5,14 +5,14 @@ import {Icon} from "./components/Icon";
 import {invalidatePreference,preferenceMessage,selectSkill,withSkill} from "./lib/skillSelection";
 import TodayBoard from "./components/TodayBoard";
 import HomeView,{PaperWaves} from "./views/HomeView";
-import SkillsView from "./views/SkillsView";
+import SkillsView,{type CopyWarnings} from "./views/SkillsView";
 import SearchView from "./views/SearchView";
 import ProjectsView from "./views/ProjectsView";
 import ScheduleView from "./views/ScheduleView";
 import PreviewView from "./views/PreviewView";
 import SettingsView from "./views/SettingsView";
 import {blankDraft,combined,currentIdentity,newId,pickFiles,titleFor,trial,type Attachment,type Draft,type FormatPreference,type Header,type Identity,type Job} from "./lib/trial";
-import {inProject,listTrialSkills,matchTrialSkills,type TrialSkill} from "./lib/skillRuntime";
+import {inProject,listTrialSkills,matchTrialSkills,skillCopyKey,type TrialSkill} from "./lib/skillRuntime";
 
 const modelKey="rh-trial-loopback-port";
 function getPort(){
@@ -27,7 +27,13 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
  const [view,setView]=useState<ViewId>("home");
  const [draft,setDraft]=useState<Draft>(blankDraft);
  const [rows,setRows]=useState<Header[]>([]);
- const [skills,setSkills]=useState<TrialSkill[]>([]);
+ const [catalogRows,setSkills]=useState<TrialSkill[]>([]);
+ // 工作台按工作区挂载。离开技能页或刷新目录都不能代替对同一副本的成功复核。
+ const copyWarnings=useState<CopyWarnings>(()=>new Map());
+ const [warnings]=copyWarnings;
+ // 保留失效名称供显式点名检查，不能删掉名称后自动改选同类技能。
+ const skills=useMemo(()=>catalogRows.map(s=>s.source==="personal"&&s.state==="active"&&warnings.has(skillCopyKey(scope,s))
+   ? {...s,state:"needs_recheck" as const}:s),[catalogRows,warnings,scope]);
  const [catalogReady,setCatalogReady]=useState(false);
  const [job,setJob]=useState<Job|null>(null);
  const [board,setBoard]=useState(false);
@@ -312,7 +318,7 @@ function Workbench({identity,switchTo,initialWarning}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView scope={scope} onUse={useCard} onChange={setSkills} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
+       {view==="skills"&&<SkillsView scope={scope} onUse={useCard} onChange={setSkills} copyWarnings={copyWarnings} managed={!!identity} offline={identity?.offline} isolated={identity?.isolated}/>}
        {view==="timers"&&<ScheduleView managed={!!identity} scope={scope} offline={!!identity?.offline}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}
