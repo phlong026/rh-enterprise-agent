@@ -18,6 +18,8 @@ Install.cmd -Silent -InstallDir "%LOCALAPPDATA%\Programs\Ronghe Trial Next" -NoS
 
 `-Silent` 关闭交互提示，`-NoShortcut` 阻止创建开始菜单快捷方式。安装目录始终包含卸载入口。默认和静默安装都拒绝覆盖非空目录、其他安装或已有同名快捷方式。遇到路径过长、重解析点、清单异常或摘要不匹配时停止安装。
 
+如果看到“缺少或无法读取安装包组件”，请按提示中的相对文件名检查解压目录。比如 `runtime/node.exe` 是随包运行时，`runtime/agent-host.mjs` 是办公工具。安装器会在创建目标目录和快捷方式前停止，不会联网下载或改用系统 Node。请核对原始 ZIP 的摘要，将整个包重新解压到新的本机目录，确认组件可读后重试。如果组件受设备管理策略限制，请交由管理员核对。
+
 ## 更新、回退和卸载
 
 先关闭应用，冷备份本机工作目录。不同版本共用当前用户的应用数据，首次启动新版本可能升级数据库。将新版本装入新空目录并保留旧安装，使用 `-NoShortcut` 避免争用原始快捷方式。先通过 `enterprise-agent.exe --trial-clean-session` 使用临时独立数据验收。若需回退，先退出新版本，保留最新工作区，核对旧版本支持的数据格式，必要时在独立副本恢复经验证的兼容备份。禁止直接用旧库覆盖新成果。
@@ -39,7 +41,8 @@ Install.cmd -Silent -InstallDir "%LOCALAPPDATA%\Programs\Ronghe Trial Next" -NoS
 - [Windows 验收脚本](../../scripts/windows/Test-Trial.ps1)使用带中文及空格的独立临时目录。先验证非空目录拒绝、安装和重复安装保护，再运行**安装后的可执行文件**并传入 `--trial-smoke`。在 GitHub Actions 环境中还校验当前用户的开始菜单快捷方式。脚本要求进程成功退出、报告显示 Windows x64、三类成果各一份、六个异常样例拦截，并逐个复算工作目录下 XLSX、PPTX 和 DOCX 的 SHA-256。
 - CI 在卸载前还会对接[同次构建的企业包](installed-enterprise.md)，独立生成 `installed-enterprise.json`。卸载入口用系统的 Unicode 快捷方式直接指向 Windows PowerShell，工作目录在安装目录外。脚本回读并严格核对可执行文件、工作目录和参数，然后在相同参数上附加 `-Silent` 验证。
 - 脚本还验证卸载后改动的文件、新增资料和业务成果均保留，清洁安装可完整卸载，缺损安装源会被拒绝。全程成功才把应用原始报告复制到 ZIP 所在目录的 `report.json`。验收命令使用独立的合成资料，不覆盖当前用户真实工作区。
-- 非 Windows 节点可以运行 `node --test scripts/windows/scripts.test.mjs` 检查入口、编码与验收脚本中的必要断言。该结果不能证明 Windows 安装成功。实际交付以对应提交的 Windows CI 状态和上传制品为准。WebView2 图形交互、真实企业设备安全策略、长时间运行及打印效果仍需设备试用。
+- AC41B 缺件验收只在临时解压副本里分别移走 `runtime/node.exe` 和 `runtime/agent-host.mjs`，保留清单。每次都核对中文提示和组件相对名、`Install.cmd` 失败退出码、目标目录未创建及组件未被自动补写。每项结束后恢复原件并复算 SHA-256，再继续正常试装。篡改 `LICENSE` 的摘要失败检查独立保留。
+- 运行 `node --test scripts/windows/scripts.test.mjs scripts/windows/preflight.test.mjs` 可检查入口、编码及安装顺序。[缺件测试](../../scripts/windows/preflight.test.mjs)在 Windows 上还会运行两组合成安装源，非 Windows 节点跳过这些实际安装用例。实际交付以对应提交的 Windows CI 状态和上传制品为准。WebView2 图形交互、真实企业设备安全策略、长时间运行及打印效果仍需设备试用。
 
 ## 安装后模型协议对照
 

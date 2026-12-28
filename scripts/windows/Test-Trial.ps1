@@ -65,6 +65,32 @@ Invoke-TrialCommand $install @('-Silent','-InstallDir',$blocked,'-NoShortcut') $
 if ([IO.File]::ReadAllText($keep) -ne 'keep' -or [IO.Directory]::GetFileSystemEntries($blocked).Length -ne 1) {
     throw '拒绝安装时改变了原有目录。'
 }
+# AC41B 只移动本次临时解压副本，保留原清单。先核对无编码损失的异常原文，再走实际启动入口。
+foreach ($component in @('runtime/node.exe','runtime/agent-host.mjs')) {
+    $componentPath = Get-TrialFile $unpacked $component
+    $componentHash = Get-TrialHash $componentPath
+    $held = Join-Path $area ([guid]::NewGuid().ToString('N') + '.held')
+    $missingTarget = Join-Path $area ('缺件 ' + [IO.Path]::GetFileName($component))
+    [IO.File]::Move($componentPath,$held)
+    try {
+        $reason = $null
+        try {
+            & (Join-Path $unpacked 'Install-Trial.ps1') -Silent -InstallDir $missingTarget -NoShortcut
+        } catch {
+            $reason = $_.Exception.Message
+        }
+        $expected = '缺少或无法读取安装包组件 ' + $component + '。请完整解压并确认文件可读后重试。安装器不会联网下载。'
+        if ($reason -cne $expected) { throw ('缺件提示不符 ' + $component) }
+        Invoke-TrialCommand $install @('-Silent','-InstallDir',$missingTarget,'-NoShortcut') $false
+        if ([IO.Directory]::Exists($missingTarget) -or [IO.File]::Exists($missingTarget) -or [IO.File]::Exists($componentPath)) {
+            throw ('安装器创建了目标或补写了缺失的组件 ' + $component)
+        }
+    } finally {
+        [IO.File]::Move($held,$componentPath)
+    }
+    if ((Get-TrialHash $componentPath) -ne $componentHash) { throw ('恢复后组件摘要改变 ' + $component) }
+    Write-Host ('已核对缺件提示、拒绝安装及原件恢复 ' + $component)
+}
 $options = @('-Silent','-InstallDir',$dest)
 if (-not $useMenu) { $options += '-NoShortcut' }
 Invoke-TrialCommand $install $options $true

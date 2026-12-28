@@ -17,19 +17,23 @@ if ($existed -and [IO.Directory]::GetFileSystemEntries($target).Length -ne 0) {
     throw '目标目录已有文件。请为新版本指定新的空目录，保留原安装用于回退。'
 }
 $manifest = Read-TrialManifest $PSScriptRoot
-Assert-TrialWebView
 $manifestSource = Join-Path $PSScriptRoot $TrialManifestName
 $manifestHash = Get-TrialHash $manifestSource
-$shortcut = $null
-if (-not $NoShortcut) {
-    $shortcut = Get-TrialShortcut
-    if ([IO.File]::Exists($shortcut)) { throw '开始菜单已有同名快捷方式，原安装未改动。可用 -NoShortcut 并行试装。' }
-}
 foreach ($item in $manifest.files) {
     $sourceFile = Get-TrialFile $PSScriptRoot $item.name
     $destination = Get-TrialFile $target $item.name
     if ($destination.Length -gt 245) { throw '安装路径过长，请选择较短的空目录。' }
-    if ((Get-TrialHash $sourceFile) -ne $item.sha256) { throw ('文件不完整，请重新核对安装包 ' + $item.name) }
+    $unavailable = '缺少或无法读取安装包组件 ' + $item.name + '。请完整解压并确认文件可读后重试。安装器不会联网下载。'
+    if (-not [IO.File]::Exists($sourceFile)) { throw $unavailable }
+    try { $sourceHash = Get-TrialHash $sourceFile }
+    catch { throw $unavailable }
+    if ($sourceHash -ne $item.sha256) { throw ('文件不完整，请重新核对安装包 ' + $item.name) }
+}
+Assert-TrialWebView
+$shortcut = $null
+if (-not $NoShortcut) {
+    $shortcut = Get-TrialShortcut
+    if ([IO.File]::Exists($shortcut)) { throw '开始菜单已有同名快捷方式，原安装未改动。可用 -NoShortcut 并行试装。' }
 }
 
 $created = New-Object 'System.Collections.Generic.List[object]'
