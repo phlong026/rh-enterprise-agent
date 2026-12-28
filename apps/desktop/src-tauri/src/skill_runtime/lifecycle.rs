@@ -337,6 +337,15 @@ pub(crate) fn run(
 }
 
 #[cfg(test)]
+pub(crate) fn upgrade_weekly(root: &Path, bytes: &[u8]) -> ResolvedSkill {
+    let name = "weekly-v2.zip";
+    let next = inspect(root, name, bytes).unwrap().item.skill;
+    install(root, name, bytes, &next.digest).unwrap();
+    activate(root, &next.skill_id, &next.digest, false).unwrap();
+    resolve(root, &next.skill_id).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{

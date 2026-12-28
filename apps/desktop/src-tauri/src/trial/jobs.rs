@@ -393,7 +393,13 @@ fn revise(
         return Err("草稿版本已达上限，请新建任务".into());
     }
     if !skill_id.is_empty() {
-        record.job.skill = Some(skill_runtime::resolve(root, skill_id)?);
+        // 编辑器会再次传入当前技能 ID。只有主动改选其他技能才绑定新的生效回执。
+        record.job.skill = Some(match record.job.skill.as_ref() {
+            Some(previous) if previous.skill_id == skill_id => {
+                skill_runtime::resolve_pinned(root, previous)?
+            }
+            _ => skill_runtime::resolve(root, skill_id)?,
+        });
     }
     if let Some(sources) = inputs {
         record.sources = sources;

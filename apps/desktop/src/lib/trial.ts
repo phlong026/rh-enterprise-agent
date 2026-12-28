@@ -16,7 +16,7 @@ export type WorkflowBatch={
   rejected:string;checklist:string[];confirmed:boolean;
 };
 export type Job={
-  head:Header;skill:Pick<TrialSkill,"skill_id"|"name"|"kind"|"version"|"digest"|"title"|"note"|"activation_id">|null;
+  head:Header;skill:Pick<TrialSkill,"skill_id"|"name"|"kind"|"version"|"digest"|"title"|"note"|"activation_id"|"project">|null;
   options:OfficeOptions;preview:unknown;sha256:string;extension:string;warnings:string[];can_finalize:boolean;
   error:string;steps:{at:number;revision:number;label:string}[];receipt:Publication|null;inference:Review|null;
   approved_fields:Record<string,number>|null;batch?:WorkflowBatch|null;

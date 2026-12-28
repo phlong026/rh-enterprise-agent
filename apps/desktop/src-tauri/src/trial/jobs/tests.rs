@@ -521,6 +521,59 @@ fn ac20a_cancel_after_real_read_preserves_checkpoint_and_stops_before_build() {
 }
 
 #[test]
+fn ac13a_explicit_same_id_revision_stays_bound_to_the_original_activation() {
+    let (_dir, root, rt) = demo();
+    let old = skill_runtime::smoke_personal(&root).unwrap();
+    let mut request = req("weekly");
+    request.skill_id = old.skill_id.clone();
+    request.options = weekly_options();
+    let original = create(&root, &rt, request, sample(&rt, "C")).unwrap();
+    assert_eq!(original.preview["pages"][4]["title"], "现场复核");
+    let active =
+        skill_runtime::lifecycle::upgrade_weekly(&root, &rt.sample_skill("weekly-v2").unwrap());
+    assert_eq!(active.skill_id, old.skill_id);
+    assert_ne!(active.activation_id, old.activation_id);
+    let mut options = original.options.clone();
+    options.page_titles[1] = "本周现场进展".into();
+    let updated = revise(
+        &root,
+        &rt,
+        &original.head.id,
+        original.head.generation,
+        &old.skill_id,
+        options,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(updated.skill.as_ref().unwrap().version, "1.0.0");
+    assert_eq!(updated.skill.as_ref(), Some(&old));
+    assert_eq!(updated.preview["pages"][1]["title"], "本周现场进展");
+    assert_eq!(updated.preview["pages"][4]["title"], "现场复核");
+    assert!(
+        updated
+            .batch
+            .unwrap()
+            .checklist
+            .iter()
+            .any(|x| x.contains("现场照片"))
+    );
+    let mut fresh = req("weekly");
+    fresh.skill_id = old.skill_id;
+    fresh.options = weekly_options();
+    let new = create(&root, &rt, fresh, sample(&rt, "C")).unwrap();
+    assert_eq!(new.skill.as_ref(), Some(&active));
+    assert_eq!(new.preview["pages"][4]["title"], "纠偏安排");
+    assert!(
+        new.batch
+            .unwrap()
+            .checklist
+            .iter()
+            .any(|x| x.contains("纠偏措施"))
+    );
+}
+
+#[test]
 fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
     let (_dir, root, rt) = demo();
     let mut request = req("weekly");

@@ -297,6 +297,24 @@ it("通过桌面 IPC 将清单确认和另存绑定到同一工作区，按钮�
  expect(firstItem().checked).toBe(true);expect(firstItem().disabled).toBe(true);
 });
 
+it("修订沿用原生效版本，换用其他技能时清除原版默认内容并保留项目",()=>{
+ const job={...j,options:{...j.options,project:"云栖庭院",title:"旧版默认标题"},head:{...j.head,files:[{name:"例会.txt",size:64,sha256:"input"}]}};
+ const active={...j.skill!,version:"2.0.0",state:"active",source:"personal",digest:"new"} as import("../lib/skillRuntime").TrialSkill;
+ const other={...active,skill_id:"personal-other",name:"新项目会议"};
+ const api={...trial("local"),revise:vi.fn(async()=>job)};
+ render(<PreviewView api={api} job={job} skills={[active,other]} update={vi.fn()} port={null} managed={false} refresh={vi.fn()} onSettings={vi.fn()}/>);
+ fireEvent.click(screen.getByRole("button",{name:"修改草稿"}));
+ const selector=screen.getByLabelText(/使用技能/) as HTMLSelectElement;
+ expect(selector.selectedOptions[0].text).toContain("本任务 v1.0.0");
+ expect(selector.selectedOptions[0].text).not.toContain("2.0.0");
+ expect(screen.getByText(/新任务使用 v2.0.0/)).toBeTruthy();
+ fireEvent.change(selector,{target:{value:other.skill_id}});
+ expect((screen.getByLabelText("会议标题") as HTMLInputElement).value).toBe("");
+ expect((screen.getByLabelText("项目") as HTMLInputElement).value).toBe("云栖庭院");
+ fireEvent.change(selector,{target:{value:active.skill_id}});
+ expect((screen.getByLabelText("会议标题") as HTMLInputElement).value).toBe("旧版默认标题");
+});
+
 it("改换项目后清除已越出适用范围的技能，切回时仍需明确选用",()=>{
  const job={...j,options:{...j.options,project:"云栖庭院"},head:{...j.head,files:[{name:"例会.txt",size:56,sha256:"input"}]}};
  const scoped={...j.skill!,project:"云栖庭院",state:"active",source:"personal"} as import("../lib/skillRuntime").TrialSkill;
