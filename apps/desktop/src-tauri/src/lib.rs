@@ -1,5 +1,6 @@
 mod batch;
 mod commands;
+mod deck_publish;
 mod deck_review;
 mod egress;
 mod gateway;
