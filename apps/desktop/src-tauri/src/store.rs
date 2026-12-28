@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 /// 当前程序支持的 schema 版本；降低版本号的迁移不支持（不可逆）。
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// 标识约束：租户/用户只允许字母数字下划线连字符，防止路径穿越与跨库引用。
 fn valid_id(id: &str) -> bool {
@@ -112,6 +112,26 @@ CREATE TABLE IF NOT EXISTS skills (
 );
 "#;
 
+/// v3：分离恢复与操作查单（T21 / AC21A、AC21B、V2-11）。
+/// 请求号为幂等主键，持久化意图、载荷摘要、目标路径与回执，重启可查单防重发。
+const SCHEMA_V3: &str = r#"
+CREATE TABLE IF NOT EXISTS recovery_intents (
+  request_id TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  action TEXT NOT NULL,
+  payload_digest TEXT NOT NULL,
+  target_path TEXT NOT NULL,
+  status TEXT NOT NULL,
+  receipt_id TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, subject, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_intents_task ON recovery_intents (tenant, subject, task_id);
+"#;
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -153,6 +173,7 @@ fn open_connection(
         let conn = Connection::open(path).map_err(StoreError::from)?;
         conn.execute_batch(SCHEMA_V1).map_err(StoreError::from)?;
         conn.execute_batch(SCHEMA_V2).map_err(StoreError::from)?;
+        conn.execute_batch(SCHEMA_V3).map_err(StoreError::from)?;
         set_schema_version(&conn, SCHEMA_VERSION)?;
         return Ok(conn);
     }
@@ -188,6 +209,7 @@ fn open_connection(
             conn.execute_batch(match next {
                 1 => SCHEMA_V1,
                 2 => SCHEMA_V2,
+                3 => SCHEMA_V3,
                 other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
             })
             .map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
@@ -486,6 +508,162 @@ impl Store {
             .map_err(StoreError::from)?;
         Ok(())
     }
+
+    // ---- T21 持久化意图与操作查单（AC21A/B、V2-11）----
+
+    /// 记录操作意图：同请求号同摘要幂等返回；同请求号异载荷直接拒绝。
+    pub fn record_intent(
+        &self,
+        request_id: &str,
+        task_id: &str,
+        action: &str,
+        payload_digest: &str,
+        target_path: &str,
+    ) -> Result<RecoveryIntentRow, StoreError> {
+        if let Some(existing) = self.get_intent(request_id)? {
+            if existing.payload_digest != payload_digest || existing.target_path != target_path {
+                return Err(StoreError::Migration(format!(
+                    "幂等键冲突：请求号 {request_id} 已绑定不同载荷或目标"
+                )));
+            }
+            return Ok(existing);
+        }
+        let now = now_ms();
+        self.conn
+            .execute(
+                "INSERT INTO recovery_intents
+                 (request_id, tenant, subject, task_id, action, payload_digest, target_path, status, receipt_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', NULL, ?8, ?8)",
+                rusqlite::params![
+                    request_id,
+                    self.tenant,
+                    self.subject,
+                    task_id,
+                    action,
+                    payload_digest,
+                    target_path,
+                    now
+                ],
+            )
+            .map_err(StoreError::from)?;
+        self.get_intent(request_id)?
+            .ok_or_else(|| StoreError::Migration("写入意图后读取失败".into()))
+    }
+
+    pub fn get_intent(&self, request_id: &str) -> Result<Option<RecoveryIntentRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT request_id, task_id, action, payload_digest, target_path, status, receipt_id
+                 FROM recovery_intents
+                 WHERE tenant = ?1 AND subject = ?2 AND request_id = ?3",
+            )
+            .map_err(StoreError::from)?;
+        let res = stmt.query_row(rusqlite::params![self.tenant, self.subject, request_id], |r| {
+            Ok(RecoveryIntentRow {
+                request_id: r.get(0)?,
+                task_id: r.get(1)?,
+                action: r.get(2)?,
+                payload_digest: r.get(3)?,
+                target_path: r.get(4)?,
+                status: r.get(5)?,
+                receipt_id: r.get(6)?,
+            })
+        });
+        match res {
+            Ok(row) => Ok(Some(row)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(StoreError::Sqlite(e)),
+        }
+    }
+
+    pub fn update_intent_status(
+        &self,
+        request_id: &str,
+        status: &str,
+        receipt_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "UPDATE recovery_intents
+                 SET status = ?1, receipt_id = ?2, updated_at = ?3
+                 WHERE tenant = ?4 AND subject = ?5 AND request_id = ?6",
+                rusqlite::params![status, receipt_id, now_ms(), self.tenant, self.subject, request_id],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    pub fn list_intents(&self, task_id: Option<&str>) -> Result<Vec<RecoveryIntentRow>, StoreError> {
+        let mut out = Vec::new();
+        if let Some(tid) = task_id {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT request_id, task_id, action, payload_digest, target_path, status, receipt_id
+                     FROM recovery_intents
+                     WHERE tenant = ?1 AND subject = ?2 AND task_id = ?3
+                     ORDER BY created_at ASC",
+                )
+                .map_err(StoreError::from)?;
+            let rows = stmt
+                .query_map(rusqlite::params![self.tenant, self.subject, tid], |r| {
+                    Ok(RecoveryIntentRow {
+                        request_id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        action: r.get(2)?,
+                        payload_digest: r.get(3)?,
+                        target_path: r.get(4)?,
+                        status: r.get(5)?,
+                        receipt_id: r.get(6)?,
+                    })
+                })
+                .map_err(StoreError::from)?;
+            for row in rows {
+                out.push(row.map_err(StoreError::from)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT request_id, task_id, action, payload_digest, target_path, status, receipt_id
+                     FROM recovery_intents
+                     WHERE tenant = ?1 AND subject = ?2
+                     ORDER BY created_at ASC",
+                )
+                .map_err(StoreError::from)?;
+            let rows = stmt
+                .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+                    Ok(RecoveryIntentRow {
+                        request_id: r.get(0)?,
+                        task_id: r.get(1)?,
+                        action: r.get(2)?,
+                        payload_digest: r.get(3)?,
+                        target_path: r.get(4)?,
+                        status: r.get(5)?,
+                        receipt_id: r.get(6)?,
+                    })
+                })
+                .map_err(StoreError::from)?;
+            for row in rows {
+                out.push(row.map_err(StoreError::from)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// T21 操作意图持久化记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RecoveryIntentRow {
+    pub request_id: String,
+    pub task_id: String,
+    pub action: String,
+    pub payload_digest: String,
+    pub target_path: String,
+    /// pending | executed | needs_review
+    pub status: String,
+    pub receipt_id: Option<String>,
 }
 
 /// 本地技能登记行。
@@ -683,7 +861,7 @@ mod tests {
         }
 
         let store = Store::open(root.path(), "acme", "gina").unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         // 旧任务数据保留
         assert_eq!(store.list_tasks().unwrap().len(), 1);
         // v2 技能表立即可用且状态持久
@@ -704,5 +882,30 @@ mod tests {
         let skills = reopened.list_skills().unwrap();
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].state, "usable");
+    }
+
+    #[test]
+    fn t21_操作意图落sqlite重启可查单且拒绝同键异载荷() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(root.path(), "acme", "alice").unwrap();
+            let row = s
+                .record_intent("req-1", "t-1", "export_xlsx", "sha256:aaa", "/tmp/a.xlsx")
+                .unwrap();
+            assert_eq!(row.status, "pending");
+            let dup = s
+                .record_intent("req-1", "t-1", "export_xlsx", "sha256:aaa", "/tmp/a.xlsx")
+                .unwrap();
+            assert_eq!(dup.request_id, "req-1");
+            assert!(s
+                .record_intent("req-1", "t-1", "export_xlsx", "sha256:bbb", "/tmp/a.xlsx")
+                .is_err());
+            s.update_intent_status("req-1", "executed", Some("pub-1")).unwrap();
+        }
+        let reopened = Store::open(root.path(), "acme", "alice").unwrap();
+        let found = reopened.get_intent("req-1").unwrap().unwrap();
+        assert_eq!(found.status, "executed");
+        assert_eq!(found.receipt_id.as_deref(), Some("pub-1"));
+        assert_eq!(reopened.list_intents(Some("t-1")).unwrap().len(), 1);
     }
 }

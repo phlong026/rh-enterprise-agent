@@ -5,11 +5,93 @@
 //! 重复导入同摘要整包：幂等（只装一份）。必需资源缺失/超限/损坏 → 整包拒绝。
 
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::store::Store;
+
+/// 从真实 `.zip` 字节流安全解包为 `PackEntry` 列表（T11 / AC11B / V2-02）。
+/// 逐条目按实际解压字节计限（防止伪造 zip 头部大小触发压缩炸弹）；
+/// 拒绝符号链接、越界路径、绝对路径、盘符、重复条目与损坏 zip。
+pub fn extract_zip_entries(
+    zip_bytes: &[u8],
+    max_template_bytes: usize,
+) -> Result<Vec<PackEntry>, PackError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| PackError::Reject(format!("ZIP 容器损坏或格式无效: {e}")))?;
+    if archive.len() > MAX_ENTRIES * 2 {
+        return Err(PackError::Reject(format!(
+            "ZIP 条目数过多: {}",
+            archive.len()
+        )));
+    }
+
+    let mut entries = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    for i in 0..archive.len() {
+        let file = archive
+            .by_index(i)
+            .map_err(|e| PackError::Reject(format!("读取 ZIP 第 {i} 项失败: {e}")))?;
+        let raw_name = file
+            .name()
+            .map_err(|e| PackError::Reject(format!("ZIP 条目名无效: {e}")))?
+            .into_owned();
+        // 跳过目录条目，但仍禁止危险路径
+        if file.is_dir() {
+            let trimmed = raw_name.trim_end_matches('/');
+            if !trimmed.is_empty() && is_dangerous_path(trimmed) {
+                return Err(PackError::Reject(format!("越界目录路径: {raw_name}")));
+            }
+            continue;
+        }
+        if is_dangerous_path(&raw_name) {
+            return Err(PackError::Reject(format!("越界路径: {raw_name}")));
+        }
+        // Unix 符号链接检测（内置 is_symlink + S_IFLNK = 0o120000 双重拦截）
+        if file.is_symlink() {
+            return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
+        }
+        if let Some(mode) = file.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
+            }
+        }
+
+        let lower = raw_name.to_lowercase();
+        let entry_limit = if lower.starts_with("assets/") || lower.starts_with("templates/") {
+            max_template_bytes
+        } else {
+            MAX_PACK_BYTES
+        };
+        let remaining = MAX_PACK_BYTES.saturating_sub(total_bytes);
+        let read_cap = entry_limit.min(remaining);
+
+        // 按实际解压字节限制读取（+1 字节哨兵用于准确判超限，防压缩炸弹）
+        let mut buf = Vec::new();
+        let mut limited = file.take((read_cap as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| PackError::Reject(format!("解压条目失败 {raw_name}: {e}")))?;
+        if buf.len() > entry_limit {
+            return Err(PackError::Reject(format!(
+                "条目超出限额: {raw_name} (>{entry_limit} 字节)"
+            )));
+        }
+        if total_bytes.saturating_add(buf.len()) > MAX_PACK_BYTES {
+            return Err(PackError::Reject("整包解压超限（100 MiB）".into()));
+        }
+        total_bytes += buf.len();
+        entries.push(PackEntry {
+            path: raw_name,
+            kind: EntryKind::File(buf),
+        });
+    }
+
+    Ok(entries)
+}
 
 /// 导入上限（工作簿 V2-02 口径）：受信母版 6 MiB、整包 100 MiB、条目 500 个。
 pub const MAX_TEMPLATE_BYTES: usize = 6 * 1024 * 1024;
@@ -144,17 +226,23 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     }
     files.sort();
 
-    // 整包摘要：全部条目（含 SKILL.md）路径与内容
+    // 整包摘要：全部条目（含 SKILL.md）路径与 SHA-256 内容摘要（真实密码学哈希）
+    let mut sorted_files: Vec<(&str, &[u8])> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::File(bytes) => Some((e.path.as_str(), bytes.as_slice())),
+            _ => None,
+        })
+        .collect();
+    sorted_files.sort_by_key(|(p, _)| *p);
     let mut hash_input = String::new();
-    for entry in entries {
-        if let EntryKind::File(bytes) = &entry.kind {
-            hash_input.push_str(&entry.path);
-            hash_input.push('\u{1}');
-            hash_input.push_str(&crate::task_state::stable_digest64(bytes).to_string());
-            hash_input.push('\u{2}');
-        }
+    for (path, bytes) in sorted_files {
+        hash_input.push_str(path);
+        hash_input.push('\u{1}');
+        hash_input.push_str(&crate::crypto::sha256_hex(bytes));
+        hash_input.push('\u{2}');
     }
-    let digest = format!("pack-{:016x}", crate::task_state::stable_digest64(hash_input.as_bytes()));
+    let digest = format!("sha256:{}", crate::crypto::sha256_hex(hash_input.as_bytes()));
 
     Ok(PackPlan {
         name,
@@ -402,5 +490,64 @@ mod tests {
             .chain(std::iter::once(skill_md("x", "1")))
             .collect();
         assert!(validate(&entries, MAX_TEMPLATE_BYTES).is_err());
+    }
+
+    fn build_zip(items: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            for (name, bytes, mode) in items {
+                let mut opts = zip::write::SimpleFileOptions::default();
+                if let Some(m) = mode {
+                    opts = opts.unix_permissions(*m);
+                }
+                z.start_file(*name, opts).unwrap();
+                z.write_all(bytes).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn t11_真实zip解包_合法包通过且拦截穿越链接超限与损坏() {
+        // 合法 zip
+        let valid = build_zip(&[
+            ("SKILL.md", b"name: demo\nversion: 1.0.0\n", None),
+            ("assets/tpl.txt", b"hello", None),
+        ]);
+        let entries = extract_zip_entries(&valid, MAX_TEMPLATE_BYTES).unwrap();
+        let plan = validate(&entries, MAX_TEMPLATE_BYTES).unwrap();
+        assert_eq!(plan.name, "demo");
+        assert!(plan.digest.starts_with("sha256:"));
+
+        // 路径穿越
+        let traversal = build_zip(&[("../evil.txt", b"x", None)]);
+        assert!(extract_zip_entries(&traversal, MAX_TEMPLATE_BYTES).is_err());
+
+        // Unix 符号链接（使用 add_symlink 真实写入 S_IFLNK 条目）
+        let symlink = {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                z.add_symlink("link", "/etc/passwd", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(extract_zip_entries(&symlink, MAX_TEMPLATE_BYTES).is_err());
+
+        // 母版超限
+        let big = vec![b'A'; 2048];
+        let oversized = build_zip(&[
+            ("SKILL.md", b"name: big\nversion: 1.0.0\n", None),
+            ("assets/master.xlsx", &big, None),
+        ]);
+        assert!(extract_zip_entries(&oversized, 1024).is_err());
+
+        // 损坏 zip
+        assert!(extract_zip_entries(b"not-a-zip", MAX_TEMPLATE_BYTES).is_err());
     }
 }

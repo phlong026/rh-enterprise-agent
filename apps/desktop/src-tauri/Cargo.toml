@@ -23,11 +23,15 @@ base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
 # XLSX 本机读取（T24；MIT 许可）；CSV 用标准库自解析
 calamine = "0.41"
+# 技能包真实 zip 解包（T11）与 OOXML（.xlsx/.pptx/.docx）二进制打包（T25–T29）
+zip = "9"
+# 真实密码学原语：SHA-256 摘要、Ed25519 非对称签名、OS CSPRNG 随机令牌
+sha2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std", "zeroize"] }
+getrandom = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
-# 测试内构造最小 XLSX 容器（与 calamine 的 zip 主版本一致）
-zip = "9"
 
 # 构建体积优化：https://tauri.app/concept/size/
 [profile.release]

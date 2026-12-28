@@ -23,18 +23,19 @@ pub struct TaskCard {
     pub last_seq: u64,
 }
 
-/// 从 (标题, 事件流) 构建看板；每个任务独立投影，交错推进互不影响（AC07A）。
-pub fn board_from(tasks: &[(String, Vec<TaskEvent>)]) -> TodayBoard {
+/// 从 (task_id, 标题, 事件流) 构建看板；每个任务独立投影，交错推进互不影响（AC07A）。
+/// 保留持久化 task_id，空事件流也不再回退为标题（修复 PR#7 P1）。
+pub fn board_from(tasks: &[(String, String, Vec<TaskEvent>)]) -> TodayBoard {
     let mut board = TodayBoard::default();
-    for (title, events) in tasks {
-        let mut projector = TaskProjector::new(task_id_of(events, title));
+    for (task_id, title, events) in tasks {
+        let mut projector = TaskProjector::new(task_id.clone());
         // 投影器逐条应用；被拒绝的陈旧/冲突事件不影响看板（AC07B 的核心保证）
         for ev in events {
             let _ = projector.apply(ev);
         }
         let view = projector.view().clone();
         let card = TaskCard {
-            task_id: view.task_id.clone(),
+            task_id: task_id.clone(),
             title: title.clone(),
             status: view.status,
             last_seq: view.last_seq,
@@ -46,14 +47,6 @@ pub fn board_from(tasks: &[(String, Vec<TaskEvent>)]) -> TodayBoard {
         }
     }
     board
-}
-
-/// 事件流内记录的任务号；空流用标题兜底（开发期任务号与标题分离前的过渡）。
-fn task_id_of(events: &[TaskEvent], fallback: &str) -> String {
-    events
-        .first()
-        .map(|e| e.task_id.clone())
-        .unwrap_or_else(|| fallback.to_string())
 }
 
 /// 生成下一条核验事件的辅助：seq = 当前 +1，摘要带种类与单调计数。
@@ -87,7 +80,7 @@ pub fn apply_advance(
 mod tests {
     use super::*;
 
-    fn events_for(task_id: &str, steps: &[(&str, u64)]) -> (String, Vec<TaskEvent>) {
+    fn events_for(task_id: &str, steps: &[(&str, u64)]) -> (String, String, Vec<TaskEvent>) {
         let mut out = Vec::new();
         for (i, (kind, tick)) in steps.iter().enumerate() {
             out.push(TaskEvent {
@@ -99,7 +92,7 @@ mod tests {
                 payload: serde_json::json!({}),
             });
         }
-        (task_id.to_string(), out)
+        (task_id.to_string(), task_id.to_string(), out)
     }
 
     #[test]
@@ -129,7 +122,7 @@ mod tests {
 
     #[test]
     fn ac07b_陈旧完成事件不回跳不重复计数() {
-        let (id, mut events) = events_for(
+        let (id, title, mut events) = events_for(
             "t-audit",
             &[
                 ("task.started", 1),
@@ -138,7 +131,7 @@ mod tests {
             ],
         );
 
-        let board_before = board_from(&[(id.clone(), events.clone())]);
+        let board_before = board_from(&[(id.clone(), title.clone(), events.clone())]);
         assert_eq!(board_before.done.len(), 1);
 
         // 模拟旧页面迟到重发 task.done（同序号同摘要 → 忽略；异摘要 → 拒绝）
@@ -149,13 +142,13 @@ mod tests {
             ..events[2].clone()
         };
         events.push(stale_dup);
-        let board_after_dup = board_from(&[(id.clone(), events.clone())]);
+        let board_after_dup = board_from(&[(id.clone(), title.clone(), events.clone())]);
         assert_eq!(board_after_dup, board_before, "重复完成事件不得重复计数");
 
         let mut stale_conflict = events[2].clone();
         stale_conflict.payload_digest = "篡改摘要".into();
         events.push(stale_conflict);
-        let board_after_conflict = board_from(&[(id, events)]);
+        let board_after_conflict = board_from(&[(id, title, events)]);
         assert_eq!(board_after_conflict, board_before, "冲突事件不得改变看板");
     }
 
@@ -172,8 +165,19 @@ mod tests {
 
     #[test]
     fn 未知种类按处理中兜底不崩() {
-        let (id, events) = events_for("t-unknown", &[("mystery.kind", 1)]);
-        let board = board_from(&[(id, events)]);
+        let (id, title, events) = events_for("t-unknown", &[("mystery.kind", 1)]);
+        let board = board_from(&[(id, title, events)]);
         assert_eq!(board.running.len(), 1);
+    }
+
+    #[test]
+    fn 同名空事件任务保持各自唯一task_id() {
+        let board = board_from(&[
+            ("t-1".into(), "同名任务".into(), vec![]),
+            ("t-2".into(), "同名任务".into(), vec![]),
+        ]);
+        assert_eq!(board.running.len(), 2);
+        assert_eq!(board.running[0].task_id, "t-1");
+        assert_eq!(board.running[1].task_id, "t-2");
     }
 }

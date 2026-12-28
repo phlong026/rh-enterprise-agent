@@ -7,7 +7,7 @@
 
 use serde::Serialize;
 
-use crate::task_state::stable_digest64;
+use crate::crypto::random_token;
 
 /// 客户端可见配置视图：只暴露网关地址与身份，不含总密钥。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -99,7 +99,7 @@ impl MockGateway {
         self.identities.push(identity);
     }
 
-    /// 网关签发短期凭证：不暴露总密钥。
+    /// 网关签发短期凭证：使用 OS CSPRNG 生成 256 位随机令牌，不暴露总密钥、不可预测。
     pub fn issue_credential(
         &mut self,
         tenant_id: &str,
@@ -107,11 +107,9 @@ impl MockGateway {
         now: u64,
         ttl_ms: u64,
     ) -> ClientCredential {
-        let digest = stable_digest64(
-            format!("{tenant_id}|{subject}|{now}|{ttl_ms}").as_bytes(),
-        );
+        let token = random_token("tok").expect("OS CSPRNG 不可用");
         let credential = ClientCredential {
-            token: format!("tok-{digest:016x}"),
+            token,
             tenant_id: tenant_id.to_string(),
             subject: subject.to_string(),
             expires_at: now + ttl_ms,

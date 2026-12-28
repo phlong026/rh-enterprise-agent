@@ -29,9 +29,9 @@ pub struct DeckPublishArgs {
     pub grant_valid: bool,
 }
 
-/// 合成六页成品字节（开发期确定性 JSON 表示；结构可被解析与校验）。
-pub fn compose_deck_bytes(deck: &DeckDraft) -> Vec<u8> {
-    serde_json::to_vec(&deck.pages).unwrap_or_default()
+/// 合成真实六页 `.pptx` OOXML 二进制容器（ECMA-376 PresentationML，不再输出 JSON 冒充 .pptx）。
+pub fn compose_deck_bytes(deck: &DeckDraft) -> Result<Vec<u8>, String> {
+    crate::ooxml::build_weekly_pptx(&deck.pages)
 }
 
 /// 六页成品重验：页数=6、页序固定、逐页事实通过（含放错页/缺项）、草稿与页面一致。
@@ -116,7 +116,10 @@ pub fn publish_deck(
         )
     })?;
 
-    let draft_bytes = compose_deck_bytes(deck);
+    let draft_bytes = compose_deck_bytes(deck)?;
+    if !crate::ooxml::is_zip_ooxml(&draft_bytes) {
+        return Err("生成的 PPTX 非合法 OOXML 容器，禁止定稿".into());
+    }
     let req = PublishRequest {
         request_id: args.request_id.clone(),
         task_id: args.task_id.clone(),
@@ -226,8 +229,8 @@ mod tests {
             format: "pptx".into(),
             source_path: args.source_path.clone(),
             expected_source_digest: args.expected_source_digest.clone(),
-            draft_digest: content_digest(&compose_deck_bytes(&deck)),
-            draft_bytes: compose_deck_bytes(&deck),
+            draft_digest: content_digest(&compose_deck_bytes(&deck).unwrap()),
+            draft_bytes: compose_deck_bytes(&deck).unwrap(),
             target_path: args.target_path.clone(),
             now: args.now,
             expires_at: args.expires_at,
@@ -250,11 +253,16 @@ mod tests {
                 PageKind::NextWeek
             ]
         );
-        // 成品可解析：JSON 含六页信息
+        // 成品为真实 OOXML .pptx ZIP 容器，包含 6 张幻灯片与核心指标 "74%"
         let bytes = fs::read(&target).unwrap();
-        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(parsed.as_array().unwrap().len(), 6);
-        assert!(String::from_utf8(bytes).unwrap().contains("74%"));
+        assert!(crate::ooxml::is_zip_ooxml(&bytes), "必须是真实 OOXML ZIP 容器");
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut slide2 = String::new();
+        std::io::Read::read_to_string(&mut archive.by_name("ppt/slides/slide2.xml").unwrap(), &mut slide2).unwrap();
+        assert!(slide2.contains("74%"), "第 2 页应含 74%，实际: {slide2}");
+        for idx in 1..=6 {
+            assert!(archive.by_name(&format!("ppt/slides/slide{idx}.xml")).is_ok());
+        }
 
         // 原件未改
         assert_eq!(fs::read(&source).unwrap(), b"PPTX-SOURCE-TEMPLATE");

@@ -107,3 +107,37 @@ it("已安装版本可请求生效", async () => {
     expect(vi.mocked(requestSkillActivation)).toHaveBeenCalledWith("s-weekly-dev");
   });
 });
+
+it("切换分组时携带空查询拉取完整目录，清空搜索可恢复全部技能", async () => {
+  render(<SkillsView />);
+  await waitFor(() => screen.getByTestId("skill-s-review"));
+
+  fireEvent.change(screen.getByTestId("skill-search"), { target: { value: "项目周报" } });
+  fireEvent.click(screen.getByTestId("tab-personal"));
+  await waitFor(() => {
+    expect(vi.mocked(searchSkills)).toHaveBeenLastCalledWith(null, "");
+    expect(screen.getByTestId("skill-s-weekly-dev")).toBeTruthy();
+  });
+
+  fireEvent.change(screen.getByTestId("skill-search"), { target: { value: "" } });
+  await waitFor(() => {
+    expect(screen.getByTestId("skill-s-pack")).toBeTruthy();
+  });
+});
+
+it("切换分组后丢弃旧分组迟到的响应", async () => {
+  let resolveFirst!: (rows: SkillRow[]) => void;
+  vi.mocked(searchSkills)
+    .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+    .mockResolvedValueOnce(catalog);
+  render(<SkillsView />);
+
+  fireEvent.click(screen.getByTestId("tab-personal"));
+  await waitFor(() => expect(screen.getByTestId("skill-s-weekly-dev")).toBeTruthy());
+
+  // 旧请求返回只包含企业技能的数据，不得覆盖当前个人分组
+  resolveFirst([catalog[0]]);
+  await Promise.resolve();
+  expect(screen.getByTestId("skill-s-weekly-dev")).toBeTruthy();
+  expect(screen.queryByTestId("skill-s-review")).toBeNull();
+});

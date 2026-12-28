@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::task_state::stable_digest64;
+use crate::crypto::sha256_hex;
 
-/// 内容摘要（开发期稳定 64 位摘要；跨平台一致）。
+/// 内容摘要（真实 SHA-256；跨平台一致、抗碰撞）。
 pub fn content_digest(bytes: &[u8]) -> String {
-    format!("dg-{:016x}", stable_digest64(bytes))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -91,7 +91,7 @@ fn make_receipt(req: &PublishRequest) -> PublishReceipt {
         req.target_path.display(),
         req.draft_digest
     );
-    let rid = format!("pub-{:016x}", stable_digest64(digest_input.as_bytes()));
+    let rid = format!("pub-{}", &sha256_hex(digest_input.as_bytes())[..32]);
     PublishReceipt {
         receipt_id: rid,
         request_id: req.request_id.clone(),

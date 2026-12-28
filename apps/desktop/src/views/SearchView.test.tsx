@@ -71,3 +71,21 @@ it("后端失效提示如实展示（AC06B 授权收回场景）", async () => {
   });
   expect(screen.queryByTestId("search-hit")).toBeNull();
 });
+
+it("在途搜索被清除选择后，迟到响应不会回填旧结果", async () => {
+  let resolveSearch!: (v: { hits: { project: string; title: string; file_name: string }[]; notice: string | null }) => void;
+  vi.mocked(searchLocal).mockImplementation(
+    () => new Promise((resolve) => { resolveSearch = resolve; }),
+  );
+  render(<SearchView />);
+  fireEvent.change(screen.getByTestId("search-input"), { target: { value: "迟到" } });
+  fireEvent.click(screen.getByTestId("search-run"));
+  fireEvent.click(screen.getByTestId("search-clear"));
+
+  resolveSearch({
+    hits: [{ project: "云栖庭院", title: "过期结果", file_name: "" }],
+    notice: null,
+  });
+  await Promise.resolve();
+  expect(screen.queryByTestId("search-hit")).toBeNull();
+});

@@ -85,11 +85,17 @@ test("AC02A read_template_summary 返回文件摘要且限制在 workdir 内", a
   await h.close();
 });
 
-test("V2-01 office 角色在 T24 前不持工具，越权调用被拒", async () => {
+test("V2-01/T24 office 角色仅持只读表头工具，越权调用 pi 工具被拒", async () => {
   const wd = await makeWorkdir();
+  await writeFile(path.join(wd, "A_流水.csv"), "门店,日期,单据号,币种,金额\n云栖庭院,2026-12-01,001,CNY,100\n");
   const h = startHost("office", wd);
   const ack = await h.hello();
-  assert.deepEqual(ack.tools, []);
+  assert.deepEqual(ack.tools, ["inspect_table_header"]);
+
+  h.send({ id: "r-ok", type: "tool.call", tool: "inspect_table_header", args: { path: "A_流水.csv" } });
+  const ok = await h.next();
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.result.headers, ["门店", "日期", "单据号", "币种", "金额"]);
 
   h.send({ id: "r3", type: "tool.call", tool: "read_template_summary", args: {} });
   const denied = await h.next();
