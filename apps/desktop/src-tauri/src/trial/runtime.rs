@@ -46,6 +46,35 @@ mod tests {
     }
 
     #[test]
+    fn five_bundled_skill_samples_are_pinned_without_accepting_paths() {
+        let rt = Runtime::development().unwrap();
+        for kind in [
+            "weekly",
+            "minutes",
+            "recon",
+            "weekly-v2",
+            "needs-adaptation",
+        ] {
+            let data = rt.sample_skill(kind).unwrap();
+            if kind == "needs-adaptation" || kind == "weekly-v2" {
+                assert!(data.starts_with(b"PK"));
+            } else {
+                assert!(data.starts_with(b"---"));
+            }
+        }
+        assert!(rt.sample_skill("../weekly").is_err());
+        let sandbox = tempfile::tempdir().unwrap();
+        let bad = Runtime {
+            samples: sandbox.path().to_path_buf(),
+            ..rt
+        };
+        let folder = sandbox.path().join("trial-skills");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("weekly-v2.zip"), b"PK").unwrap();
+        assert!(bad.sample_skill("weekly-v2").is_err());
+    }
+
+    #[test]
     fn fixed_runtime_only_executes_supported_batches_and_rechecks_numbers() {
         let base = tempfile::tempdir().unwrap();
         let root = crate::paths::ensure_data_layout(base.path()).unwrap();
@@ -163,26 +192,30 @@ impl Runtime {
     }
 
     pub(super) fn sample_skill(&self, kind: &str) -> Result<Vec<u8>, String> {
-        let (folder, expected): (&str, &[u8]) = match kind {
+        let (file, expected): (&str, &[u8]) = match kind {
             "weekly" => (
-                "weekly-v1",
+                "weekly-v1/SKILL.md",
                 include_bytes!("../../../../../samples/trial-skills/weekly-v1/SKILL.md"),
             ),
             "recon" => (
-                "recon",
+                "recon/SKILL.md",
                 include_bytes!("../../../../../samples/trial-skills/recon/SKILL.md"),
             ),
             "minutes" => (
-                "minutes",
+                "minutes/SKILL.md",
                 include_bytes!("../../../../../samples/trial-skills/minutes/SKILL.md"),
+            ),
+            "weekly-v2" => (
+                "weekly-v2.zip",
+                include_bytes!("../../../../../samples/trial-skills/weekly-v2.zip"),
+            ),
+            "needs-adaptation" => (
+                "needs-adaptation.zip",
+                include_bytes!("../../../../../samples/trial-skills/needs-adaptation.zip"),
             ),
             _ => return Err("示例技能不存在".into()),
         };
-        let source = self
-            .samples
-            .join("trial-skills")
-            .join(folder)
-            .join("SKILL.md");
+        let source = self.samples.join("trial-skills").join(file);
         let meta = source.symlink_metadata().map_err(|_| MISSING)?;
         if !meta.is_file() || meta.len() != expected.len() as u64 {
             return Err(MISSING.into());

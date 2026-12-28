@@ -101,6 +101,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             workspace_info,
             trial::files::pick_business_files,
+            trial::sample_skill_package,
             trial::search::list_trial_projects,
             trial::search::create_trial_project,
             trial::search::search_trial_jobs,

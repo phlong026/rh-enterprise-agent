@@ -10,6 +10,30 @@ pub(crate) mod search;
 pub(crate) mod session;
 mod transport;
 
+#[tauri::command]
+pub async fn sample_skill_package(
+    app: tauri::AppHandle,
+    kind: String,
+) -> Result<serde_json::Value, String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    blocking(move || {
+        let base = local_root(&app)?;
+        if session::scope(&base)? != "local" {
+            return Err("企业工作区不可导入个人示例".into());
+        }
+        let bytes = runtime::Runtime::from_app(&app)?.sample_skill(&kind)?;
+        let filename = match kind.as_str() {
+            "weekly-v2" => "weekly-v2.zip",
+            "needs-adaptation" => "needs-adaptation.zip",
+            _ => "SKILL.md",
+        };
+        session::with_current(&base, "local", || {
+            Ok(serde_json::json!({"filename":filename,"payload":STANDARD.encode(bytes)}))
+        })
+    })
+    .await
+}
+
 pub use session::{fetch_skill_packages, managed_skill_policy};
 
 pub fn root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
