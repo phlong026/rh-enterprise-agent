@@ -149,7 +149,8 @@ pub(crate) fn installer_check() -> Option<Result<(), String>> {
         let rt = runtime::Runtime::bundled(&resources)?;
         if restart {
             let prior = jobs::restart::pid(&arg)?;
-            let digest = std::env::var("RH_TRIAL_REPORT_SHA256").map_err(|_| "缺少初次验收报告摘要")?;
+            let digest =
+                std::env::var("RH_TRIAL_REPORT_SHA256").map_err(|_| "缺少初次验收报告摘要")?;
             return jobs::restart::verify(&std::env::temp_dir(), prior, &digest, &rt);
         }
         let dest = std::env::temp_dir().join(format!("Ronghe-Trial-Check-{}", std::process::id()));

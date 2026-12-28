@@ -155,3 +155,23 @@ fn restart_rejects_links_even_when_the_content_or_digest_matches() {
     }
     case.check().unwrap();
 }
+
+#[test]
+fn restart_requires_a_closed_database_and_cannot_write_to_the_original() {
+    let case = Demo::new();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side_file = case.db().with_file_name(format!("default.sqlite3{suffix}"));
+        fs::write(&side_file, b"not a closed database").unwrap();
+        assert!(case.check().is_err());
+        assert_eq!(fs::read(&side_file).unwrap(), b"not a closed database");
+        fs::remove_file(side_file).unwrap();
+    }
+    let connection = history(&case.root()).unwrap();
+    assert!(
+        connection
+            .execute("UPDATE recovery_intents SET status='test'", [])
+            .is_err()
+    );
+    drop(connection);
+    case.check().unwrap();
+}
