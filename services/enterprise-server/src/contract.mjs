@@ -34,7 +34,7 @@ export function defaults(role) {
 
 export function baseline(role, mode) {
   const config=defaults(role);
-  config.allowed_tools.push("plan_office");
+  config.allowed_tools.push("plan_office","project_library","project_memory","task_status","recent_drafts");
   if (mode === "demo") config.allowed_models.push("cloud-approved");
   return config;
 }

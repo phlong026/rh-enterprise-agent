@@ -697,3 +697,29 @@ test("T35 植入账号、原文、绝对路径、凭证、模型回复及查单�
   assert.deepEqual((await report()).ledger,{frozen:true,reserved:0,needs_review:0,settled:3});
   assert.equal(s.ctx.getUpstreamCalls(),3);
 });
+
+test("P6 两类岗位的项目资料、项目记忆与两项只读调度权限都需逐项启用",async t=>{
+  const s=await instance(t);
+  const optional=["project_library","project_memory","task_status","recent_drafts"];
+  for(const {role,baseline,config} of (await s.admin("/overview")).data.roles){
+    await s.enroll(identity,role);
+    for(const name of optional){
+      assert.ok(baseline.allowed_tools.includes(name));
+      assert.ok(!config.allowed_tools.includes(name));
+    }
+    const initial=await s.login();
+    const first=(await s.call("/policy",null,initial)).data.policy;
+    assert.deepEqual(first.allowed_tools.filter(tool=>optional.includes(tool)),[]);
+    for(const name of optional){
+      const changed=await s.admin("/role",{role,config:{...config,allowed_tools:[...config.allowed_tools,name]}});
+      assert.equal(changed.status,200);
+      assert.equal((await s.call("/policy",null,initial)).status,403);
+      const p=(await s.call("/policy",null,await s.login())).data.policy;
+      assert.deepEqual(p.allowed_tools.filter(tool=>optional.includes(tool)),[name]);
+      assert.equal(p.revocation_seq,changed.data.revocation_seq);
+      assert.ok(verifyEd25519Hex(s.ctx.publicKeyHex,"rh-policy-v1|"+policyCanonical(p),p.signature));
+    }
+    assert.equal((await s.admin("/role",{role,config:{...config,allowed_tools:["project_write"]}})).status,400);
+    assert.equal((await s.admin("/role",{role,config})).status,200);
+  }
+});
