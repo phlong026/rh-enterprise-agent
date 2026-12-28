@@ -18,7 +18,7 @@ pub struct Receipt {
 pub struct Batch {
     pub digest: String,
     pub started: u64,
-    actions: Vec<String>,
+    pub(super) actions: Vec<String>,
     pub completed: Vec<Receipt>,
     pub rejected: String,
     pub checklist: Vec<String>,
@@ -33,12 +33,14 @@ enum Action {
     Verify,
 }
 
+pub(super) const VERIFY: &str = "独立复核草稿关键数据";
+
 impl Action {
     fn label(&self) -> String {
         match self {
             Self::Read => "核对所选原件的内容摘要".into(),
             Self::Build => "生成本机办公草稿".into(),
-            Self::Verify => "独立复核草稿关键数据".into(),
+            Self::Verify => VERIFY.into(),
             Self::Step(step) => match step {
                 Tool::RequireColumns { source, .. } => format!("检查表格 {source} 的必需列"),
                 Tool::RequirePhotos { count } => format!("检查 {count} 张现场照片"),
@@ -384,6 +386,17 @@ pub(super) fn execute_checked(
             .iter()
             .map(|(name, _)| office::extension(name))
             .collect::<Vec<_>>();
+        session::with_current(root, scope, || {
+            persist(
+                store,
+                r,
+                "preparing",
+                "model.planning",
+                "材料预审通过，向本机模型核对处理方案",
+                None,
+            )
+        })?;
+        let cancelled = || !current(store, root, scope, &r.job.head.id, r.job.head.generation);
         let (kind, response) = model::plan(port, &formats, cancelled)?;
         if kind != skill.kind {
             return Err("模型建议与指定技能冲突。请核对文件后使用指定技能".into());

@@ -20,6 +20,9 @@ use std::{
     sync::{LazyLock, Mutex},
 };
 pub(super) mod installed;
+mod progress;
+pub(crate) use progress::observe_changes;
+use progress::{Progress, Reviewing};
 pub(super) mod restart;
 #[cfg(test)]
 mod tests;
@@ -46,6 +49,8 @@ pub struct NewJob {
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Header {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Progress>,
     pub title: String,
     pub project: String,
     pub status: String,
@@ -192,8 +197,11 @@ pub(super) fn list(store: &Store) -> Result<Vec<Header>, String> {
     let rows = stmt
         .query_map([], |r| r.get::<_, String>(0))
         .map_err(|_| DB)?;
-    rows.map(|r| serde_json::from_str(&r.map_err(|_| DB)?).map_err(|_| INVALID.into()))
-        .collect()
+    let mut heads = rows
+        .map(|r| serde_json::from_str(&r.map_err(|_| DB)?).map_err(|_| INVALID.to_owned()))
+        .collect::<Result<Vec<Header>, String>>()?;
+    Reviewing::display(store, &mut heads)?;
+    Ok(heads)
 }
 
 fn artifact(store: &Store, job: &Job) -> Result<Vec<u8>, String> {
@@ -223,6 +231,7 @@ fn persist(
     let prior = record.job.head.generation;
     record.job.head.generation += 1;
     record.job.head.status = status.to_owned();
+    record.job.head.progress = Progress::committed(&record.job, status, event);
     record.job.head.updated_at = now();
     record.step(description);
     let h = &record.job.head;
@@ -304,7 +313,9 @@ fn persist(
         ],
     )
     .map_err(|_| DB)?;
-    tx.commit().map_err(|_| DB.to_owned())
+    tx.commit().map_err(|_| DB.to_owned())?;
+    progress::changed();
+    Ok(())
 }
 
 fn snapshot(store: &Store, id: &str, revision: u32) -> Result<Job, String> {
@@ -932,6 +943,7 @@ fn review_model(
         cost_cents: None,
         revision: r.job.head.revision,
     });
+    let _running = Reviewing::begin(&store, &r.job.head)?;
     session::with_current(root, &scope, || {
         persist(
             &store,
@@ -1237,9 +1249,10 @@ fn read_view(root: &Path, id: &str, revision: Option<u32>) -> Result<Job, String
     if current.sha256.is_empty() && current.preview.is_null() {
         return Ok(record.job);
     }
-    let check = verify_preview(root, &record, current)
-        .and_then(|_| artifact(&store, current).map(|_| ()));
+    let check =
+        verify_preview(root, &record, current).and_then(|_| artifact(&store, current).map(|_| ()));
     let mut job = record.job;
+    Reviewing::display(&store, std::slice::from_mut(&mut job.head))?;
     if let Err(reason) = check {
         // 只清理本次显示副本。避免读取缓存的数字、正文、模板说明与照片，同时保留查单能力。
         job.unavailable = Some(true);

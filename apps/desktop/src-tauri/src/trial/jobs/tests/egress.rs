@@ -126,7 +126,13 @@ fn blocked_before_network(root: &Path, rt: &Runtime) {
     assert!(changed.can_finalize);
     std::fs::write(path, "替换后的合成收款资料").unwrap();
     assert!(review_at(root, &changed, port).is_err());
-    assert!(load(&open(root).unwrap(), &changed.head.id).unwrap().job.inference.is_none());
+    assert!(
+        load(&open(root).unwrap(), &changed.head.id)
+            .unwrap()
+            .job
+            .inference
+            .is_none()
+    );
     super::preflight::bad_materials(Some(port));
     super::preflight::skill_only_column(port);
     let b = create(root, rt, req("recon"), sample(rt, "B")).unwrap();
@@ -184,6 +190,10 @@ fn cancel_while_waiting(root: &Path, rt: &Runtime) {
         signal("held");
         let before = load(&open(root).unwrap(), &id).unwrap().job;
         assert_eq!(before.head.status, "preparing");
+        let planning = serde_json::to_value(&before.head).unwrap();
+        assert_eq!(planning["progress"]["phase"], "planning");
+        assert_eq!(planning["progress"]["completed"], 0);
+        assert_eq!(planning["progress"]["total"], 3);
         let stopped = act(root, &id, before.head.generation, "cancel").unwrap();
         signal("release");
         assert_eq!(worker.join().unwrap().unwrap().head.status, "cancelled");
@@ -198,6 +208,15 @@ fn cancel_while_waiting(root: &Path, rt: &Runtime) {
         signal("held");
         let before = load(&open(root).unwrap(), &j.head.id).unwrap().job;
         assert_eq!(before.inference.as_ref().unwrap().status, "pending");
+        let review = read_view(root, &j.head.id, None).unwrap();
+        let waiting = serde_json::to_value(&review.head).unwrap();
+        assert_eq!(waiting["progress"]["phase"], "inference");
+        let list_row = list(&open(root).unwrap())
+            .unwrap()
+            .into_iter()
+            .find(|h| h.id == j.head.id)
+            .unwrap();
+        assert_eq!(serde_json::to_value(list_row).unwrap(), waiting);
         let stopped = act(root, &j.head.id, before.head.generation, "check_model").unwrap();
         signal("release");
         assert!(worker.join().unwrap().is_err());

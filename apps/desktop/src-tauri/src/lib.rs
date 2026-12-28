@@ -109,6 +109,7 @@ pub fn run() {
         .setup(|app| {
             // 冷启动即建立独立数据根；隔离自检失败则拒绝启动（AC01B）。
             trial::local_root(app.handle())?;
+            trial::jobs::observe_changes(app.handle());
             skill_runtime::start_inspection();
             planner::start(app.handle().clone())?;
             Ok(())
