@@ -37,8 +37,8 @@ impl SidecarRole {
     /// 宿主侧工具白名单；子进程按 docs/protocol.md 双端校验
     pub fn allowed_tools(self) -> &'static [&'static str] {
         match self {
-            Self::Pi => &["read_template_summary", "list_local_files"],
-            Self::Office => &["inspect_table_header"],
+            Self::Pi => &["read_template_summary", "list_local_files", "plan_office"],
+            Self::Office => &["inspect_table_header", "validate_office_result"],
             Self::Test => &["echo", "slow", "emit_events"],
         }
     }
@@ -199,7 +199,13 @@ pub struct SidecarSession {
 
 impl SidecarSession {
     pub fn start(cfg: SidecarConfig) -> Result<Self, SidecarError> {
-        let mut child = Command::new(&cfg.program)
+        let mut command = Command::new(&cfg.program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        let mut child = command
             .arg(&cfg.script)
             .current_dir(&cfg.workdir)
             .env_clear()
@@ -439,10 +445,19 @@ impl SidecarSession {
             .child
             .as_mut()
             .ok_or_else(|| SidecarError::Protocol("子进程已被回收".into()))?;
-        child
-            .wait()
-            .map(|status| status.code())
-            .map_err(|e| SidecarError::Protocol(format!("wait 失败: {e}")))
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()
+                .map_err(|e| SidecarError::Protocol(format!("wait 失败: {e}")))? {
+                self.child.take();
+                return Ok(status.code());
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                self.kill_child();
+                return Err(SidecarError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn kill_child(&mut self) {
@@ -465,6 +480,18 @@ impl Drop for SidecarSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reaps_nonresponsive_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stuck.mjs");
+        std::fs::write(&script, r#"process.stdin.once('data',()=>{console.log(JSON.stringify({type:'helloAck',role:'test',v:1,tools:[]}));setTimeout(()=>process.exit(0),3200)})"#).unwrap();
+        let mut cfg = test_cfg(SidecarRole::Test);
+        cfg.script = script;
+        let mut session = SidecarSession::start(cfg).unwrap();
+        assert!(matches!(session.shutdown(), Err(SidecarError::Timeout)));
+        assert!(session.child.is_none());
+    }
 
     fn mock_agent_script() -> PathBuf {
         normalize_path(

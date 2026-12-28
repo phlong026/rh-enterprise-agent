@@ -11,8 +11,8 @@ export const PROTOCOL_VERSION = 1;
 
 /** 角色工具清单：宿主与这里双端校验；越权调用一律拒绝 */
 const TOOL_ALLOWLIST = {
-  pi: ["read_template_summary", "list_local_files"],
-  office: ["inspect_table_header"],
+  pi: ["read_template_summary", "list_local_files", "plan_office"],
+  office: ["inspect_table_header", "validate_office_result"],
 };
 
 const MAX_LIST = 100;
@@ -33,6 +33,42 @@ function resolveInsideWorkdir(rel) {
 }
 
 const TOOLS = {
+  async plan_office(args) {
+    const { proposal, formats } = args;
+    if (Object.keys(args).length !== 2 || !Array.isArray(formats)) throw Error("invalid_batch");
+    const table = x => x === "xlsx" || x === "csv";
+    let format;
+    if (proposal === "recon" && formats.length === 2 && formats.every(table)) format = "xlsx";
+    if (proposal === "weekly" && formats.length <= 3 && table(formats[0])
+        && formats.slice(1).every(x => ["png","jpeg","jpg"].includes(x))) format = "pptx";
+    if (proposal === "minutes" && formats.length === 1 && ["txt","md","docx"].includes(formats[0])) format = "docx";
+    if (!format) throw Error("invalid_batch");
+    return {kind:proposal, format, input_count:formats.length, approval:"preview_only"};
+  },
+  async validate_office_result(args) {
+    const { kind } = args;
+    if (kind === "recon") {
+      const sum = rows => {
+        if (!Array.isArray(rows) || !rows.length || !rows.every(Number.isSafeInteger)) throw Error("invalid_amounts");
+        return rows.reduce((total,next) => total + BigInt(next), 0n);
+      };
+      const delta = sum(args.flow) - sum(args.ledger);
+      if (!Number.isSafeInteger(args.net) || delta !== BigInt(args.net)) throw Error("amount_mismatch");
+      return {kind,net:args.net};
+    }
+    if (kind === "weekly") {
+      const {actual,previous,planned,previous_delta,planned_delta,pages} = args;
+      const basis = x => Math.round(x*100);
+      if (pages !== 6 || ![actual,previous,planned].every(x => Number.isFinite(x) && x>=0 && x<=100)
+          || ![previous_delta,planned_delta].every(Number.isFinite)
+          || basis(actual)-basis(previous)!==basis(previous_delta)
+          || basis(actual)-basis(planned)!==basis(planned_delta)) throw Error("progress_mismatch");
+      return {kind,pages};
+    }
+    if (kind === "minutes" && Array.isArray(args.numbering) && args.numbering.length===args.count
+        && args.numbering.every((n,i)=>n===i+1)) return {kind,count:args.count};
+    throw Error("invalid_result");
+  },
   async read_template_summary(args) {
     const target = resolveInsideWorkdir(args.path);
     const info = await stat(target);

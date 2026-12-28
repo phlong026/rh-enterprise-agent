@@ -19,8 +19,9 @@
 ## 权限与边界
 
 - 角色工具清单（默认）：
-  - `pi`：`read_template_summary`、`list_local_files`
-  - `office`：空（P4 / T24 起按角色补充）
+  - `pi` 可用 `read_template_summary`、`list_local_files` 与 `plan_office`。
+  - `office` 可用 `inspect_table_header` 与 `validate_office_result`。
+- 试用版的规划角色沿用项目自带的 JSON 行协议。模型出口由 Rust 持有。规划工具只核对格式清单和固定提案，返回草稿动作，不负责写入，也没有通用脚本入口。办公工具仅接收复核需要的数值与序号。此次扩充白名单不改变 v1 消息结构。
 - 双端校验：宿主在转发前按角色过滤，子进程再次校验；越权一律 `tool_not_permitted_for_role`。
 - 文件访问限制在 `hello.workdir` 之内；只读；不发起任何网络请求（V2-01）。
 - 环境：子进程环境仅保留最小白名单（Windows 进程创建所需变量），不含 `PATH`，
@@ -31,4 +32,4 @@
 - 握手超时（默认 10s）未收到 `helloAck`：强杀，`HandshakeTimeout`。
 - 单步默认超时 90s（PDF 模块 A）；测试用短超时。
 - `cancel` 后宿主可 `kill`；被中断的调用返回 `Interrupted`，不自动重试、不自动重启子进程。
-- stdin EOF → 子进程以 0 退出；宿主 Drop 时 kill + wait，保证进程树归零（AC02A/B）。
+- 正常关闭 stdin 后等待 2 秒。超时则终止并回收子进程，向上层返回超时（AC02A/B）。
