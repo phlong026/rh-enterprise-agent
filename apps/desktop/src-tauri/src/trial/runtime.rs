@@ -1,7 +1,7 @@
 //! 应用只启动随包运行时。调试和测试构建可复用工作区已有的 Node。
 use super::session;
 use crate::{
-    crypto::{random_token, sha256_hex},
+    crypto::random_token,
     office::Draft,
     sidecar::{self, SidecarConfig, SidecarRole, SidecarSession},
 };
@@ -14,6 +14,36 @@ use std::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_check_is_bounded_and_rejects_invalid_or_interrupted_files() {
+        use std::io::{self, Read};
+        struct Bounded<'a>(&'a [u8]);
+        impl Read for Bounded<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                assert!(out.len() <= 64 * 1024, "运行时完整性检查必须分块读取");
+                self.0.read(out)
+            }
+            fn read_to_end(&mut self, _: &mut Vec<u8>) -> io::Result<usize> {
+                panic!("不能整包读入内存")
+            }
+        }
+        let bytes = vec![0x2a; 256 * 1024 + 11];
+        let digest = crate::crypto::sha256_hex(&bytes);
+        verify_program(Bounded(&bytes), &digest).unwrap();
+        assert_eq!(
+            verify_program(Bounded(&bytes[..bytes.len() - 1]), &digest),
+            Err(MISSING)
+        );
+        struct Interrupted;
+        impl Read for Interrupted {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("I/O"))
+            }
+        }
+        let interrupted = (&bytes[..]).chain(Interrupted);
+        assert_eq!(verify_program(interrupted, &digest), Err(MISSING));
+    }
 
     #[test]
     fn fixed_runtime_only_executes_supported_batches_and_rechecks_numbers() {
@@ -52,6 +82,18 @@ mod tests {
 const MISSING: &str = "随包办公运行时缺失或未通过完整性检查，请使用完整安装包";
 const HOST_BYTES: &[u8] = include_bytes!("../../../../../packages/agent-host/agent-host.mjs");
 
+fn verify_program(mut reader: impl std::io::Read, expected: &str) -> Result<(), &'static str> {
+    use sha2::{Digest, Sha256};
+
+    // 随包 Node 可超过 100 MiB。校验按流读取，只有读到 EOF 才核对摘要。
+    let mut digest = Sha256::new();
+    std::io::copy(&mut reader, &mut digest).map_err(|_| MISSING)?;
+    if format!("{:x}", digest.finalize()) != expected {
+        return Err(MISSING);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(super) struct Runtime {
     program: PathBuf,
@@ -68,9 +110,10 @@ impl Runtime {
             return Err(MISSING.into());
         }
         let expected = option_env!("RH_BUNDLED_NODE_SHA256").ok_or(MISSING)?;
-        if sha256_hex(&std::fs::read(&program).map_err(|_| MISSING)?) != expected {
-            return Err(MISSING.into());
-        }
+        verify_program(
+            std::fs::File::open(&program).map_err(|_| MISSING)?,
+            expected,
+        )?;
         Ok(Self {
             program,
             script,
