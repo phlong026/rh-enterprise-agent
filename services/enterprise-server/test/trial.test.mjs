@@ -458,7 +458,7 @@ test("T31 旧版专用库升级只接受管理员核对过的原始签名，失�
   const prior=new DatabaseSync(s.options.database);
   try {
     prior.prepare("ATTACH DATABASE ? AS journal").run(s.options.database+".journal.db");
-    prior.exec("BEGIN; DROP TABLE rh_signer_pin; DROP TABLE journal.rh_signer; UPDATE rh_profile SET revision=1; COMMIT;");
+    prior.exec("BEGIN; DROP TABLE rh_skill_targets; DROP TABLE rh_signer_pin; DROP TABLE journal.rh_signer; UPDATE rh_profile SET revision=1; COMMIT;");
   } finally {prior.close();}
   await assert.rejects(s.launch,/旧库/);
   await s.close();
@@ -644,7 +644,7 @@ test("T35 诊断仅允许管理员手动获取固定数字与流水状态，拒�
   await s.admin("/overview");assert.equal((await audit()).length,0);
   const result=await s.admin(route,manual);
   assert.equal(result.status,200);
-  assert.deepEqual(result.data,{format_version:1,schema_version:2,revocation_seq:2,users:1,devices:1,
+  assert.deepEqual(result.data,{format_version:1,schema_version:3,revocation_seq:2,users:1,devices:1,
     denied_requests:5,ledger:{frozen:false,reserved:0,needs_review:0,settled:0}});
   const exported=await audit();
   assert.equal(exported.length,1);
@@ -689,7 +689,7 @@ test("T35 植入账号、原文、绝对路径、凭证、模型回复及查单�
     before=await report();
   }finally{release.resolve({output:"MODEL-LATE-MARKER"});}
   assert.equal((await inFlight).status,200);
-  assert.deepEqual(before,{format_version:1,schema_version:2,revocation_seq:2,users:1,devices:1,
+  assert.deepEqual(before,{format_version:1,schema_version:3,revocation_seq:2,users:1,devices:1,
     denied_requests:0,ledger:{frozen:true,reserved:1,needs_review:1,settled:1}});
   const resolved=await s.admin("/resolve",{request_id:pending.data.request_id,payload_digest:pending.data.payload_digest,
     settled_cents:0,evidence_id:"EVIDENCE-MARKER"});

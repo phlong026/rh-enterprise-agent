@@ -20,7 +20,7 @@ FILES = {
 for part in ("access", "admin", "app", "billing", "contract", "crypto", "database", "postgres", "signing", "upstream"):
     rel = SERVICE + "src/" + part + ".mjs"
     FILES[rel] = REPO / rel
-for part in ("trial-v1.sql", "trial-v2.sql"):
+for part in ("trial-v1.sql", "trial-v2.sql", "trial-v3.sql"):
     rel = SERVICE + "deploy/" + part
     FILES[rel] = REPO / rel
 for part in ("index.html", "style.css", "app.js"):

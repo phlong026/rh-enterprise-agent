@@ -15,6 +15,7 @@ services:
       - "127.0.0.1:8443:443"
     volumes:
       - ../src:/srv/services/enterprise-server/src:ro
+      - ./trial-v3.sql:/srv/services/enterprise-server/deploy/trial-v3.sql:ro
       - ./trial-v2.sql:/srv/services/enterprise-server/deploy/trial-v2.sql:ro
       - ./trial-v1.sql:/srv/services/enterprise-server/deploy/trial-v1.sql:ro
       - ../../../apps/admin-web:/srv/apps/admin-web:ro
