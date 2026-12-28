@@ -163,11 +163,13 @@ pub fn publish(
     if !parent.exists() {
         return Err(format!("目标目录不存在: {}", parent.display()));
     }
-    let tmp_path = parent.join(format!(
-        ".publish-{}-{}.tmp",
-        req.request_id,
-        &req.draft_digest[..req.draft_digest.len().min(8)]
-    ));
+    let safe_digest: String = req
+        .draft_digest
+        .chars()
+        .take(16)
+        .map(|c| if matches!(c, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .collect();
+    let tmp_path = parent.join(format!(".publish-{}-{safe_digest}.tmp", req.request_id));
     let _ = fs::remove_file(&tmp_path);
 
     // 模拟磁盘满：写入失败 → 清理临时文件、不发布

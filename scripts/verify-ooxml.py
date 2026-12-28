@@ -46,9 +46,10 @@ def main() -> None:
             )
         elif p.suffix == ".pptx":
             slides = sorted(n for n in names if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+            media = sorted(n for n in names if n.startswith("ppt/media/"))
             if len(slides) != 6:
                 raise ValueError(f"{p.name}: 期望 6 页幻灯片，实际 {len(slides)} 页")
-            print(f"[OK PPTX] {p.name} | slides={len(slides)} | xml_parts={len(names)}")
+            print(f"[OK PPTX] {p.name} | slides={len(slides)} | media={len(media)} | xml_parts={len(names)}")
         elif p.suffix == ".docx":
             if "word/document.xml" not in names:
                 raise ValueError(f"{p.name}: 缺少 word/document.xml")

@@ -36,15 +36,17 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
-fn pack_entries(files: &[(&str, String)]) -> Result<Vec<u8>, String> {
+fn pack_entries(files: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
         for (path, content) in files {
             zip.start_file(*path, opts)
                 .map_err(|e| format!("写入 OOXML 条目 {path} 失败: {e}"))?;
-            zip.write_all(content.as_bytes())
+            zip.write_all(content)
                 .map_err(|e| format!("写入 OOXML 内容 {path} 失败: {e}"))?;
         }
         zip.finish()
@@ -176,6 +178,8 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
   <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
   <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
   <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+  <dxfs count="0"/>
 </styleSheet>"#;
 
     let sheet1 = format!(
@@ -185,23 +189,33 @@ pub fn build_recon_xlsx(result: &ReconResult) -> Result<Vec<u8>, String> {
 </worksheet>"#
     );
 
+    let s1 = sheet1.into_bytes();
     pack_entries(&[
-        ("[Content_Types].xml", content_types.to_string()),
-        ("_rels/.rels", root_rels.to_string()),
-        ("xl/workbook.xml", workbook.to_string()),
-        ("xl/_rels/workbook.xml.rels", workbook_rels.to_string()),
-        ("xl/styles.xml", styles.to_string()),
-        ("xl/worksheets/sheet1.xml", sheet1),
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+        ("xl/styles.xml", styles.as_bytes()),
+        ("xl/worksheets/sheet1.xml", &s1),
     ])
 }
 
-/// T26/T28b：生成真实 `.pptx` 六页工程周报演示文稿（OOXML PresentationML）。
+/// T26/T28b：生成真实 `.pptx` 六页工程周报演示文稿（不含媒体二进制的兼容入口）。
 pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
-    let mut owned: Vec<(String, String)> = Vec::new();
+    build_weekly_pptx_with_media(pages, &[])
+}
+
+/// T26/T28b：生成真实 `.pptx` 六页工程周报演示文稿，可选将本地 PNG 现场照片真实嵌入第 4 页。
+pub fn build_weekly_pptx_with_media(
+    pages: &[ReportPage],
+    media_pngs: &[(String, Vec<u8>)],
+) -> Result<Vec<u8>, String> {
+    let mut owned: Vec<(String, Vec<u8>)> = Vec::new();
 
     let mut slide_overrides = String::new();
     let mut sld_id_lst = String::new();
     let mut pres_rels_extra = String::new();
+    let mut has_png = false;
 
     for (i, page) in pages.iter().enumerate() {
         let num = i + 1;
@@ -238,6 +252,33 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
             body_paras.push_str(r#"<a:p><a:r><a:rPr lang="zh-CN" sz="1400"/><a:t>（无明细）</a:t></a:r></a:p>"#);
         }
 
+        // 第 4 页（Photos）：如提供了真实 PNG 字节，则写入 ppt/media/ 并生成 <p:pic>
+        let mut pic_xml = String::new();
+        let mut extra_rels = String::new();
+        if num == 4 && !media_pngs.is_empty() {
+            has_png = true;
+            for (mi, (name, bytes)) in media_pngs.iter().enumerate() {
+                let mnum = mi + 1;
+                let media_path = format!("ppt/media/image{mnum}.png");
+                owned.push((media_path, bytes.clone()));
+                let rel_id = format!("rIdImg{mnum}");
+                extra_rels.push_str(&format!(
+                    r#"  <Relationship Id="{rel_id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image{mnum}.png"/>
+"#
+                ));
+                let x_off = 609_600 + (mi as i64) * 3_800_000;
+                pic_xml.push_str(&format!(
+                    r#"<p:pic>
+        <p:nvPicPr><p:cNvPr id="{}" name="{}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="{rel_id}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:spPr><a:xfrm><a:off x="{x_off}" y="3048000"/><a:ext cx="3429000" cy="2143125"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+      </p:pic>"#,
+                    10 + mnum,
+                    xml_escape(name)
+                ));
+            }
+        }
+
         let slide_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
@@ -252,9 +293,10 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
       </p:sp>
       <p:sp>
         <p:nvSpPr><p:cNvPr id="3" name="Content"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-        <p:spPr><a:xfrm><a:off x="609600" y="1524000"/><a:ext cx="7924800" cy="4572000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
+        <p:spPr><a:xfrm><a:off x="609600" y="1524000"/><a:ext cx="7924800" cy="1400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
         <p:txBody><a:bodyPr/><a:lstStyle/>{body_paras}</p:txBody>
       </p:sp>
+      {pic_xml}
     </p:spTree>
   </p:cSld>
   <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
@@ -262,17 +304,24 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
             xml_escape(&page.title)
         );
 
-        owned.push((format!("ppt/slides/slide{num}.xml"), slide_xml));
+        owned.push((format!("ppt/slides/slide{num}.xml"), slide_xml.into_bytes()));
         owned.push((
             format!("ppt/slides/_rels/slide{num}.xml.rels"),
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
-</Relationships>"#
-                .to_string(),
+{extra_rels}</Relationships>"#
+            )
+            .into_bytes(),
         ));
     }
 
+    let png_default = if has_png {
+        "  <Default Extension=\"png\" ContentType=\"image/png\"/>\n"
+    } else {
+        ""
+    };
     owned.push((
         "[Content_Types].xml".into(),
         format!(
@@ -280,21 +329,22 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
   <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
+{png_default}  <Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>
   <Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>
   <Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>
   <Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>
 {slide_overrides}</Types>"#
-        ),
+        )
+        .into_bytes(),
     ));
 
     owned.push((
         "_rels/.rels".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/>
 </Relationships>"#
-            .into(),
+            .to_vec(),
     ));
 
     owned.push((
@@ -308,7 +358,8 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
   <p:sldSz cx="9144000" cy="6858000" type="screen4x3"/>
   <p:notesSz cx="6858000" cy="9144000"/>
 </p:presentation>"#
-        ),
+        )
+        .into_bytes(),
     ));
 
     owned.push((
@@ -319,52 +370,53 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>
 {pres_rels_extra}</Relationships>"#
-        ),
+        )
+        .into_bytes(),
     ));
 
     owned.push((
         "ppt/slideMasters/slideMaster1.xml".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sldMaster xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
   <p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>
   <p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>
 </p:sldMaster>"#
-            .into(),
+            .to_vec(),
     ));
 
     owned.push((
         "ppt/slideMasters/_rels/slideMaster1.xml.rels".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="../theme/theme1.xml"/>
 </Relationships>"#
-            .into(),
+            .to_vec(),
     ));
 
     owned.push((
         "ppt/slideLayouts/slideLayout1.xml".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sldLayout xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" type="blank" preserve="1">
   <p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr/></p:spTree></p:cSld>
   <p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>
 </p:sldLayout>"#
-            .into(),
+            .to_vec(),
     ));
 
     owned.push((
         "ppt/slideLayouts/_rels/slideLayout1.xml.rels".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>
 </Relationships>"#
-            .into(),
+            .to_vec(),
     ));
 
     owned.push((
         "ppt/theme/theme1.xml".into(),
-        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="RongHe">
   <a:themeElements>
     <a:clrScheme name="RongHe">
@@ -387,13 +439,10 @@ pub fn build_weekly_pptx(pages: &[ReportPage]) -> Result<Vec<u8>, String> {
     </a:fmtScheme>
   </a:themeElements>
 </a:theme>"#
-            .into(),
+            .to_vec(),
     ));
 
-    let refs: Vec<(&str, String)> = owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.clone()))
-        .collect();
+    let refs: Vec<(&str, &[u8])> = owned.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
     pack_entries(&refs)
 }
 
@@ -469,12 +518,13 @@ pub fn build_minutes_docx(minutes: &RenderedMinutes) -> Result<Vec<u8>, String> 
   <w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:eastAsia="Microsoft YaHei" w:ascii="Microsoft YaHei"/><w:sz w:val="22"/></w:rPr></w:rPrDefault></w:docDefaults>
 </w:styles>"#;
 
+    let doc_bytes = document.into_bytes();
     pack_entries(&[
-        ("[Content_Types].xml", content_types.to_string()),
-        ("_rels/.rels", root_rels.to_string()),
-        ("word/document.xml", document),
-        ("word/_rels/document.xml.rels", doc_rels.to_string()),
-        ("word/styles.xml", styles.to_string()),
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", root_rels.as_bytes()),
+        ("word/document.xml", &doc_bytes),
+        ("word/_rels/document.xml.rels", doc_rels.as_bytes()),
+        ("word/styles.xml", styles.as_bytes()),
     ])
 }
 
@@ -592,5 +642,17 @@ mod tests {
             .unwrap();
         assert!(xml.contains("小林"));
         assert!(xml.contains("待补"));
+    }
+
+    #[test]
+    fn ooxml_导出确定性_连续两次生成字节与摘要完全一致() {
+        let rendered = RenderedMinutes {
+            title: "确定性测试".into(),
+            actions: vec![],
+        };
+        let b1 = build_minutes_docx(&rendered).unwrap();
+        let b2 = build_minutes_docx(&rendered).unwrap();
+        assert_eq!(b1, b2);
+        assert_eq!(crate::crypto::sha256_hex(&b1), crate::crypto::sha256_hex(&b2));
     }
 }

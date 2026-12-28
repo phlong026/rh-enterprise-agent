@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 /// 当前程序支持的 schema 版本；降低版本号的迁移不支持（不可逆）。
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// 标识约束：租户/用户只允许字母数字下划线连字符，防止路径穿越与跨库引用。
 fn valid_id(id: &str) -> bool {
@@ -132,6 +132,36 @@ CREATE TABLE IF NOT EXISTS recovery_intents (
 CREATE INDEX IF NOT EXISTS idx_intents_task ON recovery_intents (tenant, subject, task_id);
 "#;
 
+/// v4：项目资料检索（T37）与可控记忆（T38）持久化。
+/// 撤权/删除直接清理派生文本；个人/项目记忆严格隔离，企业规则优先。
+const SCHEMA_V4: &str = r#"
+CREATE TABLE IF NOT EXISTS project_docs (
+  doc_id TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  project TEXT NOT NULL,
+  title TEXT NOT NULL,
+  content TEXT NOT NULL,
+  version TEXT NOT NULL,
+  authorized INTEGER NOT NULL DEFAULT 1,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, subject, doc_id)
+);
+CREATE TABLE IF NOT EXISTS user_memories (
+  memory_id TEXT NOT NULL,
+  tenant TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  project TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL CHECK (scope IN ('enterprise', 'project', 'personal')),
+  mem_key TEXT NOT NULL,
+  mem_value TEXT NOT NULL,
+  source TEXT NOT NULL,
+  expires_at INTEGER,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (tenant, subject, memory_id)
+);
+"#;
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -174,6 +204,7 @@ fn open_connection(
         conn.execute_batch(SCHEMA_V1).map_err(StoreError::from)?;
         conn.execute_batch(SCHEMA_V2).map_err(StoreError::from)?;
         conn.execute_batch(SCHEMA_V3).map_err(StoreError::from)?;
+        conn.execute_batch(SCHEMA_V4).map_err(StoreError::from)?;
         set_schema_version(&conn, SCHEMA_VERSION)?;
         return Ok(conn);
     }
@@ -210,6 +241,7 @@ fn open_connection(
                 1 => SCHEMA_V1,
                 2 => SCHEMA_V2,
                 3 => SCHEMA_V3,
+                4 => SCHEMA_V4,
                 other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
             })
             .map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
@@ -651,6 +683,215 @@ impl Store {
         }
         Ok(out)
     }
+
+    // ---- T37 项目资料检索（AC37A/B）----
+
+    pub fn upsert_project_doc(
+        &self,
+        doc_id: &str,
+        project: &str,
+        title: &str,
+        content: &str,
+        version: &str,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO project_docs (doc_id, tenant, subject, project, title, content, version, authorized, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+                 ON CONFLICT(tenant, subject, doc_id) DO UPDATE SET
+                   project = excluded.project,
+                   title = excluded.title,
+                   content = excluded.content,
+                   version = excluded.version,
+                   authorized = 1,
+                   updated_at = excluded.updated_at",
+                rusqlite::params![doc_id, self.tenant, self.subject, project, title, content, version, now_ms()],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    /// 撤权并物理清除派生正文数据（AC37B：不留旧摘要/旧引用）。
+    pub fn revoke_project_doc(&self, doc_id: &str) -> Result<usize, StoreError> {
+        let changed = self
+            .conn
+            .execute(
+                "DELETE FROM project_docs WHERE tenant = ?1 AND subject = ?2 AND doc_id = ?3",
+                rusqlite::params![self.tenant, self.subject, doc_id],
+            )
+            .map_err(StoreError::from)?;
+        Ok(changed)
+    }
+
+    pub fn search_project_docs(
+        &self,
+        keyword: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<ProjectDocHit>, StoreError> {
+        let q = keyword.trim().to_lowercase();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT doc_id, project, title, content, version
+                 FROM project_docs
+                 WHERE tenant = ?1 AND subject = ?2 AND authorized = 1
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })
+            .map_err(StoreError::from)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (doc_id, doc_proj, title, content, version) = row.map_err(StoreError::from)?;
+            if let Some(p) = project {
+                if !p.is_empty() && doc_proj != p {
+                    continue;
+                }
+            }
+            for (idx, line) in content.lines().enumerate() {
+                if line.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) {
+                    out.push(ProjectDocHit {
+                        doc_id: doc_id.clone(),
+                        project: doc_proj.clone(),
+                        title: title.clone(),
+                        version: version.clone(),
+                        snippet: line.trim().to_string(),
+                        citation: format!("{doc_id}#L{}", idx + 1),
+                    });
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // ---- T38 可控记忆（AC38A/B）----
+
+    pub fn upsert_memory(&self, row: &MemoryRow) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT INTO user_memories (memory_id, tenant, subject, project, scope, mem_key, mem_value, source, expires_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(tenant, subject, memory_id) DO UPDATE SET
+                   project = excluded.project,
+                   scope = excluded.scope,
+                   mem_key = excluded.mem_key,
+                   mem_value = excluded.mem_value,
+                   source = excluded.source,
+                   expires_at = excluded.expires_at,
+                   updated_at = excluded.updated_at",
+                rusqlite::params![
+                    row.memory_id,
+                    self.tenant,
+                    self.subject,
+                    row.project,
+                    row.scope,
+                    row.key,
+                    row.value,
+                    row.source,
+                    row.expires_at,
+                    now_ms()
+                ],
+            )
+            .map_err(StoreError::from)?;
+        Ok(())
+    }
+
+    pub fn delete_memory(&self, memory_id: &str) -> Result<usize, StoreError> {
+        self.conn
+            .execute(
+                "DELETE FROM user_memories WHERE tenant = ?1 AND subject = ?2 AND memory_id = ?3",
+                rusqlite::params![self.tenant, self.subject, memory_id],
+            )
+            .map_err(StoreError::from)
+    }
+
+    /// 返回当前身份 + 项目下生效的记忆，同名键严格按 enterprise > project > personal 优先，自动剔除过期项。
+    pub fn list_effective_memories(&self, project: &str, now_ms_val: i64) -> Result<Vec<MemoryRow>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT memory_id, project, scope, mem_key, mem_value, source, expires_at
+                 FROM user_memories
+                 WHERE tenant = ?1 AND subject = ?2
+                 ORDER BY updated_at DESC",
+            )
+            .map_err(StoreError::from)?;
+        let rows = stmt
+            .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+                Ok(MemoryRow {
+                    memory_id: r.get(0)?,
+                    project: r.get(1)?,
+                    scope: r.get(2)?,
+                    key: r.get(3)?,
+                    value: r.get(4)?,
+                    source: r.get(5)?,
+                    expires_at: r.get(6)?,
+                })
+            })
+            .map_err(StoreError::from)?;
+
+        let mut best: std::collections::BTreeMap<String, (u8, MemoryRow)> = std::collections::BTreeMap::new();
+        for row in rows {
+            let m = row.map_err(StoreError::from)?;
+            if let Some(exp) = m.expires_at {
+                if now_ms_val > exp {
+                    continue;
+                }
+            }
+            if m.scope == "project" && m.project != project {
+                continue;
+            }
+            let prio: u8 = match m.scope.as_str() {
+                "enterprise" => 3,
+                "project" => 2,
+                _ => 1,
+            };
+            match best.get(&m.key) {
+                Some((existing_prio, _)) if *existing_prio >= prio => {}
+                _ => {
+                    best.insert(m.key.clone(), (prio, m));
+                }
+            }
+        }
+        Ok(best.into_values().map(|(_, m)| m).collect())
+    }
+}
+
+/// T37 项目资料检索命中记录（含原段引用）。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProjectDocHit {
+    pub doc_id: String,
+    pub project: String,
+    pub title: String,
+    pub version: String,
+    pub snippet: String,
+    pub citation: String,
+}
+
+/// T38 可控记忆行。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MemoryRow {
+    pub memory_id: String,
+    pub project: String,
+    /// enterprise | project | personal
+    pub scope: String,
+    pub key: String,
+    pub value: String,
+    pub source: String,
+    pub expires_at: Option<i64>,
 }
 
 /// T21 操作意图持久化记录。
@@ -907,5 +1148,67 @@ mod tests {
         assert_eq!(found.status, "executed");
         assert_eq!(found.receipt_id.as_deref(), Some("pub-1"));
         assert_eq!(reopened.list_intents(Some("t-1")).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn t37_t38_检索撤权清除与记忆隔离企业规则优先() {
+        let root = tempfile::tempdir().unwrap();
+        {
+            let s = Store::open(root.path(), "acme", "alice").unwrap();
+            s.upsert_project_doc("doc-1", "云栖庭院", "进度说明", "基础工程完成率 100%\n装饰装修 60%", "v1").unwrap();
+            s.upsert_project_doc("doc-2", "望山别院", "进度说明", "基础工程完成率 80%", "v1").unwrap();
+            let hits = s.search_project_docs("基础工程", Some("云栖庭院")).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].citation, "doc-1#L1");
+
+            s.revoke_project_doc("doc-1").unwrap();
+            assert!(s.search_project_docs("基础工程", Some("云栖庭院")).unwrap().is_empty());
+
+            // 记忆：企业规则优先于个人/项目偏好，项目隔离，过期过滤
+            s.upsert_memory(&MemoryRow {
+                memory_id: "m-ent".into(),
+                project: "".into(),
+                scope: "enterprise".into(),
+                key: "format".into(),
+                value: "docx".into(),
+                source: "admin-policy".into(),
+                expires_at: None,
+            }).unwrap();
+            s.upsert_memory(&MemoryRow {
+                memory_id: "m-pers".into(),
+                project: "".into(),
+                scope: "personal".into(),
+                key: "format".into(),
+                value: "txt".into(),
+                source: "user".into(),
+                expires_at: None,
+            }).unwrap();
+            s.upsert_memory(&MemoryRow {
+                memory_id: "m-proj".into(),
+                project: "云栖庭院".into(),
+                scope: "project".into(),
+                key: "tone".into(),
+                value: "formal".into(),
+                source: "user".into(),
+                expires_at: None,
+            }).unwrap();
+            s.upsert_memory(&MemoryRow {
+                memory_id: "m-exp".into(),
+                project: "".into(),
+                scope: "personal".into(),
+                key: "old".into(),
+                value: "x".into(),
+                source: "user".into(),
+                expires_at: Some(100),
+            }).unwrap();
+        }
+        let reopened = Store::open(root.path(), "acme", "alice").unwrap();
+        let mems_a = reopened.list_effective_memories("云栖庭院", 500).unwrap();
+        assert_eq!(mems_a.iter().find(|m| m.key == "format").unwrap().value, "docx");
+        assert!(mems_a.iter().any(|m| m.key == "tone"));
+        assert!(!mems_a.iter().any(|m| m.key == "old"));
+
+        let mems_b = reopened.list_effective_memories("望山别院", 500).unwrap();
+        assert!(!mems_b.iter().any(|m| m.key == "tone"));
     }
 }

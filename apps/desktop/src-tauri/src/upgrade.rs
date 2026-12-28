@@ -84,7 +84,10 @@ pub enum ReceiptOutcome {
 
 /// 不可变版本目录：`<skills_root>/<source>/<skill_id>/<version>`
 pub fn version_dir(skills_root: &Path, source: &str, skill_id: &str, version: &str) -> PathBuf {
-    skills_root.join(source).join(skill_id).join(version)
+    skills_root
+        .join(crate::skillpack::sanitize_path_segment(source))
+        .join(crate::skillpack::sanitize_path_segment(skill_id))
+        .join(crate::skillpack::sanitize_path_segment(version))
 }
 
 /// 写入不可变版本目录并返回整包摘要（文件清单 + 内容）。

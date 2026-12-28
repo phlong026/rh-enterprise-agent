@@ -122,7 +122,15 @@ pub fn run() {
             commands::reconcile_real_sample,
             commands::import_skill_zip,
             commands::match_skills_local,
-            commands::export_office_artifact
+            commands::export_office_artifact,
+            commands::check_skill_immutable_dir,
+            commands::verify_skill_guard,
+            commands::upsert_project_doc,
+            commands::revoke_project_doc,
+            commands::search_project_docs,
+            commands::save_memory,
+            commands::delete_memory,
+            commands::list_memories
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");

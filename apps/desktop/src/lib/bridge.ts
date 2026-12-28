@@ -229,3 +229,84 @@ export interface ExportedArtifact {
 export const exportOfficeArtifact = (
   kind: "recon_a" | "recon_b" | "weekly_c" | "minutes_d",
 ): Promise<ExportedArtifact> => invoke("export_office_artifact", { kind });
+
+// ---- W2: T13 不可变版本目录 & T15 技能执行复核 ----
+
+export const checkSkillImmutableDir = (
+  source: string,
+  skillId: string,
+  version: string,
+  expectedDigest: string,
+): Promise<void> =>
+  invoke("check_skill_immutable_dir", { source, skillId, version, expectedDigest });
+
+export interface SkillGuardCheck {
+  skill_id: string;
+  tools: string[];
+  scripts: string[];
+  network_resources: string[];
+  resource_roots: string[];
+  revocation_seq: number;
+}
+
+export interface GuardRecord {
+  skill_id: string;
+  stage: string;
+  allowed: boolean;
+  reason: string;
+}
+
+export const verifySkillGuard = (
+  check: SkillGuardCheck,
+  currentRevocationSeq: number,
+  leaseExpiresAt: number,
+): Promise<GuardRecord> =>
+  invoke("verify_skill_guard", { check, currentRevocationSeq, leaseExpiresAt });
+
+// ---- W3: T37 项目资料检索 & T38 可控记忆 ----
+
+export interface ProjectDocHit {
+  doc_id: string;
+  project: string;
+  title: string;
+  version: string;
+  snippet: string;
+  citation: string;
+}
+
+export const upsertProjectDoc = (
+  docId: string,
+  project: string,
+  title: string,
+  content: string,
+  version: string,
+): Promise<void> =>
+  invoke("upsert_project_doc", { docId, project, title, content, version });
+
+export const revokeProjectDoc = (docId: string): Promise<number> =>
+  invoke("revoke_project_doc", { docId });
+
+export const searchProjectDocs = (
+  keyword: string,
+  project: string | null,
+): Promise<ProjectDocHit[]> =>
+  invoke("search_project_docs", { keyword, project });
+
+export interface MemoryRow {
+  memory_id: string;
+  project: string;
+  scope: "enterprise" | "project" | "personal";
+  key: string;
+  value: string;
+  source: string;
+  expires_at: number | null;
+}
+
+export const saveMemory = (memory: MemoryRow): Promise<void> =>
+  invoke("save_memory", { memory });
+
+export const deleteMemory = (memoryId: string): Promise<number> =>
+  invoke("delete_memory", { memoryId });
+
+export const listMemories = (project: string): Promise<MemoryRow[]> =>
+  invoke("list_memories", { project });

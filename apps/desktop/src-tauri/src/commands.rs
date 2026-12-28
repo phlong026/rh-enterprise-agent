@@ -876,22 +876,20 @@ fn parse_progress_csv_for_sample_c(samples_dir: &Path) -> Result<crate::weekly::
             });
         }
     }
+    let photos: Vec<crate::weekly::PhotoRef> = ["现场照片-1.png", "现场照片-2.png"]
+        .into_iter()
+        .map(|name| crate::weekly::PhotoRef::Local {
+            name: name.into(),
+            exists: samples_dir.join(name).is_file(),
+        })
+        .collect();
     Ok(crate::weekly::WeeklyInput {
         project: "云栖庭院".into(),
         period: "2026 年第 52 周".into(),
         items,
         previous_pct: 60,
         planned_pct: 79,
-        photos: vec![
-            crate::weekly::PhotoRef::Local {
-                name: "现场照片-1.jpg".into(),
-                exists: false,
-            },
-            crate::weekly::PhotoRef::Local {
-                name: "现场照片-2.jpg".into(),
-                exists: false,
-            },
-        ],
+        photos,
         next_week: vec!["推进装饰装修".into()],
     })
 }
@@ -917,7 +915,20 @@ pub fn export_office_artifact_in(
         "weekly_c" => {
             let input = parse_progress_csv_for_sample_c(samples_dir)?;
             let report = crate::weekly::build_report(&input)?;
-            ("工程周报_样例C_六页.pptx", "pptx", crate::ooxml::build_weekly_pptx(&report.pages)?)
+            let mut media = Vec::new();
+            for name in ["现场照片-1.png", "现场照片-2.png"] {
+                let p = samples_dir.join(name);
+                if p.is_file() {
+                    if let Ok(b) = std::fs::read(&p) {
+                        media.push((name.to_string(), b));
+                    }
+                }
+            }
+            (
+                "工程周报_样例C_六页.pptx",
+                "pptx",
+                crate::ooxml::build_weekly_pptx_with_media(&report.pages, &media)?,
+            )
         }
         "minutes_d" => {
             let text = std::fs::read_to_string(samples_dir.join("D_会议记录.txt"))
@@ -1004,6 +1015,138 @@ pub fn export_office_artifact(
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
     export_office_artifact_in(&samples_dir, &root.join("db"), &root.join("artifacts"), &kind)
+}
+
+// ---- W2: T13 不可变版本目录校验 & T15 技能执行复核 ----
+
+#[tauri::command]
+pub fn check_skill_immutable_dir(
+    app: tauri::AppHandle,
+    source: String,
+    skill_id: String,
+    version: String,
+    expected_digest: String,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
+    let dir = crate::upgrade::version_dir(&root.join("skills"), &source, &skill_id, &version);
+    crate::upgrade::verify_immutable_version(&dir, &expected_digest)
+}
+
+#[derive(serde::Deserialize)]
+pub struct SkillGuardCheckDto {
+    pub skill_id: String,
+    pub tools: Vec<String>,
+    pub scripts: Vec<String>,
+    pub network_resources: Vec<String>,
+    pub resource_roots: Vec<String>,
+    pub revocation_seq: u64,
+}
+
+#[tauri::command]
+pub fn verify_skill_guard(
+    check: SkillGuardCheckDto,
+    current_revocation_seq: u64,
+    lease_expires_at: u64,
+) -> Result<crate::skill_guard::GuardRecord, String> {
+    let caps = crate::skill_guard::SkillCapabilities {
+        skill_id: check.skill_id,
+        tools: check.tools,
+        scripts: check.scripts,
+        network_resources: check.network_resources,
+        resource_roots: check.resource_roots,
+        revocation_seq: check.revocation_seq,
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let policy = crate::skill_guard::ExecutionPolicy {
+        approved_tools: vec![
+            "list_local_files".into(),
+            "read_template_summary".into(),
+            "inspect_table_header".into(),
+        ],
+        allowed_roots: vec!["samples/".into(), "artifacts/".into()],
+        revocation_seq: current_revocation_seq,
+        lease_expires_at,
+        now_ms,
+    };
+    let mut log = crate::skill_guard::GuardAuditLog::default();
+    crate::skill_guard::verify_capabilities(&caps, &policy, "runtime", &mut log)?;
+    Ok(log.records.remove(0))
+}
+
+// ---- W3: T37 项目资料检索 & T38 可控记忆（SQLite SCHEMA_V4 持久化）----
+
+#[tauri::command]
+pub fn upsert_project_doc(
+    app: tauri::AppHandle,
+    doc_id: String,
+    project: String,
+    title: String,
+    content: String,
+    version: String,
+) -> Result<(), String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    store
+        .upsert_project_doc(&doc_id, &project, &title, &content, &version)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn revoke_project_doc(app: tauri::AppHandle, doc_id: String) -> Result<usize, String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    store.revoke_project_doc(&doc_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn search_project_docs(
+    app: tauri::AppHandle,
+    keyword: String,
+    project: Option<String>,
+) -> Result<Vec<crate::store::ProjectDocHit>, String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    store
+        .search_project_docs(&keyword, project.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_memory(app: tauri::AppHandle, memory: crate::store::MemoryRow) -> Result<(), String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    store.upsert_memory(&memory).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_memory(app: tauri::AppHandle, memory_id: String) -> Result<usize, String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    store.delete_memory(&memory_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn list_memories(
+    app: tauri::AppHandle,
+    project: String,
+) -> Result<Vec<crate::store::MemoryRow>, String> {
+    let db_root = db_root_from(&app)?;
+    let store = crate::store::Store::open(&db_root, LOCAL_TENANT, "default")
+        .map_err(|e| e.to_string())?;
+    let now = now_unix_ms() as i64;
+    store
+        .list_effective_memories(&project, now)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

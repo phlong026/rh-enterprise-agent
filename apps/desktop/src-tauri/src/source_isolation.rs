@@ -29,8 +29,11 @@ pub fn verify_enterprise_claim(
 }
 
 /// 来源物理隔离目录：`<skills_root>/<source>/<skill_id>`（AC12A）。
+/// 统一清理 Windows 非法路径字符（如 `:`），保证跨平台安全落盘。
 pub fn source_install_dir(skills_root: &PathBuf, source: &str, skill_id: &str) -> PathBuf {
-    skills_root.join(source).join(skill_id)
+    skills_root
+        .join(crate::skillpack::sanitize_path_segment(source))
+        .join(crate::skillpack::sanitize_path_segment(skill_id))
 }
 
 /// 逐包许可登记（V2-03：归属与分发权列表）。

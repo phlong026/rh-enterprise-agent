@@ -267,8 +267,14 @@ fn extract_field(text: &str, key: &str) -> Option<String> {
 }
 
 /// 暂存路径：`<staging>/<digest>`。
+pub fn sanitize_path_segment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if matches!(c, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
+        .collect()
+}
+
 fn staging_dir(staging_root: &Path, digest: &str) -> PathBuf {
-    staging_root.join(digest)
+    staging_root.join(sanitize_path_segment(digest))
 }
 
 fn skill_id_for(name: &str, digest: &str) -> String {
