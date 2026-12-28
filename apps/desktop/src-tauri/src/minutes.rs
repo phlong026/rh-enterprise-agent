@@ -70,80 +70,204 @@ fn split_sentences(source: &str) -> Vec<String> {
         .collect()
 }
 
-/// 提取中文日期 `YYYY年M月D日` → `YYYY-MM-DD`（找不到返回 None）。
+/// 只接受含完整年月日的中文日期或 ISO 日期，多日期未明确截止口径时留待核对。
 fn find_cn_date(s: &str) -> Option<String> {
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i].is_ascii_digit() {
-            // 收集连续数字（年）
-            let mut j = i;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
+    let s = ["截止日期", "截止时间", "截止", "最迟"]
+        .iter()
+        .find_map(|tag| s.split_once(tag).map(|(_, v)| v))
+        .unwrap_or(s);
+    let mut found = None;
+    for (i, ch) in s.char_indices() {
+        if !ch.is_ascii_digit() || (i > 0 && s.as_bytes()[i - 1].is_ascii_digit()) {
+            continue;
+        }
+        let rest = &s[i..];
+        let year = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if year != 4 {
+            continue;
+        }
+        let sep = &rest[4..];
+        let value = if let Some(rest) = sep.strip_prefix('年') {
+            let Some((month, tail)) = rest.split_once('月') else {
+                continue;
+            };
+            let Some((day, _)) = tail.split_once('日') else {
+                continue;
+            };
+            if month.is_empty() || day.is_empty() || month.len() > 2 || day.len() > 2 {
+                continue;
             }
-            let year_digits: String = chars[i..j].iter().collect();
-            if j < chars.len() && chars[j] == '年' && year_digits.len() == 4 {
-                // 月：1-2 位数字 + 月
-                let m_start = j + 1;
-                let mut k = m_start;
-                while k < chars.len() && chars[k].is_ascii_digit() && k - m_start < 2 {
-                    k += 1;
-                }
-                if k > m_start && k < chars.len() && chars[k] == '月' {
-                    let month: u32 = chars[m_start..k].iter().collect::<String>().parse().ok()?;
-                    // 日：1-2 位数字 + 日
-                    let d_start = k + 1;
-                    let mut d_end = d_start;
-                    while d_end < chars.len() && chars[d_end].is_ascii_digit() && d_end - d_start < 2 {
-                        d_end += 1;
-                    }
-                    if d_end > d_start && d_end < chars.len() && chars[d_end] == '日' {
-                        let day: u32 = chars[d_start..d_end].iter().collect::<String>().parse().ok()?;
-                        let year: i32 = year_digits.parse().ok()?;
-                        if valid_date(year, month, day) {
-                            return Some(format!("{year:04}-{month:02}-{day:02}"));
-                        }
-                    }
-                }
+            format!("{}-{month:0>2}-{day:0>2}", &s[i..i + 4])
+        } else if let Some(value) = rest.get(..10) {
+            if rest.as_bytes().get(10).is_some_and(u8::is_ascii_digit) {
+                continue;
             }
-            i = j;
+            value.to_string()
         } else {
-            i += 1;
+            continue;
+        };
+        if crate::table::valid_date(&value) {
+            if found.as_ref().is_some_and(|d| d != &value) {
+                return None;
+            }
+            found = Some(value);
         }
     }
-    None
+    found
 }
 
-fn valid_date(year: i32, month: u32, day: u32) -> bool {
-    if !(1..=12).contains(&month) || day == 0 {
-        return false;
+/// 限于原文明确指定的责任人。出现冲突、多个姓名或指代不清时留待补。
+fn find_owner(s: &str) -> Option<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for part in s.split(['，', ',', '。', ';', '；', '|', '\t']) {
+        let part = part.trim();
+        let name = if let Some((_, tail)) = part
+            .split_once("责任人")
+            .or_else(|| part.split_once("负责人"))
+        {
+            tail.trim_start_matches(['：', ':', ' '])
+                .split_whitespace()
+                .next()
+        } else if let Some((before, _)) = part.split_once("负责") {
+            let owner = before
+                .rsplit_once('由')
+                .map(|(_, name)| name)
+                .unwrap_or(before)
+                .trim();
+            (before.contains('由') || owner.chars().count() <= 4).then_some(owner)
+        } else {
+            None
+        };
+        if let Some(name) = name.map(str::trim) {
+            if name.is_empty()
+                || name.chars().count() > 16
+                || name.contains(['、', '和', '及', '与', '由', '：', ':', ' '])
+                || matches!(
+                    name,
+                    "待确认" | "待定" | "待补" | "未定" | "另行" | "专人" | "暂未指定" | "无"
+                )
+            {
+                return None;
+            }
+            names.insert(name);
+        }
     }
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if leap {
-                29
-            } else {
-                28
+    (names.len() == 1)
+        .then(|| names.into_iter().next().map(str::to_string))
+        .flatten()
+}
+
+/// 将明确标注的标题、决议、行动分开。未分节的纯文字沿用逐句核对方式。
+pub(crate) fn from_notes(
+    preferred: &str,
+    source: &str,
+) -> Result<(MinutesDoc, Vec<String>), String> {
+    #[derive(Clone, Copy)]
+    enum Section {
+        Actions,
+        Decisions,
+        Context,
+    }
+    let mut section = Section::Actions;
+    let mut title = String::new();
+    let mut decisions = Vec::new();
+    let mut actions = Vec::new();
+    for line in source.lines().map(str::trim).filter(|s| !s.is_empty()) {
+        let heading = line.starts_with('#');
+        let raw = line.trim_start_matches('#').trim();
+        let raw = ["- ", "* ", "• "]
+            .iter()
+            .find_map(|prefix| raw.strip_prefix(prefix))
+            .unwrap_or(raw)
+            .trim();
+        let (label, detail) = raw
+            .split_once(['：', ':'])
+            .map(|(a, b)| (a.trim(), b.trim()))
+            .unwrap_or((raw, ""));
+        let mut body = raw;
+        let mut current = section;
+        match label {
+            "标题" | "会议名称" | "会议标题" | "会议主题" | "主题" if !detail.is_empty() =>
+            {
+                title = detail.into();
+                continue;
+            }
+            "会议决议" | "会议决定" | "决定" | "决议" | "结论" | "决策" | "决议事项"
+            | "会议结论" => {
+                if detail.is_empty() {
+                    section = Section::Decisions;
+                    continue;
+                }
+                current = Section::Decisions;
+                body = detail;
+            }
+            "下一步" | "行动项" | "待办" | "待办事项" | "行动" | "工作安排" | "后续行动"
+            | "任务" => {
+                if detail.is_empty() {
+                    section = Section::Actions;
+                    continue;
+                }
+                current = Section::Actions;
+                body = detail;
+            }
+            "会议时间" | "时间" | "日期" | "会议日期" | "参会人员" | "参会人" | "地点"
+            | "会议地点" | "主持人" | "记录人" => continue,
+            "议程" | "背景" | "讨论" | "讨论内容" | "其他" | "备注" => {
+                if detail.is_empty() {
+                    section = Section::Context;
+                }
+                continue;
+            }
+            _ if title.is_empty()
+                && (line.starts_with("# ")
+                    || (actions.is_empty()
+                        && decisions.is_empty()
+                        && ["会议纪要", "例会", "会议记录"]
+                            .iter()
+                            .any(|x| raw.ends_with(x)))) =>
+            {
+                title = raw.to_string();
+                continue;
+            }
+            _ if heading => {
+                section = Section::Context;
+                continue;
+            }
+            _ => {}
+        }
+        for sentence in split_sentences(body) {
+            if sentence.chars().count() > 800 {
+                return Err("会议记录单条内容超过 800 字，请按句或按行拆分".into());
+            }
+            match current {
+                Section::Decisions => decisions.push(sentence),
+                Section::Actions
+                    if sentence.starts_with("会议决定") || sentence.starts_with("会议同意") =>
+                {
+                    decisions.push(sentence)
+                }
+                Section::Actions => actions.push(sentence),
+                Section::Context => {}
+            }
+            if decisions.len() + actions.len() > 300 {
+                return Err("决议和行动项超过 300 条，请分场次处理".into());
             }
         }
-        _ => return false,
-    };
-    day <= days
-}
-
-/// 提取责任人："由<姓名>负责"（姓名不含标点）。
-fn find_owner(s: &str) -> Option<String> {
-    let idx = s.find("由")?;
-    let rest = &s[idx + "由".len()..];
-    let end = rest.find("负责")?;
-    let name = rest[..end].trim();
-    if name.is_empty() || name.contains(['，', ',', '。', '；', ';', '由', ' ']) {
-        return None;
     }
-    Some(name.to_string())
+    let title = if !preferred.trim().is_empty() {
+        preferred.trim()
+    } else if title.is_empty() {
+        "会议纪要（标题待补）"
+    } else {
+        title.trim()
+    };
+    if title.chars().count() > 100 {
+        return Err("会议标题请控制在 100 字以内".into());
+    }
+    if decisions.is_empty() && actions.is_empty() {
+        return Err("未读到决议或行动内容，请选择有正文的会议记录".into());
+    }
+    Ok((build_minutes(title, &actions.join("\n")), decisions))
 }
 
 /// 从会议文字记录提取行动项（缺项留 None → 渲染为待补）。
@@ -201,10 +325,14 @@ pub fn apply_model_suggestions(doc: &mut MinutesDoc, suggestions: &[String]) -> 
 /// 对调责任人（姓名总数不变）会按行动编号识别为错配（V2-13）。
 pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
     let mut issues: Vec<ActionIssue> = Vec::new();
-    for action in &doc.actions {
+    for (i, action) in doc.actions.iter().enumerate() {
         let quote = action.source_quote.trim();
         // 来源摘录必须在原文中
-        if quote.is_empty() || !source.contains(quote) {
+        if quote.is_empty()
+            || !source.contains(quote)
+            || action.text.trim() != quote
+            || action.index != (i + 1) as u32
+        {
             issues.push(ActionIssue {
                 action_index: action.index,
                 field: "source_quote".into(),
@@ -215,11 +343,14 @@ pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
         // 责任人：必须出现在该条自己的来源摘录中
         match &action.owner {
             Some(owner) => {
-                if owner.trim().is_empty() || !quote.contains(owner.as_str()) {
+                if owner.trim().is_empty() || find_owner(quote).as_ref() != Some(owner) {
                     issues.push(ActionIssue {
                         action_index: action.index,
                         field: "owner".into(),
-                        reason: format!("第 {} 条行动的责任人「{owner}」与来源摘录不符（责任错配）", action.index),
+                        reason: format!(
+                            "第 {} 条行动的责任人「{owner}」与来源摘录不符（责任错配）",
+                            action.index
+                        ),
                     });
                 }
             }
@@ -233,7 +364,10 @@ pub fn verify_minutes(doc: &MinutesDoc, source: &str) -> Vec<ActionIssue> {
                     issues.push(ActionIssue {
                         action_index: action.index,
                         field: "due".into(),
-                        reason: format!("第 {} 条行动的日期「{due}」无来源支持（可能为虚构）", action.index),
+                        reason: format!(
+                            "第 {} 条行动的日期「{due}」无来源支持（可能为虚构）",
+                            action.index
+                        ),
                     });
                 }
             }
@@ -275,7 +409,8 @@ pub fn request_send(_doc: &mut MinutesDoc) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const SAMPLE_D: &str = "复核门窗到货清单由小林负责，2026年12月29日前完成。另需整理庭院铺装样板照片。";
+    const SAMPLE_D: &str =
+        "复核门窗到货清单由小林负责，2026年12月29日前完成。另需整理庭院铺装样板照片。";
 
     #[test]
     fn ac29a_样例D两条行动_一条标明责任人_一条待补_无虚构日期() {
@@ -300,7 +435,10 @@ mod tests {
         assert_eq!(rendered.actions[0].due, "2026-12-29");
         assert_eq!(rendered.actions[1].owner, "待补");
         assert_eq!(rendered.actions[1].due, "待补");
-        assert!(!rendered.actions.iter().any(|a| a.due.contains("2027")), "无虚构日期");
+        assert!(
+            !rendered.actions.iter().any(|a| a.due.contains("2027")),
+            "无虚构日期"
+        );
 
         // 逐行动核验通过，可定稿
         assert!(verify_minutes(&doc, SAMPLE_D).is_empty());
@@ -334,7 +472,9 @@ mod tests {
         doc.actions[1].owner = Some("小王".into());
         let issues = verify_minutes(&doc, SAMPLE_D);
         assert!(
-            issues.iter().any(|i| i.action_index == 2 && i.field == "owner" && i.reason.contains("错配")),
+            issues
+                .iter()
+                .any(|i| i.action_index == 2 && i.field == "owner" && i.reason.contains("错配")),
             "应识别责任人无来源支持: {issues:?}"
         );
         assert!(!can_finalize_minutes(&doc, SAMPLE_D));
@@ -343,12 +483,17 @@ mod tests {
         let mut doc2 = build_minutes("项目例会纪要", SAMPLE_D);
         doc2.actions[1].due = Some("2027-01-05".into());
         let issues2 = verify_minutes(&doc2, SAMPLE_D);
-        assert!(issues2.iter().any(|i| i.action_index == 2 && i.field == "due" && i.reason.contains("虚构")));
+        assert!(
+            issues2
+                .iter()
+                .any(|i| i.action_index == 2 && i.field == "due" && i.reason.contains("虚构"))
+        );
     }
 
     #[test]
     fn v2_13_纪要两项责任对调姓名总数不变_逐行动识别错配并标出行动编号() {
-        let source = "复核门窗到货清单由小林负责，2026年12月29日前完成。整理庭院铺装样板照片由小周负责。";
+        let source =
+            "复核门窗到货清单由小林负责，2026年12月29日前完成。整理庭院铺装样板照片由小周负责。";
         let mut doc = build_minutes("项目例会纪要", source);
         assert_eq!(doc.actions[0].owner.as_deref(), Some("小林"));
         assert_eq!(doc.actions[1].owner.as_deref(), Some("小周"));
@@ -356,7 +501,10 @@ mod tests {
 
         // 对调责任人：姓名总数不变（各 1 个），但每条与来源摘录不符
         let name_count = |d: &MinutesDoc, n: &str| {
-            d.actions.iter().filter(|a| a.owner.as_deref() == Some(n)).count()
+            d.actions
+                .iter()
+                .filter(|a| a.owner.as_deref() == Some(n))
+                .count()
         };
         assert_eq!(name_count(&doc, "小林"), 1);
         assert_eq!(name_count(&doc, "小周"), 1);
@@ -368,11 +516,15 @@ mod tests {
 
         let issues = verify_minutes(&doc, source);
         assert!(
-            issues.iter().any(|i| i.action_index == 1 && i.field == "owner" && i.reason.contains("错配")),
+            issues
+                .iter()
+                .any(|i| i.action_index == 1 && i.field == "owner" && i.reason.contains("错配")),
             "应标出第 1 条行动错配: {issues:?}"
         );
         assert!(
-            issues.iter().any(|i| i.action_index == 2 && i.field == "owner" && i.reason.contains("错配")),
+            issues
+                .iter()
+                .any(|i| i.action_index == 2 && i.field == "owner" && i.reason.contains("错配")),
             "应标出第 2 条行动错配: {issues:?}"
         );
         assert!(!can_finalize_minutes(&doc, source), "责任错配不得定稿");

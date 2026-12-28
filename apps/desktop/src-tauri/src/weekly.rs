@@ -1,7 +1,7 @@
 //! 周报生成与逐页核实（R26 / T26 / AC26A、AC26B、V2-13）。
 //!
 //! 按受信母版组装六页周报：封面 / 总体进度 / 分项完成率 / 照片 / 偏差 / 下周安排。
-//! 按分项权重计算累计完成率（整数百分点）；逐页复核指标、图片与文字。
+//! 按分项权重计算累计完成率（精确至百分之一个百分点）；逐页复核指标、图片与文字。
 //! 缺项只提示、不凭空补图；外链照片拒绝且外联为零。
 //! 指标放错页可被逐页识别并阻止定稿（V2-13）。
 
@@ -36,16 +36,42 @@ pub struct WeeklyInput {
     pub next_week: Vec<String>,
 }
 
-/// 周报指标（百分点整数）。
+/// 整数百分比相乘后保留两位小数，展示和序列化时才转换到百分比单位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Percentage(i32);
+
+impl std::fmt::Display for Percentage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}", self.0 as f64 / 100.)
+    }
+}
+
+impl PartialEq<i32> for Percentage {
+    fn eq(&self, other: &i32) -> bool {
+        i64::from(self.0) == i64::from(*other) * 100
+    }
+}
+
+impl Serialize for Percentage {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0 % 100 == 0 {
+            serializer.serialize_i32(self.0 / 100)
+        } else {
+            serializer.serialize_f64(self.0 as f64 / 100.)
+        }
+    }
+}
+
+/// 周报指标（百分比与有符号百分点）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReportMetrics {
-    pub actual_pct: u32,
+    pub actual_pct: Percentage,
     pub previous_pct: u32,
     pub planned_pct: u32,
     /// 较上期（百分点，有符号）
-    pub vs_previous_pp: i32,
+    pub vs_previous_pp: Percentage,
     /// 较计划（百分点，有符号）
-    pub vs_planned_pp: i32,
+    pub vs_planned_pp: Percentage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -105,26 +131,29 @@ pub struct PageIssue {
     pub reason: String,
 }
 
-fn signed_pp(v: i32) -> String {
-    if v >= 0 {
+fn signed_pp(v: Percentage) -> String {
+    if v.0 >= 0 {
         format!("+{v} 个百分点")
     } else {
         format!("{v} 个百分点")
     }
 }
 
-/// 按分项权重计算累计完成率（精确整数百分点；权重合计必须 = 100）。
+/// 按分项权重计算累计完成率（精确到 0.01 个百分点；权重合计必须 = 100）。
 pub fn compute_metrics(input: &WeeklyInput) -> Result<ReportMetrics, String> {
     if input.items.is_empty() {
         return Err("缺少分项进度数据".into());
     }
-    let weight_sum: u32 = input.items.iter().map(|i| i.weight_pct).sum();
+    let weight_sum: u64 = input.items.iter().map(|i| u64::from(i.weight_pct)).sum();
     if weight_sum != 100 {
         return Err(format!("分项权重合计必须等于 100%（当前 {weight_sum}%）"));
     }
     for item in &input.items {
         if item.completion_pct > 100 {
-            return Err(format!("完成率超出 0-100 范围: {}={}%", item.name, item.completion_pct));
+            return Err(format!(
+                "完成率超出 0-100 范围: {}={}%",
+                item.name, item.completion_pct
+            ));
         }
     }
     if input.previous_pct > 100 || input.planned_pct > 100 {
@@ -135,17 +164,103 @@ pub fn compute_metrics(input: &WeeklyInput) -> Result<ReportMetrics, String> {
         .iter()
         .map(|i| i.weight_pct * i.completion_pct)
         .sum();
-    if weighted_num % 100 != 0 {
-        return Err(format!("加权完成率非整数百分点（{} / 100）", weighted_num));
-    }
-    let actual_pct = weighted_num / 100;
+    let actual_pct = Percentage(weighted_num as i32);
     Ok(ReportMetrics {
         actual_pct,
         previous_pct: input.previous_pct,
         planned_pct: input.planned_pct,
-        vs_previous_pp: actual_pct as i32 - input.previous_pct as i32,
-        vs_planned_pp: actual_pct as i32 - input.planned_pct as i32,
+        vs_previous_pp: Percentage(actual_pct.0 - 100 * input.previous_pct as i32),
+        vs_planned_pp: Percentage(actual_pct.0 - 100 * input.planned_pct as i32),
     })
+}
+
+/// 读取首张进度表，附加列提供用户未另填的项目级信息。
+pub(crate) struct ProgressSheet {
+    pub items: Vec<ProgressItem>,
+    pub labels: BTreeMap<String, String>,
+}
+
+pub(crate) fn percent(text: &str) -> Result<u32, String> {
+    let value = text
+        .trim()
+        .strip_suffix(['%', '％'])
+        .unwrap_or(text.trim())
+        .trim();
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|n| *n <= 100)
+        .ok_or_else(|| "请填写 0–100 的整数百分比".into())
+}
+
+pub(crate) fn progress_sheet(
+    name: &str,
+    rows: &crate::table::Rows,
+) -> Result<ProgressSheet, String> {
+    let mut rows = rows
+        .iter()
+        .filter(|(_, cols)| cols.iter().any(|s| !s.trim().is_empty()));
+    let (first, header) = rows.next().ok_or_else(|| format!("{name} 缺少进度数据"))?;
+    let mut columns = BTreeMap::new();
+    for (i, h) in header.iter().enumerate() {
+        let key = h.trim();
+        if !key.is_empty() && columns.insert(key, i).is_some() {
+            return Err(format!("{name} 第 {first} 行「{key}」表头重复"));
+        }
+    }
+    for key in ["分项", "权重", "本期完成率"] {
+        if !columns.contains_key(key) {
+            return Err(format!("{name} 第 {first} 行缺少「{key}」表头"));
+        }
+    }
+    let mut items = Vec::new();
+    let mut labels = BTreeMap::new();
+    for (index, row) in rows {
+        let cell = |key: &str| {
+            columns
+                .get(key)
+                .and_then(|&i| row.get(i))
+                .map(|s| s.trim())
+                .unwrap_or_default()
+        };
+        let label = cell("分项");
+        if label.is_empty()
+            || label.starts_with('=')
+            || label.chars().any(char::is_control)
+            || label.chars().count() > 12
+        {
+            return Err(format!(
+                "{name} 第 {index} 行「分项」请填写 1 至 12 字普通文本"
+            ));
+        }
+        let pct = |key: &str| {
+            percent(cell(key)).map_err(|reason| format!("{name} 第 {index} 行「{key}」{reason}"))
+        };
+        items.push(ProgressItem {
+            name: label.to_string(),
+            weight_pct: pct("权重")?,
+            completion_pct: pct("本期完成率")?,
+        });
+        if items.len() > 8 {
+            return Err(format!("{name} 第 3 页最多展示 8 项，请合并分项并核对权重"));
+        }
+        for key in ["项目", "周期", "上期完成率", "计划完成率", "下周安排"] {
+            let value = cell(key);
+            if value.is_empty() {
+                continue;
+            }
+            if value.starts_with('=')
+                || labels
+                    .insert(key.to_owned(), value.to_owned())
+                    .is_some_and(|v| v != value)
+            {
+                return Err(format!(
+                    "{name} 第 {index} 行「{key}」含公式或与前行冲突，请核对"
+                ));
+            }
+        }
+    }
+    Ok(ProgressSheet { items, labels })
 }
 
 /// 组装六页周报（受信母版结构）。
@@ -158,7 +273,10 @@ pub fn build_report(input: &WeeklyInput) -> Result<WeeklyReport, String> {
     for photo in &input.photos {
         match photo {
             PhotoRef::Local { name, exists: true } => present_photos.push(name.clone()),
-            PhotoRef::Local { name, exists: false } => {
+            PhotoRef::Local {
+                name,
+                exists: false,
+            } => {
                 missing.push(format!("缺少照片: {name}"));
             }
             PhotoRef::External(url) => {
@@ -176,8 +294,14 @@ pub fn build_report(input: &WeeklyInput) -> Result<WeeklyReport, String> {
     // Page 2: 总体进度
     let mut overall_fields = BTreeMap::new();
     overall_fields.insert("本期完成率".to_string(), format!("{}%", metrics.actual_pct));
-    overall_fields.insert("上期完成率".to_string(), format!("{}%", metrics.previous_pct));
-    overall_fields.insert("计划完成率".to_string(), format!("{}%", metrics.planned_pct));
+    overall_fields.insert(
+        "上期完成率".to_string(),
+        format!("{}%", metrics.previous_pct),
+    );
+    overall_fields.insert(
+        "计划完成率".to_string(),
+        format!("{}%", metrics.planned_pct),
+    );
     overall_fields.insert("较上期".to_string(), signed_pp(metrics.vs_previous_pp));
     overall_fields.insert("较计划".to_string(), signed_pp(metrics.vs_planned_pp));
 
@@ -187,7 +311,10 @@ pub fn build_report(input: &WeeklyInput) -> Result<WeeklyReport, String> {
         let n = i + 1;
         breakdown_fields.insert(format!("分项{n}名称"), item.name.clone());
         breakdown_fields.insert(format!("分项{n}权重"), format!("{}%", item.weight_pct));
-        breakdown_fields.insert(format!("分项{n}完成率"), format!("{}%", item.completion_pct));
+        breakdown_fields.insert(
+            format!("分项{n}完成率"),
+            format!("{}%", item.completion_pct),
+        );
     }
 
     // Page 4: 照片
@@ -201,9 +328,9 @@ pub fn build_report(input: &WeeklyInput) -> Result<WeeklyReport, String> {
     let mut deviation_fields = BTreeMap::new();
     deviation_fields.insert("计划偏差".to_string(), signed_pp(metrics.vs_planned_pp));
     deviation_fields.insert("上期对比".to_string(), signed_pp(metrics.vs_previous_pp));
-    let summary = if metrics.vs_planned_pp < 0 {
-        format!("落后计划 {} 个百分点", -metrics.vs_planned_pp)
-    } else if metrics.vs_planned_pp > 0 {
+    let summary = if metrics.vs_planned_pp.0 < 0 {
+        format!("落后计划 {} 个百分点", Percentage(-metrics.vs_planned_pp.0))
+    } else if metrics.vs_planned_pp.0 > 0 {
         format!("超前计划 {} 个百分点", metrics.vs_planned_pp)
     } else {
         "与计划持平".to_string()
@@ -283,7 +410,9 @@ pub fn build_report(input: &WeeklyInput) -> Result<WeeklyReport, String> {
 /// 字段归属页（固定布局，用于识别"放错页"）。
 fn expected_page(field: &str) -> Option<u8> {
     match field {
-        "本期完成率" | "上期完成率" | "计划完成率" | "较上期" | "较计划" => Some(2),
+        "本期完成率" | "上期完成率" | "计划完成率" | "较上期" | "较计划" => {
+            Some(2)
+        }
         "图片数量" | "缺项" => Some(4),
         "计划偏差" | "上期对比" | "偏差说明" => Some(5),
         "下周安排" => Some(6),
@@ -379,7 +508,11 @@ pub fn verify_report(report: &WeeklyReport, input: &WeeklyInput) -> Vec<PageIssu
         let weight_field = format!("分项{n}权重");
         let page3 = report.pages.iter().find(|p| p.index == 3);
         let Some(page3) = page3 else {
-            issues.push(PageIssue { page: 3, field: rate_field, reason: "缺少第 3 页".into() });
+            issues.push(PageIssue {
+                page: 3,
+                field: rate_field,
+                reason: "缺少第 3 页".into(),
+            });
             continue;
         };
         if page3.fields.get(&name_field).map(String::as_str) != Some(item.name.as_str()) {
@@ -389,14 +522,18 @@ pub fn verify_report(report: &WeeklyReport, input: &WeeklyInput) -> Vec<PageIssu
                 reason: format!("分项名称不符（应为 {}）", item.name),
             });
         }
-        if page3.fields.get(&rate_field).map(String::as_str) != Some(format!("{}%", item.completion_pct).as_str()) {
+        if page3.fields.get(&rate_field).map(String::as_str)
+            != Some(format!("{}%", item.completion_pct).as_str())
+        {
             issues.push(PageIssue {
                 page: 3,
                 field: rate_field,
                 reason: format!("分项完成率不符（应为 {}%）", item.completion_pct),
             });
         }
-        if page3.fields.get(&weight_field).map(String::as_str) != Some(format!("{}%", item.weight_pct).as_str()) {
+        if page3.fields.get(&weight_field).map(String::as_str)
+            != Some(format!("{}%", item.weight_pct).as_str())
+        {
             issues.push(PageIssue {
                 page: 3,
                 field: weight_field,
@@ -416,7 +553,11 @@ pub fn verify_report(report: &WeeklyReport, input: &WeeklyInput) -> Vec<PageIssu
         .collect();
     let photos_page = report.pages.iter().find(|p| p.index == 4);
     match photos_page {
-        None => issues.push(PageIssue { page: 4, field: "图片数量".into(), reason: "缺少第 4 页".into() }),
+        None => issues.push(PageIssue {
+            page: 4,
+            field: "图片数量".into(),
+            reason: "缺少第 4 页".into(),
+        }),
         Some(page) => {
             if page.photos != present_photos {
                 issues.push(PageIssue {
@@ -450,6 +591,34 @@ pub fn verify_report(report: &WeeklyReport, input: &WeeklyInput) -> Vec<PageIssu
         }
     }
 
+    if let Ok(expected) = build_report(input) {
+        if expected.metrics != report.metrics {
+            issues.push(PageIssue {
+                page: 2,
+                field: "进度".into(),
+                reason: "总体指标与原始进度不符".into(),
+            });
+        }
+        for (actual, wanted) in report.pages.iter().zip(&expected.pages) {
+            if actual.index != wanted.index
+                || wanted
+                    .fields
+                    .iter()
+                    .any(|(key, v)| actual.fields.get(key) != Some(v))
+                || actual
+                    .fields
+                    .keys()
+                    .any(|key| key != "补充说明" && !wanted.fields.contains_key(key))
+                || actual.photos != wanted.photos
+            {
+                issues.push(PageIssue {
+                    page: wanted.index,
+                    field: "原始材料".into(),
+                    reason: "页面内容与原始材料不一致".into(),
+                });
+            }
+        }
+    }
     issues
 }
 
@@ -470,16 +639,38 @@ mod tests {
             project: "云栖庭院".into(),
             period: "2026 年第 52 周".into(),
             items: vec![
-                ProgressItem { name: "基础工程".into(), weight_pct: 20, completion_pct: 100 },
-                ProgressItem { name: "主体结构".into(), weight_pct: 30, completion_pct: 100 },
-                ProgressItem { name: "装饰装修".into(), weight_pct: 30, completion_pct: 60 },
-                ProgressItem { name: "庭院景观".into(), weight_pct: 20, completion_pct: 30 },
+                ProgressItem {
+                    name: "基础工程".into(),
+                    weight_pct: 20,
+                    completion_pct: 100,
+                },
+                ProgressItem {
+                    name: "主体结构".into(),
+                    weight_pct: 30,
+                    completion_pct: 100,
+                },
+                ProgressItem {
+                    name: "装饰装修".into(),
+                    weight_pct: 30,
+                    completion_pct: 60,
+                },
+                ProgressItem {
+                    name: "庭院景观".into(),
+                    weight_pct: 20,
+                    completion_pct: 30,
+                },
             ],
             previous_pct: 60,
             planned_pct: 79,
             photos: vec![
-                PhotoRef::Local { name: "现场照片-1.jpg".into(), exists: true },
-                PhotoRef::Local { name: "现场照片-2.jpg".into(), exists: true },
+                PhotoRef::Local {
+                    name: "现场照片-1.jpg".into(),
+                    exists: true,
+                },
+                PhotoRef::Local {
+                    name: "现场照片-2.jpg".into(),
+                    exists: true,
+                },
             ],
             next_week: vec!["推进装饰装修".into(), "完成庭院铺装".into()],
         }
@@ -518,7 +709,11 @@ mod tests {
         // 状态待确认
         assert_eq!(report.status, "pending_confirm");
         // 逐页核实无问题，可定稿
-        assert!(verify_report(&report, &input).is_empty(), "{:?}", verify_report(&report, &input));
+        assert!(
+            verify_report(&report, &input).is_empty(),
+            "{:?}",
+            verify_report(&report, &input)
+        );
         assert!(is_finalizable(&report, &input));
     }
 
@@ -526,10 +721,18 @@ mod tests {
     fn ac26b_移走一张照片或掺入外链_显示缺项不凭空补图且外联为零() {
         // 移走一张照片
         let mut missing_photo = sample_c_input();
-        missing_photo.photos[1] = PhotoRef::Local { name: "现场照片-2.jpg".into(), exists: false };
+        missing_photo.photos[1] = PhotoRef::Local {
+            name: "现场照片-2.jpg".into(),
+            exists: false,
+        };
         let report = build_report(&missing_photo).unwrap();
         assert_eq!(report.status, "missing_items");
-        assert!(report.missing.iter().any(|m| m.contains("缺少照片") && m.contains("现场照片-2.jpg")));
+        assert!(
+            report
+                .missing
+                .iter()
+                .any(|m| m.contains("缺少照片") && m.contains("现场照片-2.jpg"))
+        );
         // 不凭空补图：图片页只剩 1 张，数量字段为 1
         assert_eq!(report.pages[3].photos.len(), 1);
         assert_eq!(report.pages[3].fields.get("图片数量").unwrap(), "1");
@@ -538,10 +741,17 @@ mod tests {
 
         // 掺入外链
         let mut external = sample_c_input();
-        external.photos.push(PhotoRef::External("https://cdn.example.com/photo.jpg".into()));
+        external.photos.push(PhotoRef::External(
+            "https://cdn.example.com/photo.jpg".into(),
+        ));
         let report2 = build_report(&external).unwrap();
         assert_eq!(report2.status, "missing_items");
-        assert!(report2.rejected_external.iter().any(|u| u.contains("cdn.example.com")));
+        assert!(
+            report2
+                .rejected_external
+                .iter()
+                .any(|u| u.contains("cdn.example.com"))
+        );
         assert!(report2.missing.iter().any(|m| m.contains("外链图片被拒绝")));
         assert_eq!(report2.outbound_attempts, 0, "不联网补图，外联次数为零");
         // 外链不进入图片页
@@ -567,7 +777,11 @@ mod tests {
                 .any(|i| i.page == 3 && i.field == "本期完成率" && i.reason.contains("放错页")),
             "应识别放错页: {issues:?}"
         );
-        assert!(issues.iter().any(|i| i.page == 2 && i.reason.contains("缺少")));
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.page == 2 && i.reason.contains("缺少"))
+        );
         assert!(!is_finalizable(&report, &input), "错位不得定稿");
 
         // 对照：未篡改时可定稿
