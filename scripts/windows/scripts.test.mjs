@@ -1,7 +1,11 @@
 // 在没有 Windows 的开发机上预查打包入口。产品安装及文件复验由 Test-Trial.ps1 实跑。
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, writeFileSync, readdirSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const load = file => readFileSync(new URL(file, import.meta.url), "utf8");
 test("WinPS 5.1 source is BOM encoded, bootstraps are ASCII and never change execution policy",()=>{
@@ -30,4 +34,26 @@ test("the Windows test checks the actual executable and all three hash receipts"
   assert.match(code,/Ronghe-Trial-Check-/);
   assert.match(code,/report\.json/);
   for(const name of ["xlsx","pptx","docx","Install.cmd","Uninstall.cmd"])assert.ok(code.includes(name));
+});
+
+test("install launcher returns the child error outside grouped cmd blocks",()=>{
+  const code=load("Install.cmd").replaceAll("\r\n","\n");
+  assert.ok(code.includes('set "InstallResult=%ERRORLEVEL%"'));
+  assert.ok(code.trimEnd().endsWith("exit /b %InstallResult%"));
+  assert.ok(!code.includes("\n(\n"));
+  assert.ok(load("Test-Trial.ps1").includes("if (($child.ExitCode -eq 0) -ne $ExpectOk)"));
+});
+
+test("Windows 安装到非空目录须返回失败且保留唯一测试文件",{skip:process.platform!=="win32"},t=>{
+  const blocked=mkdtempSync(join(tmpdir(),"RH-existing-"));
+  t.after(()=>rmSync(blocked,{recursive:true,force:true}));
+  writeFileSync(join(blocked,"keep.txt"),"keep");
+  const script=fileURLToPath(new URL("./Install.cmd",import.meta.url));
+  const result=spawnSync(join(process.env.SystemRoot,"System32","cmd.exe"),
+    ["/d","/s","/c",`""${script}" -Silent -InstallDir "${blocked}" -NoShortcut"`],
+    {windowsVerbatimArguments:true,timeout:30000,windowsHide:true});
+  assert.ifError(result.error);
+  assert.equal(result.status,1);
+  assert.deepEqual(readdirSync(blocked),["keep.txt"]);
+  assert.equal(readFileSync(join(blocked,"keep.txt"),"utf8"),"keep");
 });
