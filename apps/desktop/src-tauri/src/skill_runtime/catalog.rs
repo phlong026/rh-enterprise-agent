@@ -87,6 +87,7 @@ fn builtin(kind: &str) -> Result<TrialSkill, String> {
         kind: kind.into(),
         title: String::new(),
         note: String::new(),
+        project: String::new(),
         activation_id: format!("compiled-{kind}-v1"),
         digest,
     };
@@ -99,6 +100,8 @@ fn builtin(kind: &str) -> Result<TrialSkill, String> {
         description: description.into(),
         license: "随应用内置".into(),
         files: vec![],
+        resource_rights: vec![],
+        master: String::new(),
         mandatory: false,
         pinned: false,
         reason: String::new(),
@@ -135,6 +138,8 @@ pub(super) fn verify(
     if checked.skill != item.skill
         || checked.workflow != item.workflow
         || checked.files != item.files
+        || checked.master != item.master
+        || checked.resource_rights != item.resource_rights
         || checked.license != item.license
         || checked.description != item.description
     {

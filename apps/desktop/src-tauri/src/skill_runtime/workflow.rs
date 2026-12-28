@@ -98,13 +98,18 @@ fn parse_steps(text: &str, kind: &str) -> Result<Vec<WorkflowStep>, String> {
             error.column()
         )
     })?;
-    if !(1..=8).contains(&steps.len()) {
-        return Err("每个工作流需要 1 到 8 个步骤".into());
-    }
     // serde 内部标签的无参变体可能忽略额外字段。对照完整对象，任何被忽略的参数都拒绝。
     let supplied: serde_json::Value = serde_json::from_str(text).map_err(|_| "工作流 JSON 无效")?;
     if serde_json::to_value(&steps).map_err(|_| "工作流参数无法核实")? != supplied {
         return Err("禁止工作流工具接收未声明的参数".into());
+    }
+    validate_steps(&steps, kind)?;
+    Ok(steps)
+}
+
+pub(super) fn validate_steps(steps: &[WorkflowStep], kind: &str) -> Result<(), String> {
+    if !(1..=8).contains(&steps.len()) {
+        return Err("每个工作流需要 1 到 8 个步骤".into());
     }
     let mut targets = std::collections::HashSet::new();
     for (i, step) in steps.iter().enumerate() {
@@ -115,7 +120,7 @@ fn parse_steps(text: &str, kind: &str) -> Result<Vec<WorkflowStep>, String> {
             return Err(format!("工作流第 {} 步重复指定同一工具和目标", i + 1));
         }
     }
-    Ok(steps)
+    Ok(())
 }
 
 /// 声明头已由 package::frontmatter 校验。普通说明不解释执行，整个正文最多有一个专用代码块。

@@ -460,6 +460,14 @@ fn run(
         }
         if r.job.skill.is_none() {
             let candidate = workflow::automatic_skill_id(&r.job.head.files)?;
+            let matches = skill_runtime::matching(root, &r.job.head.title, &r.job.head.project)?;
+            if matches
+                .candidates
+                .iter()
+                .any(|item| item.skill_id == candidate && item.name_conflict)
+            {
+                return Err("存在同名技能，请明确选择来源和版本，未请求模型".into());
+            }
             r.job.skill = Some(skill_runtime::resolve(root, candidate)?);
         }
         let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
@@ -599,6 +607,13 @@ const EXPIRED: &str = "这次另存确认已失效，请重新检查当前版本
 
 fn review(r: &Record, expected_generation: u64, digest: &str) -> Result<(), String> {
     r.check(expected_generation)?;
+    if r.job.skill.as_ref().is_some_and(|skill| {
+        !skill.project.is_empty()
+            && (skill.project != r.job.head.project
+                || skill.project != r.job.options.project.trim())
+    }) {
+        return Err("当前技能与草稿项目不匹配，请重新选择".into());
+    }
     if r.locked() {
         return Err(LOCKED.into());
     }

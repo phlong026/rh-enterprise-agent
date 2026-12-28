@@ -571,3 +571,4 @@ fn checklist_confirmation_is_archived_and_invalidated_when_the_draft_changes() {
 mod egress;
 mod offline;
 mod preflight;
+mod project;

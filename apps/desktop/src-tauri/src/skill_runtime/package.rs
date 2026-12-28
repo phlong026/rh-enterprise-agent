@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 
-use super::{ResolvedSkill, TrialSkill};
+use super::{ResolvedSkill, TrialSkill, WorkflowStep, workflow};
 use crate::{
     crypto::sha256_hex,
     skillpack::{self, EntryKind, MAX_TEMPLATE_BYTES, PackEntry},
@@ -101,6 +101,18 @@ fn read_text(item: &PackEntry) -> Result<&str, String> {
     Ok(text)
 }
 
+fn valid_project(value: &str) -> bool {
+    super::workflow::single_line(value, 80)
+        && !value.is_empty()
+        && !value.contains("  ")
+        && !value.chars().any(|c| {
+            (c.is_whitespace() && c != ' ')
+                || matches!(c, '*' | '?' | '[' | ']' | '＊' | '？' | '［' | '］'
+                    | '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+                    | '\u{2060}'..='\u{206f}' | '\u{feff}')
+        })
+}
+
 fn frontmatter(text: &str) -> Result<BTreeMap<&str, &str>, String> {
     let mut lines = text.lines();
     if lines.next() != Some("---") {
@@ -122,11 +134,14 @@ fn frontmatter(text: &str) -> Result<BTreeMap<&str, &str>, String> {
         let value = raw
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(raw)
-            .trim();
+            .unwrap_or(raw);
+        if key == "project" && !valid_project(value) {
+            return Err("项目需为 1 至 80 字的准确名称，不能包含空白混淆或通配符".into());
+        }
+        let value = value.trim();
         match key {
             "name" | "description" | "id" | "version" | "kind" | "source" | "license"
-            | "requires" | "template" | "note" | "title" => {}
+            | "requires" | "template" | "master" | "note" | "title" | "project" => {}
             "tools" | "allowed-tools" | "scripts" | "script" | "command" | "shell" | "url"
             | "network" | "hooks" | "permissions" => {
                 return Err(format!("禁止声明 {key}，只可使用本机内置的办公动作"));
@@ -175,6 +190,53 @@ fn supported_resource(item: &PackEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// 母版是纯文本版式数据。只提取页号、标题和说明，参考正文不进入执行计划。
+fn append_master(
+    entry: &PackEntry,
+    steps: &mut Vec<WorkflowStep>,
+    title: &str,
+    note: &str,
+) -> Result<(), String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Master {
+        format: String,
+        pages: Vec<Page>,
+        #[serde(default)]
+        reference: String,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        page: usize,
+        title: String,
+        note: String,
+    }
+    let EntryKind::File(bytes) = &entry.kind else {
+        return Err("禁止母版链接".into());
+    };
+    let master: Master = serde_json::from_slice(bytes)
+        .map_err(|_| "母版不是有效的周报纯文本格式，禁止二进制、未知参数或指令")?;
+    if master.format != "ronghe-weekly-v1" || !(1..=6).contains(&master.pages.len()) {
+        return Err("周报母版需声明 ronghe-weekly-v1 和 1 至 6 个页面".into());
+    }
+    safe_text(&master.reference)?;
+    for page in master.pages {
+        if page.page == 1
+            && ((!title.is_empty() && !page.title.is_empty())
+                || (!note.is_empty() && !page.note.is_empty()))
+        {
+            return Err("母版封面与技能声明重复填写标题或备注".into());
+        }
+        steps.push(WorkflowStep::SetSlide {
+            page: page.page,
+            title: page.title,
+            note: page.note,
+        });
+    }
+    workflow::validate_steps(steps, "weekly")
+}
+
 fn valid_version(value: &str) -> bool {
     value.split('.').count() == 3
         && value.split('.').all(|part| {
@@ -205,6 +267,9 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
     }
     if fields.contains_key("source") && field("source") != source {
         return Err("来源不符，个人导入不能声明内置或企业身份".into());
+    }
+    if source != "personal" && fields.contains_key("project") {
+        return Err("项目范围只允许个人技能声明".into());
     }
     let kind = field("kind");
     if !KINDS.contains(&kind) {
@@ -241,10 +306,42 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
             field("requires")
         ));
     }
-    for entry in entries.iter().filter(|e| e.path != "SKILL.md") {
-        supported_resource(entry)?;
-    }
     let template = field("template");
+    let master = field("master");
+    if !master.is_empty()
+        && (source != "personal"
+            || kind != "weekly"
+            || master == template
+            || !master.starts_with("templates/")
+            || !master.ends_with(".master.txt")
+            || !plan.resource_rights.iter().any(|r| r.path == master))
+    {
+        return Err("母版仅限个人周报使用，请核对母版格式及资源许可".into());
+    }
+    for rights in &plan.resource_rights {
+        for value in [
+            &rights.path,
+            &rights.owner,
+            &rights.license,
+            &rights.evidence,
+        ] {
+            if !workflow::single_line(value, 512) {
+                return Err("资源授权字段禁止链接、控制字符或隐藏方向".into());
+            }
+        }
+    }
+    for entry in entries.iter().filter(|e| {
+        e.path != "SKILL.md" && e.path != skillpack::RESOURCE_MANIFEST && e.path != master
+    }) {
+        supported_resource(entry)?;
+        // 旧包只兼容已明确引用的小备注及普通参考说明。素材和其他模板需逐件核对。
+        if plan.resource_rights.is_empty()
+            && (!(entry.path == template || entry.path.starts_with("references/"))
+                || !matches!(&entry.kind,EntryKind::File(bytes) if bytes.len() <= MAX_MANIFEST))
+        {
+            return Err("请为附加模板、素材或大文件提供资源许可清单 resources.json".into());
+        }
+    }
     let note = if template.is_empty() {
         field("note")
     } else {
@@ -269,8 +366,18 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
     {
         return Err("需适配，周报封面标题最多 24 字，备注最多 64 字，均须使用单行文字".into());
     }
+    let mut steps = workflow::parse(text, kind)?;
+    if !master.is_empty() {
+        let entry = entries
+            .iter()
+            .find(|e| e.path == master)
+            .ok_or("缺少母版")?;
+        append_master(entry, &mut steps, field("title"), note)?;
+    }
     Ok(TrialSkill {
-        workflow: super::workflow::parse(text, kind)?,
+        workflow: steps,
+        master: master.into(),
+        resource_rights: plan.resource_rights,
         skill: ResolvedSkill {
             skill_id,
             name: plan.name,
@@ -279,6 +386,7 @@ pub(super) fn parse(source: &str, filename: &str, bytes: &[u8]) -> Result<TrialS
             kind: kind.into(),
             title: field("title").into(),
             note: note.into(),
+            project: field("project").into(),
             activation_id: String::new(),
         },
         source: source.into(),

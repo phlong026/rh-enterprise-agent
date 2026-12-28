@@ -6,6 +6,8 @@ use std::path::Path;
 
 mod managed;
 mod package;
+#[cfg(test)]
+pub(crate) mod resource_tests;
 mod workflow;
 pub use workflow::WorkflowStep;
 fn now_ms() -> u64 {
@@ -32,6 +34,8 @@ pub struct ResolvedSkill {
     pub kind: String,
     pub title: String,
     pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
     #[serde(default)]
     pub activation_id: String,
 }
@@ -45,6 +49,10 @@ pub struct TrialSkill {
     description: String,
     license: String,
     files: Vec<(String, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resource_rights: Vec<crate::skillpack::ResourceRight>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    master: String,
     #[serde(default)]
     workflow: Vec<WorkflowStep>,
     mandatory: bool,
@@ -222,6 +230,12 @@ fn install(
     }
     let mut db = Catalog::open(root)?;
     if db.check_version(&row)? {
+        // 同摘要重装也要核查已落盘的副本，不能用新传入的原包替它背书。
+        let i = db.locate(&row.skill.skill_id, digest)?;
+        if let Err(reason) = catalog::verify(root, &db.items[i], db.policy.as_ref()) {
+            quarantine(&mut db, i, &reason)?;
+            return Err(reason);
+        }
         return Ok(db.visible());
     }
     catalog::persist(root, &row, bytes)?;
@@ -293,7 +307,13 @@ fn activate(
     let mut db = Catalog::open(root)?;
     let i = db.locate(id, digest)?;
     if db.items[i].state == "active" {
-        check_receipt(&db.items[i])?;
+        let row = &db.items[i];
+        if let Err(reason) =
+            check_receipt(row).and_then(|_| catalog::verify(root, row, db.policy.as_ref()))
+        {
+            quarantine(&mut db, i, &reason)?;
+            return Err(reason);
+        }
         return Ok(db.visible());
     }
     let current = db
@@ -438,12 +458,23 @@ fn sync(root: &Path) -> Result<Vec<TrialSkill>, String> {
 pub async fn match_trial_skills(
     app: tauri::AppHandle,
     query: String,
+    project: Option<String>,
 ) -> Result<crate::skill_match::MatchResult, String> {
-    on_worker(app, move |root| matching(root, &query)).await
+    on_worker(app, move |root| {
+        matching(root, &query, project.as_deref().unwrap_or_default())
+    })
+    .await
 }
 
-fn matching(root: &Path, query: &str) -> Result<crate::skill_match::MatchResult, String> {
+pub(crate) fn matching(
+    root: &Path,
+    query: &str,
+    project: &str,
+) -> Result<crate::skill_match::MatchResult, String> {
     use crate::skill_match::{MatchContext, SkillCandidate, match_skills};
+    if project.chars().count() > 80 || project.chars().any(char::is_control) {
+        return Err("请填写有效的项目名称".into());
+    }
     let mut db = Catalog::open(root)?;
     let mut candidates = Vec::new();
     for i in 0..db.items.len() {
@@ -466,7 +497,11 @@ fn matching(root: &Path, query: &str) -> Result<crate::skill_match::MatchResult,
             state: crate::skills::STATE_USABLE.into(),
             owner: "current".into(),
             required_role: None,
-            projects: vec![],
+            projects: if row.skill.project.is_empty() {
+                vec![]
+            } else {
+                vec![row.skill.project.clone()]
+            },
             mandatory: row.mandatory,
         });
     }
@@ -477,7 +512,7 @@ fn matching(root: &Path, query: &str) -> Result<crate::skill_match::MatchResult,
             .as_ref()
             .map(|p| p.role.clone())
             .unwrap_or_default(),
-        project: String::new(),
+        project: project.trim().into(),
         query: query.chars().take(512).collect(),
         revoked: vec![],
     };
@@ -662,7 +697,7 @@ mod tests {
             .item
             .skill;
         install(root, "SKILL.md", text.as_bytes(), &id.digest).unwrap();
-        let matched = || matching(root, "生成项目周报").unwrap();
+        let matched = || matching(root, "生成项目周报", "").unwrap();
         assert_eq!(matched().candidates[0].skill_id, "builtin-weekly");
         assert!(
             !matched()

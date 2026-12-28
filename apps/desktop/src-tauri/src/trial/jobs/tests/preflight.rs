@@ -168,3 +168,45 @@ pub(super) fn skill_only_column(port: u16) {
 fn skill_specific_second_table_requirement_is_bound_to_the_selected_plan() {
     skill_only_column(1);
 }
+
+#[test]
+fn v2_05_master_only_replacement_invalidates_live_publication_and_leaves_originals_unchanged() {
+    let (_dir, root, rt) = demo();
+    let (skill, path, replacement) = skill_runtime::resource_tests::master_fixture(&root);
+    let mut request = req("weekly");
+    request.skill_id = skill.skill_id.clone();
+    request.options = weekly_options();
+    let files = sample(&rt, "C");
+    let originals = files
+        .iter()
+        .map(|item| (item.path.clone(), item.info.sha256.clone()))
+        .collect::<Vec<_>>();
+    let job = create(&root, &rt, request, files).unwrap();
+    assert!(job.can_finalize, "{}", job.error);
+    assert_eq!(job.preview["pages"][4]["title"], "现场措施");
+    let target = root.join("artifacts/复核.pptx");
+    let ticket = prepare(
+        &root,
+        &job.head.id,
+        job.head.generation,
+        &job.sha256,
+        target.clone(),
+    )
+    .unwrap();
+    let previous = sha256_hex(&std::fs::read(&path).unwrap());
+    let changed = sha256_hex(&replacement);
+    std::fs::write(&path, replacement).unwrap();
+    let reason = confirm(&root, &ticket.id).unwrap_err();
+    assert!(reason.contains("摘要"), "{reason}");
+    assert!(confirm(&root, &ticket.id).is_err());
+    assert!(!target.exists());
+    assert!(skill_runtime::resolve_pinned(&root, &skill).is_err());
+    let state = load(&open(&root).unwrap(), &job.head.id).unwrap();
+    assert!(state.job.receipt.is_none());
+    for (path, digest) in originals {
+        assert_eq!(sha256_hex(&std::fs::read(path).unwrap()), digest);
+    }
+    println!(
+        "V2-05 original_pack={previous} replaced_pack={changed} source_count=3 unchanged=true published=false replay=false"
+    );
+}

@@ -130,6 +130,9 @@ fn preflight(
     skill: &ResolvedSkill,
     actions: &[Action],
 ) -> Result<String, String> {
+    if !skill.project.is_empty() && skill.project != r.job.head.project {
+        return Err("技能限定了其他项目，请核对项目或更换技能".into());
+    }
     // 保留旧版仅按技能和文件拦截的记录。新版同时绑定参数和可信步骤，允许改正必填项。
     let legacy = sha256_hex(encoded(&(&r.job.skill, &r.job.head.files))?.as_bytes());
     let key =
