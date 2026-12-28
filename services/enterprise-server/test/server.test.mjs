@@ -202,6 +202,11 @@ test("T42 演示账号和演示管理员都不能签发离线授权或撤权介�
     assert.equal(auth.status,200);
     const lease=await postJson(s.baseUrl+"/v1/auth/offline",{},auth.data.credential_token);
     const media=await postJson(s.baseUrl+"/v1/admin/revocation-media",{},s.adminToken);
+    for(const route of ["pilot","offline-kit"]) {
+      const response=await postJson(s.baseUrl+"/v1/admin/"+route,{},s.adminToken);
+      assert.equal(response.status,403);
+      assert.ok(!response.data.signature);
+    }
     assert.equal(lease.status,403);
     assert.equal(media.status,403);
     assert.ok(!lease.data.signature&&!media.data.signature);

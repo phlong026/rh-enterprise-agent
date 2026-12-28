@@ -128,3 +128,90 @@ test("T35 诊断只在专门下载时取数，组成的 JSON 文件拒绝额外�
     {...data,users:"1"},{...data,devices:-1},{...data,format_version:2},{...data,ledger:{...data.ledger,frozen:1}},
     {...data,revocation_seq:Number.MAX_SAFE_INTEGER+1},{...data,ledger:null}])assert.throws(()=>diagnosticBlob(invalid),/诊断/);
 });
+
+test("T33/T42 管理员粘贴登记后自行选择获准技能，按设备优先级试投并显式下载，策略变动后必须重读",async t=>{
+  const {mkdtemp,rm}=await import("node:fs/promises");
+  const {tmpdir}=await import("node:os");
+  const {join}=await import("node:path");
+  const {randomToken,generateEd25519Keypair}=await import("../../services/enterprise-server/src/crypto.mjs");
+  const {parseRegistration,registrationScope,downloadOfflineKit,offlineBlob}=await import("./app.js");
+  const folder=await mkdtemp(join(tmpdir(),"rh-admin-delivery-"));
+  const admin=randomToken("trial");
+  const ctx=createEnterpriseServer({mode:"trial",tenantId:"demo-company",adminToken:admin,
+    database:join(folder,"data.db"),keypair:generateEd25519Keypair()});
+  t.after(async()=>{
+    if(ctx.server.listening)await new Promise(resolve=>ctx.server.close(resolve));
+    await ctx.close();
+    await rm(folder,{recursive:true,force:true});
+  });
+  await ctx.ready;
+  await new Promise(resolve=>ctx.server.listen(0,"127.0.0.1",resolve));
+  const base="http://127.0.0.1:"+ctx.server.address().port;
+  const post=async(route,body)=>{
+    const result=await fetch(base+"/v1/admin/"+route,{method:"POST",body:JSON.stringify(body),
+      headers:{"content-type":"application/json",authorization:"Bearer "+admin},signal:AbortSignal.timeout(5000)});
+    assert.equal(result.status,200,route);
+  };
+  const registration={tenant_id:"demo-company",subject:"staff",device_id:"desk",challenge:"cf".repeat(32)};
+  const raw=JSON.stringify(registration);
+  assert.deepEqual(parseRegistration(raw),registration);
+  for(const override of [{challenge:"A".repeat(64)},{challenge:"a".repeat(63)},{subject:""},{tenant_id:null},
+    {device_id:"desk/other"},{public_key_hex:"not-allowed"},{skills:["s-weekly"]}]) {
+    assert.throws(()=>parseRegistration(JSON.stringify({...registration,...override})),/设备登记/);
+  }
+  await post("members",{tenant_id:registration.tenant_id,subject:"staff",device_id:"desk",role:"工程",department:"试用"});
+  const pilot={subject:"staff",skill_id:"s-weekly",version:"1.0.0"};
+  await post("pilot",pilot);
+  let data=await fetchOverview(base,admin);
+  const weekly=()=>registrationScope(raw,data).skills.find(item=>item.skill_id==="s-weekly");
+  assert.equal(weekly().version,"1.0.0");
+  await post("pilot",{...pilot,device_id:"desk",version:"2.0.0"});
+  data=await fetchOverview(base,admin);
+  assert.equal(weekly().version,"2.0.0");
+  assert.throws(()=>registrationScope(raw,{...data,mode:"demo"}),/试用/);
+  assert.throws(()=>registrationScope(raw,{...data,bindings:[]}),/设备/);
+  assert.throws(()=>registrationScope(raw,{...data,bindings:[{...data.bindings[0],user_active:0}]}),/停用/);
+  assert.throws(()=>registrationScope(JSON.stringify({...registration,tenant_id:"other"}),data),/企业/);
+  const files=[];
+  const download=(skills,manual=true)=>downloadOfflineKit(base,admin,data,raw,skills,manual,
+    (blob,name)=>files.push({blob,name}));
+  const events=async()=>(await fetchAudit(base,admin)).logs.filter(row=>row.event==="admin.offline_kit");
+  await download(["s-weekly"],false);
+  for(const ids of [[],["s-weekly","s-weekly"],["s-recon"],null])await assert.rejects(()=>download(ids),/选择/);
+  assert.equal((await events()).length,0);
+  assert.equal(files.length,0);
+  await download(["s-weekly"]);
+  assert.equal((await events()).length,1);
+  assert.equal(files.length,1);
+  assert.equal(files[0].name,"kit.json");
+  const text=await files[0].blob.text();
+  const kit=JSON.parse(text);
+  assert.ok(!text.includes(admin)&&!text.includes(data.public_key_hex)&&files[0].blob.size<=96*1024);
+  assert.deepEqual(kit.packages.map(p=>[p.entry.skill_id,p.entry.version]),[["s-weekly","2.0.0"]]);
+  const checked=registrationScope(raw,data);
+  for(const changed of [{...kit,public_key_hex:data.public_key_hex},{...kit,challenge:"ff".repeat(32)},
+    {...kit,grant:{...kit.grant,subject:"other"}},{...kit,revocation:{...kit.revocation,revocation_seq:0}},
+    {...kit,packages:[{...kit.packages[0],token:"must-never-be-saved"}]},
+    {...kit,grant:{...kit.grant,policy:{...kit.grant.policy,allowed_tools:["plan_office"]}}}]) {
+    assert.throws(()=>offlineBlob(changed,data,checked,["s-weekly"]));
+  }
+  await post("pilot",{...pilot,device_id:"desk",version:null});
+  await assert.rejects(()=>download(["s-weekly"]),/刷新/);
+  assert.equal(files.length,1);
+  data=await fetchOverview(base,admin);
+  assert.equal(weekly().version,"1.0.0");
+  const config=data.roles.find(row=>row.role==="工程").config;
+  await post("role",{role:"工程",config:{...config,allowed_tools:["validate_office_result"]}});
+  data=await fetchOverview(base,admin);
+  assert.deepEqual(registrationScope(raw,data).skills.map(s=>s.skill_id),["s-minutes"]);
+  await post("role",{role:"工程",config:{...config,offline_minutes:0}});
+  data=await fetchOverview(base,admin);
+  assert.throws(()=>registrationScope(raw,data),/离线/);
+  const html=await (await fetch(base+"/admin/")).text();
+  for(const id of ["delivery-tab","pilot","pilot-targets","registration","read-registration","kit-skills","download-kit"]) {
+    assert.ok(html.includes('id="'+id+'"'),id);
+  }
+  assert.match(html,/<button id="download-kit"[^>]*disabled/);
+  const publicKey=html.indexOf('id="kit-public-key"');
+  assert.ok(publicKey>=0&&publicKey<html.indexOf('id="registration"'),"先独立交付受信公钥，再由设备生成登记");
+});

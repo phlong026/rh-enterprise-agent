@@ -59,7 +59,18 @@ async function apply(tx, kind, body) {
     case "revoke":
       if (body.subject) await tx.run("UPDATE rh_users SET active=0 WHERE subject=?", body.subject);
       if (body.device_id) await tx.run("UPDATE rh_devices SET active=0 WHERE device_id=?", body.device_id);
+      if (body.subject) await tx.run("DELETE FROM rh_skill_targets WHERE subject=?",body.subject);
+      else if (body.device_id) await tx.run("DELETE FROM rh_skill_targets WHERE device_id=?",body.device_id);
       break;
+    case "pilot": {
+      const {subject,device_id,skill_id,version}=body;
+      if (version === null) {
+        await tx.run("DELETE FROM rh_skill_targets WHERE subject=? AND device_id=? AND skill_id=?",subject,device_id,skill_id);
+      } else {
+        await tx.run("INSERT INTO rh_skill_targets VALUES(?,?,?,?) ON CONFLICT(subject,device_id,skill_id) DO UPDATE SET version=excluded.version",subject,device_id,skill_id,version);
+      }
+      break;
+    }
     case "catalog":
       await tx.run("INSERT INTO rh_catalog VALUES (?,?,?) ON CONFLICT(skill_id) DO UPDATE SET version=excluded.version, paused=excluded.paused", body.skill_id, body.version, Number(body.paused));
       break;

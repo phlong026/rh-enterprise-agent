@@ -1,5 +1,5 @@
 {
-  "verified_at_utc": "2026-12-28T16:48:53.829Z",
+  "verified_at_utc": "2026-12-28T17:22:35.908Z",
   "postgres_version_num": 160014,
   "engine": "postgres:16-alpine",
   "isolated": true,
@@ -12,6 +12,8 @@
   "signing_identity_unchanged": true,
   "second_instance_denied": true,
   "replayed_policy": true,
+  "restored_pilot_targets": 2,
+  "restored_offline_version": "1.0.0",
   "before_restore": {
     "frozen": true,
     "orders": 2,

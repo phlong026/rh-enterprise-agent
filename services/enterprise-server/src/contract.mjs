@@ -141,12 +141,42 @@ export function skillPackages(keypair) {
   return packs;
 }
 
-export function activePackages(packs, rows, mode) {
+export function activePackages(packs, rows, mode, targets, deviceId) {
   return packs.filter(({entry})=>{
     if(mode==="demo"&&entry.skill_id==="s-minutes")return false;
     const selected=rows.find(r=>r.skill_id===entry.skill_id);
-    return !selected ? entry.version==="2.0.0" : !selected.paused&&selected.version===entry.version;
+    if (selected?.paused) return false;
+    const target=targets.find(t=>t.skill_id===entry.skill_id&&t.device_id===deviceId) ??
+      targets.find(t=>t.skill_id===entry.skill_id&&t.device_id==="");
+    return entry.version===(target?.version ?? selected?.version ?? "2.0.0");
   });
+}
+
+export function signedIsolatedKit(session,keypair,issuedAt,challenge,skills) {
+  check(typeof challenge==="string"&&/^[0-9a-f]{64}$/.test(challenge),400,"请填写设备生成的 64 位小写十六进制挑战码");
+  check(Array.isArray(skills)&&skills.length>=1&&skills.length<=3&&new Set(skills).size===skills.length&&
+    skills.every(id=>definitions.some(([skillId])=>id===skillId)),400,"请明确选择 1 至 3 个不重复的企业技能");
+  const allowed_skills=[...skills].sort();
+  const packages=allowed_skills.map(id=>{
+    const pack=session.allowed.find(p=>p.entry.skill_id===id);
+    check(pack,403,"所选技能已暂停或不在此岗位授权范围内");
+    return pack;
+  });
+  const {offline_minutes}=session.config;
+  check(offline_minutes>0,403,"该岗位未开放离线授权");
+  const allowed_tools=["inspect_table_header","validate_office_result"].filter(tool=>session.config.allowed_tools.includes(tool));
+  check(allowed_tools.includes("validate_office_result") &&
+    (allowed_skills.every(id=>id==="s-minutes")||allowed_tools.includes("inspect_table_header")),
+    403,"岗位缺少所选技能需要的表头检查或成果复核工具");
+  const grant=signedOffline({...session,expires_at:issuedAt+offline_minutes*60_000,
+    config:{allowed_skills,allowed_tools,offline_minutes}},keypair,issuedAt);
+  const revocation=signedRevocation(session.tenant_id,session.seq,keypair,issuedAt);
+  const edition="air_gapped",mode="rules_only";
+  const bound=packages.map(pack=>pack.entry.signature+":"+pack.pack_signature).join(",");
+  const canonical=["rh-isolated-kit-v1",edition,mode,challenge,grant.signature,revocation.signature,bound].join("|");
+  const kit={edition,mode,challenge,grant,revocation,packages,signature:signEd25519Hex(keypair.privateKey,canonical)};
+  check(Buffer.byteLength(JSON.stringify(kit))<=96*1024,413,"离线介质过大，请减少技能数量");
+  return kit;
 }
 
 export async function validateInference(body, session, mode) {

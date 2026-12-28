@@ -111,6 +111,10 @@ try {
   const primary = dump("public");
   await start("rh_test");
   assert.equal(current.publicKeyHex,pinned);
+  // 旧主库尚无试投记录。恢复时必须从独立流水重放成员与设备两级选择。
+  const pilot={subject:staff.subject,skill_id:"s-weekly",version:"2.0.0"};
+  await call("/admin/pilot",pilot);
+  await call("/admin/pilot",{...pilot,device_id:staff.device_id,version:"1.0.0"});
   const bearer=await login();
   const rows=await Promise.all(Array.from({length:8},()=>call("/gateway/infer",payload,bearer)));
   assert.equal(rows.filter(r=>!r.reused).length,1);
@@ -148,6 +152,12 @@ try {
   assert.equal(overview.storage,"postgresql");
   assert.equal(overview.revocation_seq,change.revocation_seq);
   assert.deepEqual(totals(overview),before);
+  const entry=(await call("/skills/catalog",undefined,renewed)).entries.find(row=>row.skill_id==="s-weekly");
+  assert.equal(entry.version,"1.0.0");
+  assert.equal(overview.pilot_targets.length,2);
+  const media=await call("/admin/offline-kit",{subject:staff.subject,device_id:staff.device_id,
+    challenge:randomBytes(32).toString("hex"),skills:["s-weekly"]});
+  assert.deepEqual(media.packages.map(pack=>pack.entry),[entry]);
   const diagnostics=await call("/admin/diagnostics",{manual:true});
   assert.deepEqual(diagnostics.ledger,{frozen:true,reserved:0,needs_review:1,settled:1});
   assert.equal(diagnostics.revocation_seq,change.revocation_seq);
@@ -176,6 +186,7 @@ try {
     original_upstream_calls:calls,restored_upstream_calls:current.getUpstreamCalls(),
     restored_original_receipts_match:isDeepStrictEqual(restored,original),revoked_pairing_status:revokedStatus,
     signing_identity_unchanged:current.publicKeyHex===pinned,second_instance_denied:secondDenied,replayed_policy:replayed,
+    restored_pilot_targets:overview.pilot_targets.length,restored_offline_version:entry.version,
     before_restore:before,after_restore:totals(overview),after_duplicate_resolution:first,
     resolution_audit_count:events.filter(row=>row.event==="admin.resolve").length};
 } finally {

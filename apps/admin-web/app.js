@@ -41,8 +41,6 @@ export function mediaText(data,overview,now=Date.now()) {
 // 即使服务返回意外结构，管理台也不得直接将它保存为文件。
 export function diagnosticBlob(data) {
   const integer=n=>Number.isSafeInteger(n)&&n>=0;
-  const exact=(item,keys)=>item && typeof item==="object" && !Array.isArray(item) &&
-    Object.keys(item).length===keys.length && keys.every(key=>Object.hasOwn(item,key));
   const stats=["schema_version","revocation_seq","users","devices","denied_requests"];
   const statuses=["reserved","needs_review","settled"];
   if(!exact(data,["format_version",...stats,"ledger"]) || data.format_version!==1 ||
@@ -59,6 +57,101 @@ export async function downloadDiagnostic(base,token,manual,save) {
   save(diagnosticBlob(data),"ronghe-diagnostics-v1.json");
 }
 
+export function parseRegistration(text) {
+  let entry;
+  try {
+    if(typeof text==="string"&&text.length<=4096)entry=JSON.parse(text.trim());
+  } catch { throw Error("设备登记不是有效的 JSON，请重新复制。"); }
+  const id=value=>typeof value==="string"&&/^[a-zA-Z0-9_-]{1,100}$/.test(value);
+  if(!entry||Object.keys(entry).length!==4||!id(entry.tenant_id)||!id(entry.subject)||!id(entry.device_id)||
+    typeof entry.challenge!=="string"||!/^[0-9a-f]{64}$/.test(entry.challenge)) {
+    throw Error("设备登记须包含企业、成员、设备编号与 64 位小写十六进制挑战码。");
+  }
+  return entry;
+}
+
+// 试投只覆盖版本，不能扩张岗位权限或恢复暂停的技能。
+function availableSkills(data,binding) {
+  const {subject,role,device_id}=binding;
+  const config=data.roles.find(item=>item.role===role).config;
+  const targets=data.pilot_targets.filter(item=>item.subject===subject);
+  return data.catalog.filter(item=>!item.paused&&item.roles.includes(role)&&config.allowed_skills.includes(item.skill_id))
+    .map(item=>{
+      const target=id=>targets.find(row=>row.device_id===id&&row.skill_id===item.skill_id);
+      const device=target(device_id),member=target("");
+      return {...item,version:device?.version??member?.version??item.version,
+        source:device?"设备试投":member?"成员试投":"企业版本"};
+    });
+}
+
+export function registrationScope(text,data) {
+  const registration=parseRegistration(text);
+  if(data.mode!=="trial")throw Error("请使用持久试用服务。");
+  if(registration.tenant_id!==data.tenants[0].tenant_id)throw Error("登记企业不匹配，请重新核对。");
+  const binding=data.bindings.find(row=>row.subject===registration.subject&&row.device_id===registration.device_id);
+  if(!binding)throw Error("本页未找到对应成员和设备。请先核对绑定，或切换到设备所在页后重新粘贴。");
+  if(!binding.user_active||!binding.device_active)throw Error("成员或设备已经停用。");
+  const {role}=binding;
+  const {offline_minutes,allowed_tools}=data.roles.find(row=>row.role===role).config;
+  if(!offline_minutes)throw Error("该岗位未开放离线授权。");
+  const tools=["inspect_table_header","validate_office_result"].filter(id=>allowed_tools.includes(id));
+  const skills=availableSkills(data,binding).filter(item=>tools.includes("validate_office_result")&&
+    (item.skill_id==="s-minutes"||tools.includes("inspect_table_header")));
+  if(!skills.length)throw Error("当前岗位没有工具权限齐全的可用技能，请先核对岗位设置和暂停状态。");
+  return {registration,role,offline_minutes,tools,skills};
+}
+
+const exact=(item,keys)=>item&&typeof item==="object"&&!Array.isArray(item)&&
+  Object.keys(item).length===keys.length&&keys.every(key=>Object.hasOwn(item,key));
+const sameList=(actual,expected)=>Array.isArray(actual)&&actual.length===expected.length&&
+  actual.every((value,index)=>value===expected[index]);
+const signed=value=>typeof value==="string"&&/^[0-9a-f]{128}$/.test(value);
+const digest=value=>typeof value==="string"&&/^sha256:[0-9a-f]{64}$/.test(value);
+
+// 管理端只保存与当前选择一致的固定字段。离线端仍须独立核验受信公钥、每层签名与技能内容。
+export function offlineBlob(kit,data,scope,ids) {
+  const {registration,role,offline_minutes,tools,skills}=scope;
+  const valid=ok=>{if(!ok)throw Error("介质与登记或当前策略不一致，请刷新后重新核对。");};
+  valid(exact(kit,["edition","mode","challenge","grant","revocation","packages","signature"])&&
+    kit.edition==="air_gapped"&&kit.mode==="rules_only"&&kit.challenge===registration.challenge&&signed(kit.signature));
+  const {grant,revocation,packages}=kit;
+  valid(exact(grant,["tenant_id","subject","device_id","issued_at","policy","signature"])&&signed(grant.signature)&&
+    grant.tenant_id===registration.tenant_id&&grant.subject===registration.subject&&grant.device_id===registration.device_id);
+  mediaText(revocation,data);
+  const {policy,issued_at}=grant;
+  const end=issued_at+offline_minutes*60_000;
+  const prefix="trial-1-"+role+"-r"+data.revocation_seq+"-";
+  valid(issued_at===revocation.issued_at&&Date.now()<end&&end<=revocation.expires_at&&
+    exact(policy,["policy_version","role","allowed_tools","allowed_skills","valid_until","revocation_seq","offline_lease_until","signature"])&&
+    policy.role===role&&policy.revocation_seq===data.revocation_seq&&signed(policy.signature)&&
+    policy.valid_until===end&&policy.offline_lease_until===end&&sameList(policy.allowed_tools,tools)&&
+    sameList(policy.allowed_skills,ids)&&typeof policy.policy_version==="string"&&
+    policy.policy_version.startsWith(prefix)&&/^[0-9a-f]{16}$/.test(policy.policy_version.slice(prefix.length)));
+  valid(Array.isArray(packages)&&packages.length===ids.length);
+  for(const [index,pack] of packages.entries()) {
+    const skill=skills.find(row=>row.skill_id===ids[index]);
+    valid(skill&&exact(pack,["entry","package_base64","pack_digest","pack_signature"])&&signed(pack.pack_signature)&&
+      digest(pack.pack_digest)&&typeof pack.package_base64==="string"&&/^[A-Za-z0-9+/]+={0,2}$/.test(pack.package_base64));
+    const entry=pack.entry;
+    valid(exact(entry,["skill_id","version","roles","digest","signature"])&&entry.skill_id===skill.skill_id&&
+      entry.version===skill.version&&sameList(entry.roles,skill.roles)&&digest(entry.digest)&&signed(entry.signature));
+  }
+  const blob=new Blob([JSON.stringify(kit)],{type:"application/json;charset=utf-8"});
+  valid(blob.size<=96*1024);
+  return blob;
+}
+
+export async function downloadOfflineKit(base,token,data,text,skills,manual,save) {
+  if(manual!==true)return;
+  const scope=registrationScope(text,data);
+  if(!Array.isArray(skills)||!skills.length||skills.length>3||new Set(skills).size!==skills.length||
+    !skills.every(id=>scope.skills.some(item=>item.skill_id===id)))throw Error("请明确选择获准的技能。");
+  const {subject,device_id,challenge}=scope.registration;
+  const ids=[...skills].sort();
+  const kit=await request(base,token,"offline-kit",{subject,device_id,challenge,skills:ids});
+  save(offlineBlob(kit,data,scope,ids),"kit.json");
+}
+
 const names = {
   "s-weekly":"工程周报", "s-recon":"收款核对", "s-minutes":"会议纪要",
   list_local_files:"列出本地文件", read_template_summary:"读取模板摘要", inspect_table_header:"查看表头",
@@ -69,6 +162,7 @@ const names = {
   "cloud-approved":"模拟公网（仅非保密演示）",
 };
 const events = {
+  "admin.pilot":"调整技能试投", "admin.offline_kit":"签发隔离介质",
   "admin.diagnostics":"生成脱敏诊断",
   "auth.offline":"设备转为离线授权", "admin.revocation_media":"签发撤权介质",
   "auth.issued":"设备已登录", "auth.logout":"设备已退出", "admin.member":"保存成员绑定",
@@ -100,6 +194,7 @@ if (typeof document !== "undefined") {
   let panelVersion=0,media=null;
   function clearPanels() {
     panelVersion++;
+    clearRegistration();
     clearTimeout(clearTimer);
     media=null;
     $("media-panel").hidden=true;
@@ -114,6 +209,7 @@ if (typeof document !== "undefined") {
     clearPanels();
     clearTimeout(sessionTimer);
     token="";
+    $("kit-public-key").textContent="";
     $("admin-token").value="";
     $("console").hidden=true;
   }
@@ -285,6 +381,135 @@ if (typeof document !== "undefined") {
       button(item.paused?"恢复":"暂停",()=>update(!item.paused),item.paused?"":"danger"));
     $("skill-list").append(block);
   }
+  function renderDelivery(data) {
+    $("delivery-tab").hidden=data.mode!=="trial";
+    $("kit-public-key").textContent=data.mode==="trial"?data.public_key_hex:"";
+    if(data.mode!=="trial")return;
+    clearRegistration();
+    pagination("delivery-pages",memberOffset,data.devices>memberOffset+data.limit,async offset=>{
+      memberOffset=offset;
+      await refresh();
+    });
+    const device=$("pilot-device"),scope=$("pilot-scope"),skill=$("pilot-skill"),version=$("pilot-version");
+    const active=data.bindings.filter(row=>row.user_active&&row.device_active);
+    const selected=()=>active.find(row=>row.device_id===device.value);
+    const options=()=>selected()?availableSkills(data,selected()):[];
+    const skillInfo=()=>options().find(item=>item.skill_id===skill.value);
+    function versions() {
+      const item=skillInfo();
+      version.replaceChildren(new Option("请选择版本",""));
+      for(const v of item?.versions??[])version.add(new Option(v,v));
+      $("pilot-effective").textContent=item?
+        "所选设备当前使用 "+item.version+"（"+item.source+"）。选定旧版本并应用即可回滚。":
+        "请先选择已启用的设备及技能。试投或撤销后，所有在线设备需要重新配对。";
+    }
+    function skills() {
+      const list=options();
+      skill.replaceChildren(new Option(selected()&&!list.length?"暂无可用技能":"请选择技能",""));
+      for(const item of list)skill.add(new Option(names[item.skill_id],item.skill_id));
+      scope.value="";
+      versions();
+    }
+    device.replaceChildren(new Option(active.length?"请选择成员与设备":"本页暂无已启用设备",""));
+    for(const row of active)device.add(new Option(row.subject+" / "+row.device_id+" · "+row.role,row.device_id));
+    device.onchange=skills;
+    skill.onchange=versions;
+    skills();
+    const confirmTarget=target=>target.subject+(target.device_id?" 的设备 "+target.device_id:" 的全部设备");
+    $("pilot").onsubmit=act($("save-pilot"),async()=>{
+      const binding=selected(),item=skillInfo();
+      if(!binding||!["member","device"].includes(scope.value)||!item?.versions.includes(version.value)) {
+        throw Error("请核对试投成员、范围、技能和版本。");
+      }
+      const payload={subject:binding.subject,skill_id:item.skill_id,version:version.value};
+      if(scope.value==="device")payload.device_id=binding.device_id;
+      await change("pilot",payload,"确认为 "+confirmTarget(payload)+" 试投"+names[item.skill_id]+" "+version.value+
+        "？设备设置优先，所有在线设备需要重新配对。");
+    });
+    $("pilot-targets").replaceChildren();
+    for(const target of data.pilot_targets) {
+      const {subject,device_id,skill_id,version}=target;
+      const remove={subject,skill_id,version:null};
+      if(device_id)remove.device_id=device_id;
+      const cancel=button("撤销试投",()=>change("pilot",remove,
+        "确认撤销 "+confirmTarget(target)+" 的"+names[skill_id]+"试投？将恢复上一级版本，所有在线设备需要重新配对。"),"danger");
+      row("pilot-targets",[subject,device_id?"设备 "+device_id:"全部设备",names[skill_id],version,cancel]);
+    }
+    if(!data.pilot_targets.length)empty("pilot-targets",5,"本页成员和设备暂无试投。");
+  }
+
+  let kitVersion=0,exporting=false;
+  const selectedSkills=()=>Array.from($("kit-skills").querySelectorAll("input:checked"),node=>node.value);
+  function updateExport() {
+    $("download-kit").disabled=exporting||$("kit-panel").hidden||!selectedSkills().length;
+  }
+  function clearRegistration(keepInput=false) {
+    kitVersion++;
+    if(!keepInput)$("registration").value="";
+    $("kit-panel").hidden=true;
+    $("kit-skills").replaceChildren();
+    $("kit-identity").textContent="";
+    updateExport();
+  }
+  $("copy-kit-key").onclick=act($("copy-kit-key"),async event=>{
+    if(!event.isTrusted||!token||$("delivery").hidden||overview.mode!=="trial")return;
+    const key=$("kit-public-key");
+    const version=panelVersion;
+    try {
+      await navigator.clipboard.writeText(key.textContent);
+      if(version===panelVersion)message("已复制企业签名公钥，请通过独立可信渠道交付。");
+    } catch {
+      if(version!==panelVersion)return;
+      key.focus();
+      window.getSelection()?.selectAllChildren(key);
+      message("未获剪贴板权限，请手动复制企业签名公钥。",true);
+    }
+  });
+  $("registration").oninput=()=>{clearRegistration(true);message("");};
+  $("clear-registration").onclick=()=>{clearRegistration();message("");$("registration").focus();};
+  $("read-registration").onclick=act($("read-registration"),()=>{
+    clearRegistration(true);
+    const {registration,role,offline_minutes,skills}=registrationScope($("registration").value,overview);
+    $("kit-identity").textContent=[registration.tenant_id,registration.subject,registration.device_id,role,
+      "授权 "+offline_minutes+" 分钟"].join(" · ");
+    for(const item of skills) {
+      const label=elem("label"),input=elem("input");
+      input.type="checkbox";
+      input.value=item.skill_id;
+      input.onchange=()=>{kitVersion++;updateExport();};
+      label.append(input,names[item.skill_id]+" "+item.version+" · "+item.source);
+      $("kit-skills").append(label);
+    }
+    $("kit-panel").hidden=false;
+    $("kit-skills").querySelector("input").focus();
+  });
+  $("download-kit").onclick=async event=>{
+    if(!event.isTrusted||$("download-kit").disabled||$("delivery").hidden||!token)return;
+    const version=kitVersion;
+    exporting=true;
+    updateExport();
+    message("");
+    try {
+      await downloadOfflineKit(base,token,overview,$("registration").value,selectedSkills(),true,(blob,name)=>{
+        if(!token||version!==kitVersion||$("delivery").hidden)return;
+        saveBlob(blob,name);
+        message("已请求下载 kit.json。请核对文件，只交给本次登记的设备。");
+      });
+      if(token&&version===kitVersion)await loadAudit(0);
+    } catch(err) {
+      if(token&&version===kitVersion)message(err.message||"签发失败，请刷新后核对操作记录。",true);
+    } finally { exporting=false;updateExport(); }
+  };
+
+  function saveBlob(blob,name) {
+    const url=URL.createObjectURL(blob);
+    const link=elem("a");
+    link.href=url;link.download=name;
+    document.body.append(link);
+    try { link.click(); }
+    finally { link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000); }
+  }
+
   function renderPending(item) {
     const block=elem("div",null,"pending-row");
     block.append(elem("h3",item.request_id+" · "+(item.status==="reserved"?"执行中":"待核对")),
@@ -327,6 +552,7 @@ if (typeof document !== "undefined") {
     $("remaining").textContent=format(company.budget_remaining_cents);
     $("holds").textContent=data.ledger_count-data.settlements;
     renderBindings(data);
+    renderDelivery(data);
     $("roles").replaceChildren(); data.roles.forEach(renderRole);
     $("skill-list").replaceChildren(); data.catalog.forEach(renderSkill);
     $("budget-state").textContent=data.budget_db_online?"新请求已开放":"新请求已冻结";
@@ -356,12 +582,7 @@ if (typeof document !== "undefined") {
     const version=panelVersion;
     await downloadDiagnostic(base,token,event?.isTrusted,(blob,name)=>{
       if(!token || version!==panelVersion || $("events").hidden)return;
-      const url=URL.createObjectURL(blob);
-      const link=elem("a");
-      link.href=url;link.download=name;
-      document.body.append(link);
-      try { link.click(); }
-      finally { link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000); }
+      saveBlob(blob,name);
       message("已请求下载脱敏诊断，请在浏览器中核对文件。");
     });
     if(event?.isTrusted && version===panelVersion && token)await loadAudit(0);

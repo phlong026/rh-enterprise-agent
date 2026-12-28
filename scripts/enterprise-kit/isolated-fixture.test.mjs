@@ -1,0 +1,37 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {spawnSync} from "node:child_process";
+import {fileURLToPath} from "node:url";
+import {mkdtemp,writeFile,readFile,readdir,rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+import {verifyEd25519Hex} from "../../services/enterprise-server/src/crypto.mjs";
+const fixture=fileURLToPath(new URL("./isolated-fixture.mjs",import.meta.url));
+const run=(...args)=>spawnSync(process.execPath,[fixture,...args],{encoding:"utf8",timeout:12000});
+
+test("T42 隔离设备实测夹具只输出本次签发的套件、独立公钥文件与随后撤权介质",async t=>{
+  const dir=await mkdtemp(join(tmpdir(),"rh-qa-fixture-"));
+  t.after(()=>rm(dir,{recursive:true,force:true}));
+  const identity={tenant_id:"qa-fixture",subject:"member",device_id:"desk",challenge:"4a".repeat(32)};
+  const file=join(dir,"request.json"),out=join(dir,"issued");
+  await writeFile(file,JSON.stringify(identity));
+  const issued=run("--registration",file,"--output",out);
+  assert.equal(issued.status,0,issued.stderr);
+  assert.ok(!issued.stdout.includes(identity.challenge));
+  assert.deepEqual((await readdir(out)).sort(),["kit.json","public-key.txt","revocation.json"]);
+  const kit=JSON.parse(await readFile(join(out,"kit.json"),"utf8"));
+  const revoked=JSON.parse(await readFile(join(out,"revocation.json"),"utf8"));
+  const key=(await readFile(join(out,"public-key.txt"),"utf8")).trim();
+  assert.deepEqual(kit.grant.policy.allowed_skills,["s-minutes","s-weekly"]);
+  assert.equal(kit.challenge,identity.challenge);
+  for(const field of ["tenant_id","subject","device_id"])assert.equal(kit.grant[field],identity[field]);
+  assert.ok(revoked.revocation_seq>kit.grant.policy.revocation_seq);
+  assert.ok(verifyEd25519Hex(key,["rh-revocation-v1",identity.tenant_id,revoked.revocation_seq,revoked.issued_at,revoked.expires_at].join("|"),revoked.signature));
+  assert.notEqual(run("--challenge",identity.challenge,"--output",out).status,0);
+  assert.equal(JSON.parse(await readFile(join(out,"kit.json"),"utf8")).signature,kit.signature);
+  const finance=join(dir,"finance");
+  assert.equal(run("--challenge",identity.challenge,"--role","finance","--output",finance).status,0);
+  assert.deepEqual(JSON.parse(await readFile(join(finance,"kit.json"),"utf8")).grant.policy.allowed_skills,["s-recon"]);
+  await writeFile(file,JSON.stringify({...identity,token:"should-not-be-read"}));
+  assert.notEqual(run("--registration",file,"--output",join(dir,"invalid")).status,0);
+});

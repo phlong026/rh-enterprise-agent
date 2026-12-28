@@ -41,6 +41,7 @@
     <nav aria-label="管理模块">
       <button data-view="people" aria-current="page">成员与设备</button>
       <button data-view="permission">岗位与技能</button>
+      <button id="delivery-tab" data-view="delivery" hidden>试投与离线</button>
       <button data-view="budget">额度与查单</button>
       <button data-view="events">操作记录</button>
     </nav>
@@ -85,6 +86,48 @@
       <h2 class="divider">技能版本</h2>
       <p>仅分发经企业签名的版本。暂停后，在线设备无法继续下载或通过网关调用该技能。</p>
       <div id="skill-list"></div>
+    </section>
+    <section id="delivery" hidden>
+      <div class="row">
+        <h2>定向试投</h2>
+        <div id="delivery-pages" class="actions"></div>
+      </div>
+      <p>本页与成员清单同步。试投仅切换已授权技能的版本，设备设置优先于成员设置。撤销后按上一级设置分发。</p>
+      <form id="pilot" class="fields" autocomplete="off">
+        <label>成员与设备<select id="pilot-device" required></select></label>
+        <label>试投范围<select id="pilot-scope" required>
+          <option value="">请选择范围</option>
+          <option value="device">仅此设备</option>
+          <option value="member">该成员全部设备</option>
+        </select></label>
+        <label>技能<select id="pilot-skill" required></select></label>
+        <label>试投版本<select id="pilot-version" required></select></label>
+        <button id="save-pilot" class="primary">应用试投</button>
+      </form>
+      <p id="pilot-effective" aria-live="polite"></p>
+      <div class="table"><table>
+        <thead><tr><th>成员</th><th>试投范围</th><th>技能</th><th>指定版本</th><th>操作</th></tr></thead>
+        <tbody id="pilot-targets"></tbody>
+      </table></div>
+      <h2 class="divider">签发隔离设备介质</h2>
+      <p>先通过独立可信渠道交付企业签名公钥，请目标设备核对公钥后再生成登记信息。只开放本地规则处理，最长 30 分钟。</p>
+      <div class="actions">
+        <code id="kit-public-key" tabindex="0"></code>
+        <button id="copy-kit-key" type="button">复制企业公钥</button>
+      </div>
+      <label class="registration">设备登记 JSON
+        <textarea id="registration" rows="3" maxlength="4096" autocomplete="off" spellcheck="false" placeholder="粘贴含企业、成员、设备编号与挑战码的登记信息"></textarea>
+      </label>
+      <div class="actions">
+        <button id="read-registration" type="button">核对登记</button>
+        <button id="clear-registration" type="button" class="quiet">清除登记</button>
+      </div>
+      <div id="kit-panel" hidden>
+        <h3 id="kit-identity"></h3>
+        <fieldset><legend>勾选本次授权的技能</legend><div id="kit-skills"></div></fieldset>
+        <p>请再次核对成员、设备和技能版本。下载文件不含公钥，仅交给本次登记的设备。</p>
+        <button id="download-kit" type="button" class="primary" disabled>签发并下载介质 JSON</button>
+      </div>
     </section>
     <section id="budget" hidden>
       <div class="row"><h2 id="budget-state"></h2><button id="freeze"></button></div>

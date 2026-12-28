@@ -19,6 +19,17 @@ node services/enterprise-server/src/server.mjs
 5. 在桌面端使用企业配对入口粘贴该 JSON，服务端口默认为 8787。配对后凭证仅保留在当前进程，30 分钟到期。岗位、技能、成员变更会刷新全企业策略序号，原在线会话和未使用的配对码失效。停用账号可阻断其全部设备，停用设备只影响其自身的重新配对资格。
 6. 管理台可按岗位收窄技能、模型、工具，设置 0 至 30 分钟的签名离线租期。工程和财务默认获准本地复核，模型规划默认关闭。工程可使用周报和纪要，财务可核对收款。管理员可选 2.0.0 或 1.0.0 预置签名版本、暂停和恢复分发。离线租期不允许绕过网关的在线授权检查。
 
+## 岗位可选工具与技能试投
+
+“岗位与技能”中，项目资料库 `project_library`、项目记忆 `project_memory`、任务状态统计 `task_status` 和近期草稿计数 `recent_drafts` 对工程、财务默认都关闭。管理员勾选并保存后才会出现在该岗位的签名策略中。后两项只授权相应的只读查询，不能据此读取业务文件。试用管理员签出的隔离设备介质始终排除这四项和模型规划。
+
+1. 在“试投与离线”选择已启用的成员与设备，再选“仅此设备”或“该成员全部设备”。分页与“成员与设备”一致。设备编号只用于定位成员时，选择“该成员全部设备”也会作用于该成员其他页的设备。
+2. 选择岗位获准且未暂停的技能，核对当前版本和来源，选定要试投的签名版本后确认。设备试投优先于成员试投，其次才使用企业版本。相同成员其他设备和其他成员的授权应分开核对。
+3. 回滚时为原范围应用旧版本，或在清单点击“撤销试投”恢复上一级版本。全企业暂停技能或收窄岗位后，已保留的试投设置不能使该技能继续生效。恢复岗位或技能前请核对旧试投。停用账号清除该成员的全部试投，停用单台设备只清除这台设备的设置。
+4. 每次变更都会推进企业策略序号，所有在线设备需重新配对。离线设备须导入新序号的撤权介质或等候租期结束。隔离设备能使用的版本和在线目录相同，签发前还需逐项选择，请参阅[离线操作和签名约定](offline-media-server.md)。
+
+试投接口为持久试用管理员专用的 `POST /v1/admin/pilot`。正文只接受 `subject`、`skill_id`、`version` 和可选的 `device_id`。成员范围须省略设备字段，不能传空字符串。撤销时将 `version` 设为 JSON 的 `null`。成功返回 `ok` 和 `revocation_seq`。操作记录中的事件为 `admin.pilot`。管理员总览的 `pilot_targets` 只列当页设备和对应成员的设置，成员级记录的 `device_id` 为空字符串。
+
 ### 运行参数
 
 | 环境变量 | 用法 |
@@ -56,7 +67,7 @@ node services/enterprise-server/src/server.mjs
 
 每次预占 100 虚拟分，成功后按试用费率结算，不涉及实际付款。重复请求只返回已有回执，模型原文不落库。请求号复用于其他账号或不同授权摘要时返回 409。超时、断网、重定向和不完整响应进入待核对状态。若返回 202 或连接中断，使用原账号查 `GET /v1/budget/query?request_id=trial-001` 或 `GET /v1/requests/trial-001`，请勿更换请求号重新执行。管理员可冻结新请求并核对原请求摘要、上游证据编号和应结算的虚拟分，未发生执行时确认 0 分。重复提交同一核对结果不会重复计费。
 
-管理台为同源静态页面，只用当前页内存中的管理员令牌。接口前缀为 `/v1/admin/`。查询使用 `GET overview` 和 `GET audit`，可指定 `limit` 及 `offset`。变更使用 `POST members`、`pair`、`revoke`、`role`、`catalog`、`quota`、`budget-db-status` 和 `resolve`。审计记录只保留时间、事件、状态或关联标识摘要。账号及设备绑定和查单必需的请求标识保存于受保护的业务库。
+管理台为同源静态页面，只用当前页内存中的管理员令牌。接口前缀为 `/v1/admin/`。查询使用 `GET overview` 和 `GET audit`，可指定 `limit` 及 `offset`。变更使用 `POST members`、`pair`、`revoke`、`role`、`catalog`、`pilot`、`quota`、`budget-db-status` 和 `resolve`。审计记录只保留时间、事件、状态或关联标识摘要。账号及设备绑定和查单必需的请求标识保存于受保护的业务库。
 
 ### 手动下载脱敏诊断
 
@@ -75,6 +86,8 @@ node services/enterprise-server/src/server.mjs
 
 ## 复验与交接
 
+试投使用[第 3 版迁移](../../services/enterprise-server/deploy/trial-v3.sql)。先停机，独立冷备主库、流水和原企业身份配置，再在隔离副本验证。旧库通过身份核验后，服务在同一事务中添加试投表、升级版本并核对流水。请核对[升级与异常回滚用例](../../services/enterprise-server/test/migration-v3.test.mjs)。版本为 3 却无试投表时拒绝启动。退回旧程序请使用升级前的隔离副本，不能手动降版本、删表或覆盖最新流水。
+
 ```sh
 cd services/enterprise-server
 node --test ../../apps/admin-web/app.test.js test/*.test.mjs
@@ -83,5 +96,5 @@ node deploy/check-postgres.mjs
 
 - [服务用例](../../services/enterprise-server/test/trial.test.mjs)、[启动用例](../../services/enterprise-server/test/cli.test.mjs)、[演示契约](../../services/enterprise-server/test/server.test.mjs)、[管理台用例](../../apps/admin-web/app.test.js)覆盖跨进程保留签名、旧库升级、密钥错配拒绝、模型策略及进度精度、登录过期、配对重放拒绝、岗位撤权、在途撤权、版本回退、12 路同号并发、回环模型合成 HTTP、冻结与恢复。此命令不调用真实模型。
 - [PostgreSQL 演练](../../services/enterprise-server/deploy/check-postgres.mjs)只使用本机已有的 `postgres:16-alpine` 镜像。每次新建无网络、无宿主挂载的临时容器，数据写入内存文件系统。脚本核对隔离条件和主版本，结束后核对容器已移除。两次合成模型调用分别产生已结算和待核对的原单，其中已结算原单的 8 路并发只调用一次。备份流程使用 [pg_dump](https://www.postgresql.org/docs/16/app-pgdump.html)，将旧主表和最新独立流水恢复至第二个新空库。
-- 恢复后保持冻结，按原身份先查待核对和已结算两笔原单，逐字段比对恢复前回执。核对旧账号仍被拒绝、签名身份不变、余额与预占未变。随后用同一份合成凭证重复确认一笔结算，冲突凭证被拒绝。系统仅新增 1 条核对审计，未重发模型请求。脚本输出不含数据库内容、凭证或原始请求号的 JSON。参见[本机 PostgreSQL 16 恢复记录](../../services/enterprise-server/deploy/evidence/postgres-16-recovery.json)和[交接清单](../../services/enterprise-server/deploy/HANDOVER.md)。
+- 恢复后保持冻结，按原身份先查待核对和已结算两笔原单，逐字段比对恢复前回执。核对旧账号仍被拒绝、签名身份不变、余额与预占未变。恢复成员和设备两级试投后，确认在线目录与目标设备的离线包均为设备指定的 1.0.0。随后用同一份合成凭证重复确认一笔结算，冲突凭证被拒绝。系统仅新增 1 条核对审计，未重发模型请求。脚本输出不含数据库内容、凭证或原始请求号的 JSON。参见[本机 PostgreSQL 16 恢复记录](../../services/enterprise-server/deploy/evidence/postgres-16-recovery.json)和[交接清单](../../services/enterprise-server/deploy/HANDOVER.md)。
 - 以上为单机试用。尚未在真实企业身份中心、KMS、企业 CA、生产数据库高可用与异地恢复环境验收。双库同时回退无法由本地数据自证，须由外部受控备份和独立水位记录核对。

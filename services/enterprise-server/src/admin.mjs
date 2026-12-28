@@ -18,6 +18,13 @@ async function overview(tx, url, state) {
   const stats = await tx.one("SELECT COUNT(*) AS total, COUNT(cost) AS settlements, COALESCE(SUM(cost),0) AS spent, COALESCE(SUM(CASE WHEN cost IS NULL THEN reserve ELSE 0 END),0) AS held FROM journal.rh_ledger");
   const pending = await tx.all("SELECT request_id,model,payload_digest,reserve,ts,status FROM journal.rh_ledger WHERE cost IS NULL ORDER BY ts,request_id LIMIT 100");
   const bindings = await tx.all("SELECT u.subject,u.role,u.department,u.active AS user_active,d.device_id,d.active AS device_active FROM rh_users u JOIN rh_devices d ON d.subject=u.subject ORDER BY u.subject,d.device_id LIMIT ? OFFSET ?", limit, offset);
+  // 只取当前页的员工及设备，不逐行查询或暴露其他页上设备的试投明细。
+  const subjects=[...new Set(bindings.map(row=>row.subject))];
+  const devices=bindings.map(row=>row.device_id);
+  const placeholders=items=>items.map(()=>"?").join(",");
+  const pilot_targets=!bindings.length ? [] : await tx.all(
+    "SELECT subject,device_id,skill_id,version FROM rh_skill_targets WHERE (device_id='' AND subject IN ("+
+      placeholders(subjects)+")) OR device_id IN ("+placeholders(devices)+") ORDER BY subject,device_id,skill_id",...subjects,...devices);
   const counts = await tx.one("SELECT (SELECT COUNT(*) FROM rh_users) AS users, COUNT(*) AS devices FROM rh_devices");
   const selections = await tx.all("SELECT * FROM rh_catalog");
   const catalog = [];
@@ -38,7 +45,7 @@ async function overview(tx, url, state) {
     model_route:mode === "demo" ? "simulated" : upstream ? "loopback" : "unconfigured",
     revocation_seq:register.seq, budget_db_online:Boolean(register.online),
     tenants:[{tenant_id:tenantId, budget_remaining_cents:register.remaining, quota_cents:register.quota}],
-    users:counts.users, devices:counts.devices, bindings, offset, limit, roles, catalog,
+    users:counts.users, devices:counts.devices, bindings, offset, limit, roles, catalog, pilot_targets,
     catalog_count:catalog.filter(item => !item.paused).length, ledger_count:stats.total,
     settlements:stats.settlements, spent_cents:stats.spent, reserved_cents:stats.held, pending,
   };
@@ -97,6 +104,31 @@ async function revoke(tx, body) {
   return target;
 }
 
+function exactRequest(url,body,keys) {
+  check(!url.search&&Object.keys(body).length===keys.length&&keys.every(key=>Object.hasOwn(body,key)),400,"请只提交本次操作所需字段");
+}
+
+async function pilot(tx,url,body,state) {
+  const scoped=Object.hasOwn(body,"device_id");
+  exactRequest(url,body,scoped ? ["subject","device_id","skill_id","version"] : ["subject","skill_id","version"]);
+  const subject=identifier(body.subject),device_id=scoped?identifier(body.device_id):"";
+  const skill_id=identifier(body.skill_id),{version}=body;
+  if(version===null) {
+    check(await tx.one("SELECT version FROM rh_skill_targets WHERE subject=? AND device_id=? AND skill_id=?",
+      subject,device_id,skill_id),404,"未找到这项试投");
+  } else {
+    const member=await tx.one("SELECT u.role FROM rh_users u JOIN rh_devices d ON d.subject=u.subject WHERE u.active=1 AND d.active=1 AND u.subject=? AND (?='' OR d.device_id=?) LIMIT 1",
+      subject,device_id,device_id);
+    check(member,403,"账号或设备未获授权");
+    const pack=state.packs.find(p=>p.entry.skill_id===skill_id&&p.entry.version===version);
+    check(pack,404,"未找到获准的技能版本");
+    const config=await roleConfig(tx,member.role,state.mode);
+    const selected=await tx.one("SELECT paused FROM rh_catalog WHERE skill_id=?",skill_id);
+    check(!selected?.paused&&pack.entry.roles.includes(member.role)&&config.allowed_skills.includes(skill_id),403,"技能已暂停或不在该岗位授权范围内");
+  }
+  return {subject,device_id,skill_id,version};
+}
+
 export async function handleAdmin(tx, route, url, body, state) {
   const { tenantId, access, now, packs } = state;
   const update = async (kind, data, ref) => {
@@ -120,6 +152,13 @@ export async function handleAdmin(tx, route, url, body, state) {
       check(body.tenant_id === tenantId, 403, "请指定当前企业");
       return update("revoke", await revoke(tx, body), body.subject ?? body.device_id);
     case "POST /v1/admin/pair": return access.pair(tx, body);
+    case "POST /v1/admin/pilot":
+      check(state.mode==="trial",403,"演示环境不支持定向试投");
+      return update("pilot",await pilot(tx,url,body,state),body.device_id??body.subject);
+    case "POST /v1/admin/offline-kit":
+      check(state.mode==="trial",403,"演示环境不签发离线介质");
+      exactRequest(url,body,["subject","device_id","challenge","skills"]);
+      return access.offlineKit(tx,body);
     case "POST /v1/admin/revocation-media": {
       requireMediaRequest(state.mode, url, body);
       const { seq } = await tx.one("SELECT seq FROM journal.rh_register WHERE id=1");

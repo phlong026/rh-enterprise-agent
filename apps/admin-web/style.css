@@ -67,9 +67,17 @@ td { max-width: 350px; white-space: normal; overflow-wrap: anywhere; }
 td .actions { flex-wrap: nowrap; }
 td[colspan] { text-align: center; padding-block: 26px; color: var(--muted); }
 code, textarea { display: block; overflow-wrap: anywhere; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
-#pair-panel, #media-panel, .pending-row { margin-top: 18px; padding: 20px; border-radius: 8px; background: #eff6f2; }
+#pair-panel, #media-panel, #kit-panel, .pending-row { margin-top: 18px; padding: 20px; border-radius: 8px; background: #eff6f2; }
 #pair-panel label, #copy-pair, #media-panel label, #copy-media { margin-top: 14px; }
-#media-label, #pair-label { overflow-wrap: anywhere; }
+#media-label, #pair-label, #kit-identity, #pilot-effective { overflow-wrap: anywhere; }
+.registration, #kit-panel fieldset { margin: 16px 0 12px; }
+#kit-panel fieldset { border: 1px solid #b8c7c0; border-radius: 7px; padding: 12px 14px; min-width: 0; }
+#kit-panel legend { color: var(--muted); font-size: 14px; padding-inline: 4px; }
+#kit-panel label { display: flex; gap: 8px; align-items: center; min-height: 36px; }
+#kit-panel input { margin: 0; width: 18px; min-height: 18px; accent-color: var(--ink); }
+#kit-public-key { margin: 8px 0 16px; user-select: all; }
+#download-kit:disabled { cursor: not-allowed; }
+#pilot label:first-child { flex: 2 1 220px; }
 .role, .skill { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; padding: 20px 0; border-bottom: 1px solid var(--line); }
 .role h3 { width: 64px; }
 .role label, .skill label { display: flex; gap: 6px; align-items: center; }
@@ -88,7 +96,7 @@ code, textarea { display: block; overflow-wrap: anywhere; font-family: ui-monosp
   header .row { gap: 8px; }
   #mode { order: 4; flex-basis: 100%; }
   .title { margin-top: 22px; }
-  .role fieldset { flex-basis: 100%; }
+  #pilot label:first-child, .role fieldset { flex-basis: 100%; }
   .role button { width: 100%; }
   .actions button { min-height: 42px; }
   td { min-width: 92px; }

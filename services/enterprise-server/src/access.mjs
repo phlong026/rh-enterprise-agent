@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { randomToken, sha256Hex } from "./crypto.mjs";
-import { activePackages, check, defaults, identifier, restrictRole, signedOffline } from "./contract.mjs";
+import { activePackages, check, defaults, identifier, restrictRole, signedOffline, signedIsolatedKit } from "./contract.mjs";
 import { audit } from "./database.mjs";
 
 const hash = value => sha256Hex(typeof value === "string" ? value : "");
@@ -69,15 +69,30 @@ export function createAccess({ tenantId, mode, adminToken, packs, keypair, now }
     return { ...id, role, expires_at, credential_token, public_key_hex: keypair.publicKeyHex, mode };
   }
 
+  // 在线目录、技能下载和隔离介质均按当前企业的同一组可见版本筛选。
+  async function entitlement(tx, id) {
+    const {role,seq}=await account(tx,id);
+    if (id.seq!==undefined) check(seq===id.seq&&role===id.role,403,"企业策略已变更，请重新配对");
+    const config=await roleConfig(tx,role,mode);
+    const targets=await tx.all("SELECT device_id,skill_id,version FROM rh_skill_targets WHERE subject=? AND device_id IN ('',?)",
+      id.subject,id.device_id);
+    const active=activePackages(packs,await tx.all("SELECT * FROM rh_catalog"),mode,targets,id.device_id);
+    const allowed=active.filter(({entry})=>entry.roles.includes(role)&&config.allowed_skills.includes(entry.skill_id));
+    return {...id,role,seq,config:{...config,allowed_skills:allowed.map(p=>p.entry.skill_id)},allowed};
+  }
+
   async function authorize(tx, token) {
     const session = sessions.get(hash(token));
     check(session && session.expires_at > now(), 401, "请重新配对登录");
-    const { role, seq } = await account(tx, session);
-    check(seq === session.seq && role === session.role, 403, "企业策略已变更，请重新配对");
-    const config = await roleConfig(tx, role, mode);
-    const active = activePackages(packs, await tx.all("SELECT * FROM rh_catalog"), mode);
-    const allowed = active.filter(({entry}) => entry.roles.includes(role) && config.allowed_skills.includes(entry.skill_id));
-    return { ...session, config: { ...config, allowed_skills: allowed.map(p => p.entry.skill_id) }, allowed };
+    return entitlement(tx,session);
+  }
+
+  async function offlineKit(tx, body) {
+    const id=scope({tenant_id:tenantId,subject:body.subject,device_id:body.device_id});
+    const session=await entitlement(tx,id);
+    const kit=signedIsolatedKit(session,keypair,now(),body.challenge,body.skills);
+    await audit(tx,kit.grant.issued_at,"admin.offline_kit",fingerprint(id.device_id));
+    return kit;
   }
 
   async function offline(tx, token) {
@@ -95,5 +110,5 @@ export function createAccess({ tenantId, mode, adminToken, packs, keypair, now }
     return { ok: true };
   }
 
-  return { admin, pair, issue, authorize, offline, logout };
+  return { admin, pair, issue, authorize, offline, offlineKit, logout };
 }
