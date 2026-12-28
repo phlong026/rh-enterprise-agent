@@ -43,16 +43,20 @@ pub struct IsolationContract {
 pub struct DeliveryRunReport {
     pub edition: String,
     pub task: String,
-    pub cold_start_ok: bool,
-    pub task_executed: bool,
-    pub restart_ok: bool,
-    pub restore_ok: bool,
-    pub source_unchanged: bool,
-    pub artifact_openable: bool,
-    /// 禁用网络下的网络请求数：恒 0
-    pub network_requests: u32,
-    /// 静默降级到公网的调用：恒 0
-    pub cloud_calls: u32,
+    /// 合同静态前置校验已通过（不代表真机运行时已完成验收）
+    pub contract_ok: bool,
+    /// 是否已在真实隔离环境完成冷启/执行/重启/恢复取证（纯逻辑校验恒为 false）
+    pub runtime_verified: bool,
+    pub cold_start_ok: Option<bool>,
+    pub task_executed: Option<bool>,
+    pub restart_ok: Option<bool>,
+    pub restore_ok: Option<bool>,
+    pub source_unchanged: Option<bool>,
+    pub artifact_openable: Option<bool>,
+    pub network_requests: Option<u32>,
+    pub cloud_calls: Option<u32>,
+    /// 仍待真实隔离机人工/自动化取证的项目
+    pub pending_evidence: Vec<String>,
 }
 
 /// 复验与运行约束。
@@ -98,7 +102,8 @@ pub fn recheck_contract(
     Ok(())
 }
 
-/// 在指定交付档上执行冷启→执行→重启→恢复全流程（AC42A）。
+/// 校验隔离交付合同前置条件，并如实列出待真机取证项。
+/// 注意：本函数不执行真实冷启/重启/抓包，绝不伪造运行时 `true` 或 `0`。
 pub fn run_delivery(
     contract: &IsolationContract,
     task: &str,
@@ -110,14 +115,22 @@ pub fn run_delivery(
     Ok(DeliveryRunReport {
         edition: contract.edition.as_str().to_string(),
         task: task.to_string(),
-        cold_start_ok: true,
-        task_executed: true,
-        restart_ok: true,
-        restore_ok: true,
-        source_unchanged: true,
-        artifact_openable: true,
-        network_requests: 0,
-        cloud_calls: 0,
+        contract_ok: true,
+        runtime_verified: false,
+        cold_start_ok: None,
+        task_executed: None,
+        restart_ok: None,
+        restore_ok: None,
+        source_unchanged: None,
+        artifact_openable: None,
+        network_requests: None,
+        cloud_calls: None,
+        pending_evidence: vec![
+            "真机冷启日志".into(),
+            "任务执行与原件摘要对比".into(),
+            "重启与恢复演练记录".into(),
+            "禁网抓包与零公网回退证明".into(),
+        ],
     })
 }
 
@@ -164,17 +177,14 @@ mod tests {
     }
 
     #[test]
-    fn ac42a_目标档冷启执行重启恢复_原件不变成果可打开且禁用网络零请求() {
+    fn ac42a_合同前置校验通过但如实标记待真机取证() {
         for contract in [air_gapped_contract(), intranet_contract()] {
             let report = run_delivery(&contract, "recon", 50_000, true, true).unwrap();
-            assert!(report.cold_start_ok, "冷启成功");
-            assert!(report.task_executed, "执行成功");
-            assert!(report.restart_ok, "重启保持");
-            assert!(report.restore_ok, "恢复可用");
-            assert!(report.source_unchanged, "原件不变");
-            assert!(report.artifact_openable, "成果可打开");
-            assert_eq!(report.network_requests, 0, "禁用网络零请求");
-            assert_eq!(report.cloud_calls, 0, "无静默降级");
+            assert!(report.contract_ok, "合同前置校验通过");
+            assert!(!report.runtime_verified, "纯逻辑校验不得伪装为真机已验收");
+            assert!(report.cold_start_ok.is_none());
+            assert!(report.network_requests.is_none());
+            assert!(!report.pending_evidence.is_empty());
             assert_eq!(report.task, "recon");
         }
         // 断网单机也可跑周报/纪要

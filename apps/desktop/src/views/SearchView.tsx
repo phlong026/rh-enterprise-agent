@@ -1,6 +1,6 @@
 // 搜索视图（R06 / T06）：关键词 + 项目过滤；清除选择清空全部条件与结果；
 // 失效提示（授权收回）由后端返回，前端只如实展示。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { listProjects, searchLocal, type SearchOutcome } from "../lib/bridge";
 
 interface SearchViewProps {
@@ -13,6 +13,8 @@ function SearchView({ initialQuery = "" }: SearchViewProps) {
   const [projects, setProjects] = useState<string[]>([]);
   const [outcome, setOutcome] = useState<SearchOutcome | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // 请求世代号：清除或发起新搜索时递增，丢弃过期响应（修复 PR#6 P2）
+  const searchGenRef = useRef(0);
 
   useEffect(() => {
     listProjects()
@@ -21,15 +23,20 @@ function SearchView({ initialQuery = "" }: SearchViewProps) {
   }, []);
 
   async function runSearch(q = query, p = project) {
+    const gen = ++searchGenRef.current;
     setError(null);
     try {
-      setOutcome(await searchLocal(q, p || null));
+      const res = await searchLocal(q, p || null);
+      if (gen !== searchGenRef.current) return;
+      setOutcome(res);
     } catch (err) {
+      if (gen !== searchGenRef.current) return;
       setError(String(err));
     }
   }
 
   function clearSelection() {
+    searchGenRef.current += 1;
     setQuery("");
     setProject("");
     setOutcome(null);

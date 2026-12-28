@@ -3,7 +3,7 @@
 // 角色决定工具清单；工具只读本机、限制在 workdir 内；本进程不发起任何网络请求。
 
 import { createInterface } from "node:readline";
-import { readdir, stat } from "node:fs/promises";
+import { readFile, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -12,7 +12,7 @@ export const PROTOCOL_VERSION = 1;
 /** 角色工具清单：宿主与这里双端校验；越权调用一律拒绝 */
 const TOOL_ALLOWLIST = {
   pi: ["read_template_summary", "list_local_files"],
-  office: [], // P4（T24）接入办公解析器后按角色补充
+  office: ["inspect_table_header"],
 };
 
 const MAX_LIST = 100;
@@ -46,6 +46,15 @@ const TOOLS = {
   async list_local_files() {
     const names = await readdir(state.workdir);
     return { names: names.slice(0, MAX_LIST), truncated: names.length > MAX_LIST };
+  },
+  async inspect_table_header(args) {
+    const target = resolveInsideWorkdir(args.path);
+    const info = await stat(target);
+    if (!info.isFile()) throw new Error("not_a_file");
+    const text = await readFile(target, "utf8");
+    const firstLine = text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "";
+    const headers = firstLine ? firstLine.split(",").map((s) => s.trim()) : [];
+    return { name: path.basename(target), headers, byteSize: info.size };
   },
 };
 

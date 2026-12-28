@@ -38,7 +38,7 @@ impl SidecarRole {
     pub fn allowed_tools(self) -> &'static [&'static str] {
         match self {
             Self::Pi => &["read_template_summary", "list_local_files"],
-            Self::Office => &[],
+            Self::Office => &["inspect_table_header"],
             Self::Test => &["echo", "slow", "emit_events"],
         }
     }
@@ -572,7 +572,7 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err, SidecarError::NotPermitted(_)),
-            "office 角色在 T24 前不持任何工具"
+            "office 角色调用白名单外工具必须被拒绝"
         );
         s.shutdown().unwrap();
     }

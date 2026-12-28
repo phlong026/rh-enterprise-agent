@@ -1,6 +1,6 @@
 // 文件预览（图 04 骨架，R09 / T09）：
 // 每页请求绑定任务/工件/版本/页码与请求号；文件被替换后旧页拒收、定稿阻断。
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   finalizePreview,
   previewPage,
@@ -20,23 +20,33 @@ function PreviewView({ taskId, onBack }: PreviewViewProps) {
   const [receipt, setReceipt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // 活跃请求编号：只采纳最新翻页响应，防止乱序覆盖与 busy 提前解除（修复 PR#11 P2）
+  const activeReqRef = useRef(0);
 
   const load = useCallback(
     async (p: number) => {
+      const reqId = ++activeReqRef.current;
       setBusy(true);
       setError(null);
       try {
-        setRendered(await previewPage(taskId, p));
+        const res = await previewPage(taskId, p);
+        if (reqId !== activeReqRef.current) return;
+        setRendered(res);
       } catch (err) {
+        if (reqId !== activeReqRef.current) return;
         setError(String(err));
       } finally {
-        setBusy(false);
+        if (reqId === activeReqRef.current) setBusy(false);
       }
     },
     [taskId],
   );
 
   useEffect(() => {
+    setPage(1);
+    setRendered(null);
+    setStale(null);
+    setReceipt(null);
     void load(1);
   }, [load]);
 
@@ -48,8 +58,9 @@ function PreviewView({ taskId, onBack }: PreviewViewProps) {
     void load(next);
   }
 
-  // 文件被替换：清空当前渲染，阻断定稿（AC09B）
+  // 文件被替换：作废在途预览请求，清空当前渲染，阻断定稿（AC09B）
   async function simulateReplace() {
+    activeReqRef.current += 1;
     setBusy(true);
     try {
       await replaceSampleFile();

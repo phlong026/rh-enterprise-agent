@@ -22,6 +22,11 @@ vi.mock("./lib/bridge", () => ({
   switchIdentityMode: vi.fn(),
   setGatewayUrl: vi.fn(),
   signOut: vi.fn(),
+  sidecarProbe: vi.fn(),
+  listRealSamples: vi.fn().mockResolvedValue([]),
+  parseRealSample: vi.fn(),
+  reconcileRealSample: vi.fn(),
+  exportOfficeArtifact: vi.fn(),
 }));
 
 const workspaceFixture = {
@@ -75,6 +80,7 @@ beforeEach(() => {
   vi.mocked(submitTask).mockReset();
   vi.mocked(listSamples).mockReset();
   vi.mocked(fetchWorkspace).mockReset();
+  vi.mocked(todayBoard).mockReset();
   setupBridge();
 });
 
@@ -147,6 +153,26 @@ describe("AC05B 提交安全", () => {
       expect(screen.getByTestId("task-receipt").textContent).toContain("t-abc");
     });
     expect(screen.getByTestId("task-input").getAttribute("value")).toBe("");
+  });
+
+  it("提交期间编辑草稿不会被异步清空，且看板会重新刷新", async () => {
+    let resolveSubmit!: (v: { task_id: string; title: string }) => void;
+    vi.mocked(submitTask).mockImplementation(
+      () => new Promise((resolve) => { resolveSubmit = resolve; }),
+    );
+    render(<App />);
+    await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(1));
+
+    typeDraft("第一条任务");
+    fireEvent.click(screen.getByTestId("send-task"));
+    typeDraft("第二条草稿");
+
+    resolveSubmit({ task_id: "t-1", title: "第一条任务" });
+    await waitFor(() => {
+      expect(screen.getByTestId("task-receipt").textContent).toContain("t-1");
+      expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(2);
+    });
+    expect(screen.getByTestId("task-input").getAttribute("value")).toBe("第二条草稿");
   });
 
   it("后端拒绝时错误可见且恢复可提交", async () => {

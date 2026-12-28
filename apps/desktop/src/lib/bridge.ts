@@ -73,9 +73,9 @@ export interface TodayBoard {
 export const todayBoard = (): Promise<TodayBoard> => invoke("today_board");
 
 export const advanceTask = (
-  taskTitle: string,
+  taskId: string,
   kind: string,
-): Promise<TodayBoard> => invoke("advance_task", { taskTitle, kind });
+): Promise<TodayBoard> => invoke("advance_task", { taskId, kind });
 
 // ---- 本地技能中心（T08）----
 
@@ -153,3 +153,160 @@ export const setGatewayUrl = (url: string): Promise<UsageSettings> =>
   invoke("set_gateway_url", { url });
 
 export const signOut = (): Promise<UsageSettings> => invoke("sign_out");
+
+// ---- T02 子进程运行器探测 & T24–T25 真实表格解析与对账 ----
+
+export interface SidecarProbeResult {
+  role: string;
+  allowed_tools: string[];
+  exit_code: number | null;
+  tool_called: string;
+  tool_output: Record<string, unknown>;
+}
+
+export interface ParsedTableRow {
+  row: number;
+  store: string;
+  date: string;
+  doc_no: string;
+  currency: string;
+  amount_cents: number;
+}
+
+export interface ParsedTable {
+  table: string;
+  header: string[];
+  rows: ParsedTableRow[];
+  total_cents: number;
+  stores: string[];
+  currency: string;
+  date_min: string;
+  date_max: string;
+}
+
+export interface ReconGroup {
+  store: string;
+  date: string;
+  doc_no: string;
+  flow_cents: number;
+  ledger_cents: number;
+  diff_cents: number;
+  status: "matched" | "amount_diff" | "flow_only" | "ledger_only" | "needs_review";
+  flow_rows: number[];
+  ledger_rows: number[];
+  reason: string | null;
+}
+
+export interface ReconResult {
+  groups: ReconGroup[];
+  net_difference_cents: number | null;
+  needs_review: boolean;
+}
+
+export const sidecarProbe = (
+  role: "pi" | "office",
+  modelEnabled: boolean,
+): Promise<SidecarProbeResult> => invoke("sidecar_probe", { role, modelEnabled });
+
+export const listRealSamples = (): Promise<string[]> => invoke("list_real_samples");
+
+export const parseRealSample = (fileName: string): Promise<ParsedTable> =>
+  invoke("parse_real_sample", { fileName });
+
+export const reconcileRealSample = (caseId: "A" | "B"): Promise<ReconResult> =>
+  invoke("reconcile_real_sample", { caseId });
+
+export interface ExportedArtifact {
+  kind: string;
+  format: string;
+  path: string;
+  byte_size: number;
+  sha256: string;
+  receipt_id: string;
+  request_id: string;
+}
+
+export const exportOfficeArtifact = (
+  kind: "recon_a" | "recon_b" | "weekly_c" | "minutes_d",
+): Promise<ExportedArtifact> => invoke("export_office_artifact", { kind });
+
+// ---- W2: T13 不可变版本目录 & T15 技能执行复核 ----
+
+export const checkSkillImmutableDir = (
+  source: string,
+  skillId: string,
+  version: string,
+  expectedDigest: string,
+): Promise<void> =>
+  invoke("check_skill_immutable_dir", { source, skillId, version, expectedDigest });
+
+export interface SkillGuardCheck {
+  skill_id: string;
+  tools: string[];
+  scripts: string[];
+  network_resources: string[];
+  resource_roots: string[];
+  revocation_seq: number;
+}
+
+export interface GuardRecord {
+  skill_id: string;
+  stage: string;
+  allowed: boolean;
+  reason: string;
+}
+
+export const verifySkillGuard = (
+  check: SkillGuardCheck,
+  currentRevocationSeq: number,
+  leaseExpiresAt: number,
+): Promise<GuardRecord> =>
+  invoke("verify_skill_guard", { check, currentRevocationSeq, leaseExpiresAt });
+
+// ---- W3: T37 项目资料检索 & T38 可控记忆 ----
+
+export interface ProjectDocHit {
+  doc_id: string;
+  project: string;
+  title: string;
+  version: string;
+  snippet: string;
+  citation: string;
+}
+
+export const upsertProjectDoc = (
+  docId: string,
+  project: string,
+  title: string,
+  content: string,
+  version: string,
+): Promise<void> =>
+  invoke("upsert_project_doc", { docId, project, title, content, version });
+
+export const revokeProjectDoc = (docId: string): Promise<number> =>
+  invoke("revoke_project_doc", { docId });
+
+export const searchProjectDocs = (
+  keyword: string,
+  project: string | null,
+): Promise<ProjectDocHit[]> =>
+  invoke("search_project_docs", { keyword, project });
+
+export interface MemoryRow {
+  memory_id: string;
+  project: string;
+  scope: "enterprise" | "project" | "personal";
+  key: string;
+  value: string;
+  source: string;
+  expires_at: number | null;
+}
+
+export const saveMemory = (memory: MemoryRow): Promise<void> =>
+  invoke("save_memory", { memory });
+
+export const deleteMemory = (memoryId: string): Promise<number> =>
+  invoke("delete_memory", { memoryId });
+
+export const listMemories = (project: string): Promise<MemoryRow[]> =>
+  invoke("list_memories", { project });

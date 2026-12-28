@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:8787 http://localhost:8787; object-src 'none'; frame-ancestors 'none'" />
+    <title>荣赫企业 Agent · 内网管理台</title>
+    <style>
+      body { font-family: -apple-system, "Microsoft YaHei", sans-serif; margin: 0; background: #f8fafc; color: #0f172a; }
+      header { background: #0f172a; color: #fff; padding: 16px 24px; display: flex; justify-content: space-between; align-items: center; }
+      main { max-width: 1080px; margin: 24px auto; padding: 0 16px; display: grid; gap: 16px; }
+      .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 14px; padding: 16px 20px; }
+      .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+      input, button { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; font-size: 13px; }
+      button { background: #0f172a; color: #fff; border: none; cursor: pointer; }
+      button.secondary { background: #e2e8f0; color: #0f172a; }
+      pre { background: #f1f5f9; padding: 12px; border-radius: 8px; overflow: auto; font-size: 12px; max-height: 280px; }
+      .err { color: #dc2626; font-size: 13px; }
+      .ok { color: #059669; font-size: 13px; }
+      table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }
+      th, td { border-bottom: 1px solid #e2e8f0; padding: 8px; text-align: left; }
+    </style>
+  </head>
+  <body>
+    <header>
+      <strong>荣赫企业 Agent · 内网管理台（T35）</strong>
+      <span id="status-badge">未连接</span>
+    </header>
+    <main>
+      <section class="card">
+        <div class="row">
+          <input id="api-base" value="http://127.0.0.1:8787" style="width: 220px" placeholder="服务地址" />
+          <input id="admin-token" type="password" style="width: 300px" placeholder="管理员令牌（ADMIN_TOKEN）" />
+          <button id="btn-load">加载总览与审计</button>
+          <button id="btn-freeze" class="secondary">切换额度库冻结</button>
+        </div>
+        <p id="msg" class="err"></p>
+      </section>
+
+      <section class="card">
+        <h3>核心指标与受信 Ed25519 公钥</h3>
+        <pre id="overview">点击“加载总览与审计”拉取真实服务状态…</pre>
+      </section>
+
+      <section class="card">
+        <h3>撤权与停用账号/设备（T31/T32）</h3>
+        <div class="row">
+          <input id="rev-tenant" value="ronghe-demo" placeholder="企业 tenant_id" />
+          <input id="rev-subject" placeholder="账号 subject（可选）" />
+          <input id="rev-device" placeholder="设备 device_id（可选）" />
+          <button id="btn-revoke">立即撤权并递增序列</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h3>脱敏审计日志（严禁输出总密钥/原始凭证/禁用标记）</h3>
+        <pre id="audit">暂无日志</pre>
+      </section>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

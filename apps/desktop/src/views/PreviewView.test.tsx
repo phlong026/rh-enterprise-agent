@@ -92,3 +92,26 @@ it("AC09A 定稿成功展示回执", async () => {
     expect(screen.getByTestId("finalize-receipt").textContent).toContain("定稿通过");
   });
 });
+
+it("快速连续翻页时丢弃先发后至的旧页响应", async () => {
+  const resolvers = new Map<number, (v: RenderedPage) => void>();
+  vi.mocked(previewPage).mockImplementation((_, p) => {
+    const page = p as number;
+    if (page === 1) return Promise.resolve(pagePayload(1));
+    return new Promise((resolve) => { resolvers.set(page, resolve); });
+  });
+  render(<PreviewView taskId="t-weekly" onBack={() => {}} />);
+  await waitFor(() => expect(screen.getByTestId("page-indicator").textContent).toBe("1 / 6"));
+
+  fireEvent.click(screen.getByTestId("page-next")); // 请求 2
+  fireEvent.click(screen.getByTestId("page-next")); // 请求 3
+
+  // 第 3 页先返回
+  resolvers.get(3)!(pagePayload(3));
+  await waitFor(() => expect(screen.getByTestId("preview-content").textContent).toContain("第 3/6 页"));
+
+  // 第 2 页迟到，不得覆盖第 3 页
+  resolvers.get(2)!(pagePayload(2));
+  await Promise.resolve();
+  expect(screen.getByTestId("preview-content").textContent).toContain("第 3/6 页");
+});

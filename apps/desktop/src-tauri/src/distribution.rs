@@ -6,11 +6,8 @@
 
 use serde::Serialize;
 
+use crate::crypto::ed25519_verify_hex;
 use crate::publish::content_digest;
-use crate::task_state::stable_digest64;
-
-/// 分发清单签名密钥占位（T36 企业部署时替换为真实签名体系）。
-pub const DIST_SIGNING_KEY: &str = "rh-dev-dist-key";
 
 /// 分发清单条目（签名绑定技能、版本、摘要与目标岗位）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -30,22 +27,16 @@ fn entry_canonical(e: &CatalogEntry) -> String {
     format!("{}|{}|{}|{}", e.skill_id, e.version, e.digest, roles.join(","))
 }
 
-/// 条目录入签名。
-pub fn sign_entry(e: &CatalogEntry) -> String {
-    format!(
-        "cat-{:016x}",
-        stable_digest64(format!("{DIST_SIGNING_KEY}|{}", entry_canonical(e)).as_bytes())
-    )
+/// 清单条目验签：使用受信 Ed25519 公钥验证（不再内置硬编码密钥）。
+pub fn verify_entry(trusted_pubkey_hex: &str, e: &CatalogEntry) -> bool {
+    let msg = format!("rh-dist-catalog-v1|{}", entry_canonical(e));
+    ed25519_verify_hex(trusted_pubkey_hex, msg.as_bytes(), &e.signature).is_ok()
 }
 
-/// 清单条目验签。
-pub fn verify_entry(e: &CatalogEntry) -> bool {
-    e.signature == sign_entry(e)
-}
-
-/// 内网分发源（只读包仓库 + 清单 + 暂停状态）。
+/// 内网分发源（只读包仓库 + 清单 + 暂停状态 + 受信公钥）。
 #[derive(Debug, Clone)]
 pub struct DistributionSource {
+    pub trusted_pubkey_hex: String,
     pub entries: Vec<CatalogEntry>,
     packages: Vec<(String, String, Vec<u8>)>, // (skill_id, digest, bytes)
     /// 分发源是否在线可达
@@ -55,8 +46,9 @@ pub struct DistributionSource {
 }
 
 impl DistributionSource {
-    pub fn new() -> Self {
+    pub fn new(trusted_pubkey_hex: impl Into<String>) -> Self {
         Self {
+            trusted_pubkey_hex: trusted_pubkey_hex.into(),
             entries: Vec::new(),
             packages: Vec::new(),
             reachable: true,
@@ -66,7 +58,7 @@ impl DistributionSource {
 
     /// 分批发布：录入签名条目与对应包。
     pub fn publish(&mut self, entry: CatalogEntry, bytes: Vec<u8>) -> Result<(), String> {
-        if !verify_entry(&entry) {
+        if !verify_entry(&self.trusted_pubkey_hex, &entry) {
             return Err("清单条目签名无效，拒绝发布".into());
         }
         if content_digest(&bytes) != entry.digest {
@@ -109,7 +101,7 @@ impl DistributionSource {
             .iter()
             .filter(|e| !self.paused_skills.contains(&e.skill_id))
             .filter(|e| e.roles.iter().any(|r| r == role))
-            .filter(|e| verify_entry(e))
+            .filter(|e| verify_entry(&self.trusted_pubkey_hex, e))
             .cloned()
             .collect()
     }
@@ -134,7 +126,7 @@ impl DistributionSource {
             .find(|e| e.skill_id == skill_id && e.version == trusted_version)
             .cloned()
             .ok_or_else(|| format!("可信版本不存在: {skill_id}@{trusted_version}"))?;
-        if !verify_entry(&target) {
+        if !verify_entry(&self.trusted_pubkey_hex, &target) {
             return Err("可信版本条目签名无效".into());
         }
         self.entries
@@ -189,7 +181,7 @@ pub fn pull_package(
     client: &mut DistributionClient,
     entry: &CatalogEntry,
 ) -> Result<(), String> {
-    if !verify_entry(entry) {
+    if !verify_entry(&source.trusted_pubkey_hex, entry) {
         return Err("清单条目签名无效：拒绝更新".into());
     }
     if !entry.roles.iter().any(|r| r == &client.role) {
@@ -245,7 +237,13 @@ pub fn sync_personal_packages(client: &mut DistributionClient) -> u32 {
 mod tests {
     use super::*;
 
-    fn make_entry(skill_id: &str, version: &str, roles: &[&str], bytes: &[u8]) -> CatalogEntry {
+    fn make_entry(
+        sk: &ed25519_dalek::SigningKey,
+        skill_id: &str,
+        version: &str,
+        roles: &[&str],
+        bytes: &[u8],
+    ) -> CatalogEntry {
         let mut e = CatalogEntry {
             skill_id: skill_id.into(),
             version: version.into(),
@@ -253,15 +251,17 @@ mod tests {
             roles: roles.iter().map(|r| r.to_string()).collect(),
             signature: String::new(),
         };
-        e.signature = sign_entry(&e);
+        let msg = format!("rh-dist-catalog-v1|{}", entry_canonical(&e));
+        e.signature = crate::crypto::ed25519_sign_hex(sk, msg.as_bytes());
         e
     }
 
     #[test]
     fn ac33a_指定工程岗试发一版_目标可见他岗不可见_个人包不回传() {
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
         let bytes = b"WEEKLY-SKILL-V2-BYTES".to_vec();
-        let entry = make_entry("s-weekly", "2.0.0", &["工程"], &bytes);
-        let mut source = DistributionSource::new();
+        let entry = make_entry(&sk, "s-weekly", "2.0.0", &["工程"], &bytes);
+        let mut source = DistributionSource::new(pk_hex);
         source.publish(entry.clone(), bytes.clone()).unwrap();
 
         // 目标岗位（工程）可见并可拉取
@@ -294,12 +294,13 @@ mod tests {
 
     #[test]
     fn ac33b_包被替换或分发源失联拒绝更新保留可信版_无公共源回退_可授权回滚() {
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
         let v1_bytes = b"SKILL-V1-BYTES".to_vec();
         let v2_bytes = b"SKILL-V2-BYTES".to_vec();
-        let v1 = make_entry("s-weekly", "1.0.0", &["工程"], &v1_bytes);
-        let v2 = make_entry("s-weekly", "2.0.0", &["工程"], &v2_bytes);
+        let v1 = make_entry(&sk, "s-weekly", "1.0.0", &["工程"], &v1_bytes);
+        let v2 = make_entry(&sk, "s-weekly", "2.0.0", &["工程"], &v2_bytes);
 
-        let mut source = DistributionSource::new();
+        let mut source = DistributionSource::new(pk_hex);
         source.publish(v1.clone(), v1_bytes).unwrap();
         source.publish(v2.clone(), v2_bytes.clone()).unwrap();
 
@@ -346,10 +347,11 @@ mod tests {
 
     #[test]
     fn 清单验签_伪造条目被拒绝() {
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
         let bytes = b"X".to_vec();
-        let mut fake = make_entry("s-fake", "1.0.0", &["工程"], &bytes);
+        let mut fake = make_entry(&sk, "s-fake", "1.0.0", &["工程"], &bytes);
         fake.roles.push("财务".into()); // 篡改岗位
-        let mut source = DistributionSource::new();
+        let mut source = DistributionSource::new(pk_hex);
         assert!(source.publish(fake.clone(), bytes).is_err());
         assert!(source.catalog_for_role("工程").is_empty());
     }

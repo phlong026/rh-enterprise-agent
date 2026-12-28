@@ -1,7 +1,7 @@
 // 今日任务看板（图 02 右栏，R07 / T07）：
 // 待确认 / 处理中 / 已完成（含失败与取消的历史标记）。
 // 推进只走核验事件（advanceTask）；卡片操作单飞防重。
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { advanceTask, todayBoard, type TaskCard, type TodayBoard as Board } from "../lib/bridge";
 
 const STATUS_LABEL: Record<string, string> = {
@@ -30,7 +30,7 @@ function Section({
   title: string;
   cards: TaskCard[];
   testId: string;
-  onAdvance?: (title: string, kind: string) => void;
+  onAdvance?: (taskId: string, kind: string) => void;
   onPreview?: (taskId: string) => void;
   busy?: boolean;
 }) {
@@ -69,7 +69,7 @@ function Section({
                   <button
                     className="rounded-lg bg-slate-900 px-2 py-1 text-[10px] text-white disabled:opacity-40"
                     disabled={busy}
-                    onClick={() => onAdvance(card.title, action.kind)}
+                    onClick={() => onAdvance(card.task_id, action.kind)}
                   >
                     {action.label}
                   </button>
@@ -93,25 +93,42 @@ function Section({
   );
 }
 
-function TodayBoardView({ onPreview }: { onPreview?: (taskId: string) => void }) {
+function TodayBoardView({
+  onPreview,
+  refreshToken = 0,
+}: {
+  onPreview?: (taskId: string) => void;
+  refreshToken?: number;
+}) {
   const [board, setBoard] = useState<Board | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const reqGenRef = useRef(0);
 
   useEffect(() => {
+    const gen = ++reqGenRef.current;
     todayBoard()
-      .then(setBoard)
-      .catch((err) => setError(String(err)));
-  }, []);
+      .then((next) => {
+        if (gen !== reqGenRef.current) return;
+        setError(null);
+        setBoard(next);
+      })
+      .catch((err) => {
+        if (gen !== reqGenRef.current) return;
+        setError(String(err));
+      });
+  }, [refreshToken]);
 
-  async function handleAdvance(title: string, kind: string) {
+  async function handleAdvance(taskId: string, kind: string) {
     if (busy) return;
+    const gen = ++reqGenRef.current;
     setBusy(true);
     setError(null);
     try {
-      setBoard(await advanceTask(title, kind));
+      const next = await advanceTask(taskId, kind);
+      if (gen === reqGenRef.current) setBoard(next);
     } catch (err) {
-      setError(String(err));
+      if (gen === reqGenRef.current) setError(String(err));
     } finally {
       setBusy(false);
     }

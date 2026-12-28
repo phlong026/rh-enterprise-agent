@@ -8,6 +8,8 @@ importers:
 
   .: {}
 
+  apps/admin-web: {}
+
   apps/desktop:
     dependencies:
       '@tauri-apps/api':
@@ -55,6 +57,8 @@ importers:
         version: 3.2.7(jiti@2.7.0)(jsdom@26.1.0)(lightningcss@1.33.0)
 
   packages/agent-host: {}
+
+  services/enterprise-server: {}
 
 packages:
 

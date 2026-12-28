@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::task_state::stable_digest64;
+use crate::crypto::sha256_hex;
 
-/// 内容摘要（开发期稳定 64 位摘要；跨平台一致）。
+/// 内容摘要（真实 SHA-256；跨平台一致、抗碰撞）。
 pub fn content_digest(bytes: &[u8]) -> String {
-    format!("dg-{:016x}", stable_digest64(bytes))
+    format!("sha256:{}", sha256_hex(bytes))
 }
 
 fn file_digest(path: &Path) -> Result<String, String> {
@@ -91,7 +91,7 @@ fn make_receipt(req: &PublishRequest) -> PublishReceipt {
         req.target_path.display(),
         req.draft_digest
     );
-    let rid = format!("pub-{:016x}", stable_digest64(digest_input.as_bytes()));
+    let rid = format!("pub-{}", &sha256_hex(digest_input.as_bytes())[..32]);
     PublishReceipt {
         receipt_id: rid,
         request_id: req.request_id.clone(),
@@ -143,6 +143,40 @@ fn validate_request(req: &PublishRequest) -> Result<(), String> {
     Ok(())
 }
 
+/// 只在目标同目录排他创建新文件。硬链接提交不允许覆盖同名目标，也不会暴露半成品。
+/// 不支持硬链接的卷明确失败，让用户改选本地卷。
+pub fn write_new_verified(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let parent = target.parent().ok_or("目标路径非法")?;
+    let temp = parent.join(format!(".{}.tmp", crate::crypto::random_token("rh")?));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)
+        .map_err(|e| format!("创建临时文件失败: {e}"))?;
+    let result = (|| {
+        file.write_all(bytes).and_then(|_| file.sync_all())
+            .map_err(|e| format!("写入失败: {e}"))?;
+        drop(file);
+        if fs::read(&temp).map_err(|e| format!("复核失败: {e}"))? != bytes {
+            return Err("写入内容复核不一致".to_string());
+        }
+        fs::hard_link(&temp, target).map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => "目标已存在，拒绝覆盖".to_string(),
+            _ => format!("无法安全另存，请选择支持硬链接的本机目录: {e}"),
+        })
+    })();
+    if let Err(e) = fs::remove_file(&temp) {
+        eprintln!("清理临时文件失败: {:?}", e.kind());
+    }
+    result
+}
+
+fn replay(req: &PublishRequest, existing: &PublishReceipt) -> Result<PublishReceipt, String> {
+    if *existing != make_receipt(req) || content_digest(&req.draft_bytes) != req.draft_digest {
+        return Err("同一请求号绑定的任务、内容或保存位置已经变更".into());
+    }
+    verify_receipt_offline(existing, &req.task_id, &req.version, &req.target_path)?;
+    Ok(existing.clone())
+}
+
 /// 发布（定稿另存）：幂等；原子临时文件换名；失败不留半文件、不报成功。
 pub fn publish(
     req: &PublishRequest,
@@ -151,48 +185,15 @@ pub fn publish(
 ) -> Result<PublishReceipt, String> {
     // 幂等：同一请求号已发布 → 返回既有回执（双击定稿只发布一次）
     if let Some(existing) = ledger.find(&req.request_id) {
-        return Ok(existing.clone());
+        return replay(req, existing);
     }
 
     validate_request(req)?;
 
-    // 临时文件须与目标同目录（同卷），保证 rename 原子
-    let Some(parent) = req.target_path.parent() else {
-        return Err("目标路径非法".into());
-    };
-    if !parent.exists() {
-        return Err(format!("目标目录不存在: {}", parent.display()));
-    }
-    let tmp_path = parent.join(format!(
-        ".publish-{}-{}.tmp",
-        req.request_id,
-        &req.draft_digest[..req.draft_digest.len().min(8)]
-    ));
-    let _ = fs::remove_file(&tmp_path);
-
-    // 模拟磁盘满：写入失败 → 清理临时文件、不发布
     if env.disk_full {
         return Err("磁盘空间不足：发布失败，未产生半文件".into());
     }
-
-    // 写临时文件 → 二次校验大小与内容 → 无覆盖发布
-    fs::write(&tmp_path, &req.draft_bytes)
-        .map_err(|e| format!("写临时文件失败: {e}（未发布）"))?;
-    let written = fs::read(&tmp_path).map_err(|e| format!("临时文件复核失败: {e}"))?;
-    if content_digest(&written) != req.draft_digest {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("临时文件复核不一致，已清理，未发布".into());
-    }
-
-    // 原子换名（目标不存在才可成功；用 rename 的覆盖语义前再确认一次）
-    if req.target_path.exists() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("目标已存在（同名抢占），拒绝覆盖".into());
-    }
-    if let Err(e) = fs::rename(&tmp_path, &req.target_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("发布失败: {e}"));
-    }
+    write_new_verified(&req.target_path, &req.draft_bytes)?;
 
     // 发布后、写回执前强退：成果文件已完整存在，但账本无回执（等待重启恢复）
     if env.crash_before_receipt {
@@ -210,7 +211,7 @@ pub fn recover_publish(
     ledger: &mut PublishLedger,
 ) -> Result<PublishReceipt, String> {
     if let Some(existing) = ledger.find(&req.request_id) {
-        return Ok(existing.clone());
+        return replay(req, existing);
     }
     if !req.target_path.exists() {
         return Err("目标文件不存在：没有可恢复的发布".into());
@@ -282,6 +283,20 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    #[test]
+    fn windows_request_id_is_opaque_and_never_used_as_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut req = make_request(dir.path());
+        req.request_id = format!("req:/台账?{}", "7".repeat(400));
+        let mut ledger = PublishLedger::new();
+        let receipt = publish(&req, &mut ledger, &PublishEnv::default()).unwrap();
+        assert_eq!(receipt.request_id, req.request_id);
+        assert_eq!(dir_file_names(dir.path()).len(), 2);
+        req.draft_bytes.push(1);
+        req.draft_digest = content_digest(&req.draft_bytes);
+        assert!(publish(&req, &mut ledger, &PublishEnv::default()).is_err());
     }
 
     #[test]

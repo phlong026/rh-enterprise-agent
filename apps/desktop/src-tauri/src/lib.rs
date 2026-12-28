@@ -2,6 +2,7 @@ mod admin;
 mod batch;
 mod budget;
 mod commands;
+mod crypto;
 mod deck_publish;
 mod distribution;
 mod deck_review;
@@ -17,6 +18,7 @@ mod memory;
 mod minutes;
 mod netcheck;
 mod offline_install;
+mod ooxml;
 mod org;
 mod paths;
 mod policy;
@@ -67,6 +69,16 @@ fn workspace_info(app: tauri::AppHandle) -> Result<WorkspaceInfo, String> {
     })
 }
 
+/// 供 QA 示例程序与交叉校验脚本调用的导出入口（复用 commands::export_office_artifact_in）。
+pub fn export_sample_for_qa(
+    samples_dir: &std::path::Path,
+    db_root: &std::path::Path,
+    artifacts_dir: &std::path::Path,
+    kind: &str,
+) -> Result<commands::ExportedArtifact, String> {
+    commands::export_office_artifact_in(samples_dir, db_root, artifacts_dir, kind)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -103,7 +115,22 @@ pub fn run() {
             commands::switch_identity_mode,
             commands::set_gateway_url,
             commands::sign_out,
-            commands::import_skill_pack
+            commands::import_skill_pack,
+            commands::sidecar_probe,
+            commands::list_real_samples,
+            commands::parse_real_sample,
+            commands::reconcile_real_sample,
+            commands::import_skill_zip,
+            commands::match_skills_local,
+            commands::export_office_artifact,
+            commands::check_skill_immutable_dir,
+            commands::verify_skill_guard,
+            commands::upsert_project_doc,
+            commands::revoke_project_doc,
+            commands::search_project_docs,
+            commands::save_memory,
+            commands::delete_memory,
+            commands::list_memories
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");

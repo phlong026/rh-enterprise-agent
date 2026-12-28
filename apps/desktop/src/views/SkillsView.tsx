@@ -1,7 +1,7 @@
 // 本地技能中心（图 03，R08 / T08）：
 // 企业技能 / 我的技能 两个分组 + 搜索同名技能（来源徽标区分）。
 // 企业强制技能不可停用（按钮禁用并说明原因）；未就绪版本不可选择（AC08A/B）。
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   requestSkillActivation,
   searchSkills,
@@ -48,19 +48,23 @@ function stateBadgeClass(state: SkillState): string {
 function SkillsView() {
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
-  const [skills, setSkills] = useState<SkillRow[]>([]);
+  // 保存完整目录，渲染时按当前 tab 与 query 过滤（修复 PR#8 / PR#11 三条 P2）
+  const [allSkills, setAllSkills] = useState<SkillRow[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const reqGenRef = useRef(0);
 
   const sources: SkillSource[] = TABS.find((t) => t.id === tab)!.sources;
 
   async function reload() {
+    const gen = ++reqGenRef.current;
     setError(null);
     try {
-      // 分组在本地按来源过滤；后端已支持来源参数，双保险
-      const all = await searchSkills(null, query);
-      setSkills(all.filter((s) => sources.includes(s.source)));
+      const all = await searchSkills(null, "");
+      if (gen !== reqGenRef.current) return;
+      setAllSkills(all);
     } catch (err) {
+      if (gen !== reqGenRef.current) return;
       setError(String(err));
     }
   }
@@ -72,23 +76,28 @@ function SkillsView() {
 
   async function withBusy(fn: () => Promise<SkillRow[]>) {
     if (busy) return;
+    const gen = ++reqGenRef.current;
     setBusy(true);
     setError(null);
     try {
       const all = await fn();
-      setSkills(all.filter((s) => sources.includes(s.source)));
+      if (gen !== reqGenRef.current) return;
+      setAllSkills(all);
     } catch (err) {
+      if (gen !== reqGenRef.current) return;
       setError(String(err));
       await reload();
     } finally {
-      setBusy(false);
+      if (gen === reqGenRef.current) setBusy(false);
     }
   }
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return skills.filter((s) => q === "" || s.name.toLowerCase().includes(q));
-  }, [skills, query]);
+    return allSkills
+      .filter((s) => sources.includes(s.source))
+      .filter((s) => q === "" || s.name.toLowerCase().includes(q));
+  }, [allSkills, sources, query]);
 
   return (
     <div className="flex w-full max-w-2xl flex-col items-center pt-16">

@@ -86,21 +86,23 @@ pub fn set_enabled(store: &Store, skill_id: &str, enabled: bool) -> Result<Skill
             skill.name
         ));
     }
-    let next_state = if enabled {
+    let (next_state, next_request) = if enabled {
         if skill.state == STATE_DISABLED {
             // 重新启用回到已安装，需重新生效确认（协议：切回历史版本须获授权）
-            STATE_INSTALLED.to_string()
+            (STATE_INSTALLED.to_string(), None)
         } else {
-            skill.state.clone()
+            (skill.state.clone(), skill.activation_request.clone())
         }
     } else {
-        STATE_DISABLED.to_string()
+        // 停用时作废待生效请求，防止迟到回执重新把技能激活为可用（修复 PR#8 P2）
+        (STATE_DISABLED.to_string(), None)
     };
     store
-        .set_skill_state(&skill.skill_id, &next_state, skill.activation_request.as_deref())
+        .set_skill_state(&skill.skill_id, &next_state, next_request.as_deref())
         .map_err(|e| e.to_string())?;
     Ok(SkillRow {
         state: next_state,
+        activation_request: next_request,
         ..skill
     })
 }
@@ -127,7 +129,8 @@ pub fn request_activation(store: &Store, skill_id: &str) -> Result<SkillRow, Str
     })
 }
 
-/// 确认生效回执：请求号与整包摘要都匹配才进入可用；明确不符即隔离（协议）。
+/// 确认生效回执：须仍处于待生效状态，且请求号与整包摘要都匹配才进入可用；
+/// 明确不符即隔离；已停用/非待生效状态拒绝接收迟到回执（修复 PR#8 P2）。
 pub fn confirm_receipt(
     store: &Store,
     skill_id: &str,
@@ -140,6 +143,13 @@ pub fn confirm_receipt(
         .find(|s| s.skill_id == skill_id)
         .ok_or_else(|| format!("技能不存在: {skill_id}"))?
         .clone();
+
+    if skill.state != STATE_PENDING {
+        return Err(format!(
+            "技能当前状态为「{}」，未在等待生效回执，拒绝迟到回执",
+            skill.state
+        ));
+    }
 
     let request_ok = skill.activation_request.as_deref() == Some(request_id);
     let digest_ok = skill.digest == digest;
@@ -268,5 +278,27 @@ mod tests {
         request_activation(&store, "s-weekly").unwrap();
         let err = confirm_receipt(&store, "s-weekly", "act-别的请求", "sha:s-weekly-1.0.0").unwrap_err();
         assert!(err.contains("请求号"));
+    }
+
+    #[test]
+    fn codex_p2_停用技能作废待生效请求并拒绝迟到回执() {
+        let (_dir, store) = seeded();
+        let pending = request_activation(&store, "s-weekly-dev").unwrap();
+        let req_id = pending.activation_request.clone().unwrap();
+        let digest = pending.digest.clone();
+
+        let disabled = set_enabled(&store, "s-weekly-dev", false).unwrap();
+        assert_eq!(disabled.state, STATE_DISABLED);
+        assert!(disabled.activation_request.is_none());
+
+        let err = confirm_receipt(&store, "s-weekly-dev", &req_id, &digest).unwrap_err();
+        assert!(err.contains("未在等待生效回执"), "实际: {err}");
+        let row = store
+            .list_skills()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.skill_id == "s-weekly-dev")
+            .unwrap();
+        assert_eq!(row.state, STATE_DISABLED, "迟到回执不得覆盖停用状态");
     }
 }

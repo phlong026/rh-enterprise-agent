@@ -7,10 +7,7 @@
 
 use serde::Serialize;
 
-use crate::task_state::stable_digest64;
-
-/// 开发期策略签名密钥占位（T33/T36 接入真实签名体系时替换）。
-pub const POLICY_SIGNING_KEY: &str = "rh-dev-policy-key";
+use crate::crypto::ed25519_verify_hex;
 
 /// 岗位策略（签名绑定全部字段）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -46,19 +43,16 @@ fn policy_canonical(p: &RolePolicy) -> String {
     )
 }
 
-/// 策略签名（绑定全部字段）。
-pub fn sign_policy(p: &RolePolicy) -> String {
-    format!(
-        "pol-{:016x}",
-        stable_digest64(format!("{POLICY_SIGNING_KEY}|{}", policy_canonical(p)).as_bytes())
-    )
-}
-
-/// 校验策略可信与有效：签名、有效期、撤销序列防回退。
-pub fn verify_policy(policy: &RolePolicy, now: u64, last_revocation_seq: u64) -> Result<(), String> {
-    if policy.signature != sign_policy(policy) {
-        return Err("策略签名无效，拒绝".into());
-    }
+/// 校验策略可信与有效：使用受信 Ed25519 公钥验签、校验有效期与撤销序列防回退。
+pub fn verify_policy(
+    trusted_pubkey_hex: &str,
+    policy: &RolePolicy,
+    now: u64,
+    last_revocation_seq: u64,
+) -> Result<(), String> {
+    let msg = format!("rh-policy-v1|{}", policy_canonical(policy));
+    ed25519_verify_hex(trusted_pubkey_hex, msg.as_bytes(), &policy.signature)
+        .map_err(|e| format!("策略签名无效，拒绝（{e}）"))?;
     if now > policy.valid_until {
         return Err("策略已过期，拒绝".into());
     }
@@ -71,21 +65,26 @@ pub fn verify_policy(policy: &RolePolicy, now: u64, last_revocation_seq: u64) ->
     Ok(())
 }
 
-/// 策略存储：只保留最新可信策略与已见最大撤销序列。
-#[derive(Debug, Default)]
+/// 策略存储：只保留受信公钥、最新可信策略与已见最大撤销序列。
+#[derive(Debug, Clone)]
 pub struct PolicyStore {
+    pub trusted_pubkey_hex: String,
     pub last_revocation_seq: u64,
     pub current: Option<RolePolicy>,
 }
 
 impl PolicyStore {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(trusted_pubkey_hex: impl Into<String>) -> Self {
+        Self {
+            trusted_pubkey_hex: trusted_pubkey_hex.into(),
+            last_revocation_seq: 0,
+            current: None,
+        }
     }
 
-    /// 接收策略：仅可信且有效（未过期、序列不回退）才接受。
+    /// 接收策略：仅可信且有效（Ed25519 验签通过、未过期、序列不回退）才接受。
     pub fn accept(&mut self, policy: RolePolicy, now: u64) -> Result<(), String> {
-        verify_policy(&policy, now, self.last_revocation_seq)?;
+        verify_policy(&self.trusted_pubkey_hex, &policy, now, self.last_revocation_seq)?;
         self.last_revocation_seq = policy.revocation_seq;
         self.current = Some(policy);
         Ok(())
@@ -137,12 +136,13 @@ pub struct RefreshOutcome {
 
 /// 刷新策略（调整岗位后）：更新工具/技能，换岗清缓存，pending 高风险操作标记需重新鉴权。
 pub fn refresh_policy(
+    trusted_pubkey_hex: &str,
     session: &mut Session,
     policy: &RolePolicy,
     now: u64,
     last_revocation_seq: u64,
 ) -> Result<RefreshOutcome, String> {
-    verify_policy(policy, now, last_revocation_seq)?;
+    verify_policy(trusted_pubkey_hex, policy, now, last_revocation_seq)?;
 
     let role_changed = session.role != policy.role || session.allowed_tools != policy.allowed_tools;
     session.role = policy.role.clone();
@@ -278,7 +278,19 @@ impl OfflineState {
 mod tests {
     use super::*;
 
-    fn policy(role: &str, tools: &[&str], seq: u64, valid_until: u64, lease_until: u64) -> RolePolicy {
+    fn sign_policy_for_test(sk: &ed25519_dalek::SigningKey, p: &RolePolicy) -> String {
+        let msg = format!("rh-policy-v1|{}", policy_canonical(p));
+        crate::crypto::ed25519_sign_hex(sk, msg.as_bytes())
+    }
+
+    fn policy(
+        sk: &ed25519_dalek::SigningKey,
+        role: &str,
+        tools: &[&str],
+        seq: u64,
+        valid_until: u64,
+        lease_until: u64,
+    ) -> RolePolicy {
         let mut p = RolePolicy {
             policy_version: format!("2026.12-{role}"),
             role: role.to_string(),
@@ -289,13 +301,14 @@ mod tests {
             offline_lease_until: lease_until,
             signature: String::new(),
         };
-        p.signature = sign_policy(&p);
+        p.signature = sign_policy_for_test(sk, &p);
         p
     }
 
     #[test]
     fn ac32a_调整岗位并刷新_旧工具不可用且已确认未提交高风险操作需重新鉴权() {
-        let old_policy = policy("工程", &["xlsx_parser", "finalize"], 1, 100_000, 50_000);
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
+        let old_policy = policy(&sk, "工程", &["xlsx_parser", "finalize"], 1, 100_000, 50_000);
         let mut session = Session::new("alice", &old_policy);
         // 已确认未提交的高风险操作（旧岗位允许 finalize）
         session.pending_action = Some(PendingAction {
@@ -307,8 +320,8 @@ mod tests {
         assert!(use_tool(&session, "finalize").is_ok());
 
         // 调整岗位：财务岗只允许 finance_parser + export_data
-        let new_policy = policy("财务", &["finance_parser", "export_data"], 2, 100_000, 50_000);
-        let outcome = refresh_policy(&mut session, &new_policy, 1_000, 1).unwrap();
+        let new_policy = policy(&sk, "财务", &["finance_parser", "export_data"], 2, 100_000, 50_000);
+        let outcome = refresh_policy(&pk_hex, &mut session, &new_policy, 1_000, 1).unwrap();
         assert!(outcome.role_changed);
         assert!(outcome.cache_cleared, "换岗清缓存");
         assert!(outcome.pending_requires_reapproval, "高风险操作标记需重新鉴权");
@@ -334,8 +347,8 @@ mod tests {
             requires_reapproval: false,
             reapproved: false,
         });
-        let new_policy2 = policy("工程主管", &["xlsx_parser", "finalize"], 2, 100_000, 50_000);
-        let out2 = refresh_policy(&mut session2, &new_policy2, 1_000, 1).unwrap();
+        let new_policy2 = policy(&sk, "工程主管", &["xlsx_parser", "finalize"], 2, 100_000, 50_000);
+        let out2 = refresh_policy(&pk_hex, &mut session2, &new_policy2, 1_000, 1).unwrap();
         assert!(out2.pending_requires_reapproval);
         assert!(submit_pending_action(&mut session2, false).is_err());
         assert_eq!(submit_pending_action(&mut session2, true).unwrap(), "act-10");
@@ -343,7 +356,8 @@ mod tests {
 
     #[test]
     fn ac32b_断内网且租期过期_受管工具拒绝_恢复后不补执行() {
-        let p = policy("工程", &["xlsx_parser", "sensitive_submit"], 3, 100_000, 5_000);
+        let (sk, _pk) = crate::crypto::generate_ed25519_keypair();
+        let p = policy(&sk, "工程", &["xlsx_parser", "sensitive_submit"], 3, 100_000, 5_000);
         let mut state = OfflineState::new();
 
         // 租期内在线：可执行
@@ -371,8 +385,9 @@ mod tests {
 
     #[test]
     fn 只接受仍有效的可信策略_签名过期或序列回退拒绝() {
-        let good = policy("工程", &["xlsx_parser"], 5, 10_000, 5_000);
-        let mut store = PolicyStore::new();
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
+        let good = policy(&sk, "工程", &["xlsx_parser"], 5, 10_000, 5_000);
+        let mut store = PolicyStore::new(pk_hex);
         store.accept(good.clone(), 1_000).unwrap();
 
         // 篡改签名 → 拒绝
@@ -381,17 +396,17 @@ mod tests {
         assert!(store.accept(bad_sig, 1_000).is_err());
 
         // 过期 → 拒绝
-        let expired = policy("工程", &["xlsx_parser"], 6, 2_000, 1_500);
+        let expired = policy(&sk, "工程", &["xlsx_parser"], 6, 2_000, 1_500);
         let err = store.accept(expired, 3_000).unwrap_err();
         assert!(err.contains("过期"), "实际: {err}");
 
         // 撤销序列回退 → 拒绝
-        let rollback = policy("工程", &["xlsx_parser"], 4, 10_000, 5_000);
+        let rollback = policy(&sk, "工程", &["xlsx_parser"], 4, 10_000, 5_000);
         let err2 = store.accept(rollback, 1_000).unwrap_err();
         assert!(err2.contains("回退"), "实际: {err2}");
 
         // 更新且序列前进 → 接受
-        let newer = policy("工程", &["xlsx_parser"], 7, 20_000, 15_000);
+        let newer = policy(&sk, "工程", &["xlsx_parser"], 7, 20_000, 15_000);
         store.accept(newer.clone(), 12_000).unwrap();
         assert_eq!(store.last_revocation_seq, 7);
         assert_eq!(store.current.unwrap(), newer);

@@ -83,8 +83,9 @@ pub enum ReceiptOutcome {
 }
 
 /// 不可变版本目录：`<skills_root>/<source>/<skill_id>/<version>`
-pub fn version_dir(skills_root: &Path, source: &str, skill_id: &str, version: &str) -> PathBuf {
-    skills_root.join(source).join(skill_id).join(version)
+pub fn version_dir(skills_root: &Path, source: &str, skill_id: &str, version: &str) -> Result<PathBuf, String> {
+    let dir = crate::source_isolation::source_install_dir(skills_root, source, skill_id)?;
+    Ok(dir.join(crate::skillpack::portable_segment(version)?))
 }
 
 /// 写入不可变版本目录并返回整包摘要（文件清单 + 内容）。
@@ -93,6 +94,9 @@ pub fn write_immutable_version(
     dir: &Path,
     files: &[(String, Vec<u8>)],
 ) -> Result<String, String> {
+    if files.iter().any(|(rel, _)| crate::skillpack::is_dangerous_path(rel) || rel.eq_ignore_ascii_case(".manifest")) {
+        return Err("非法版本文件路径".into());
+    }
     if dir.exists() {
         return Err(format!("版本目录已存在（不可变）: {}", dir.display()));
     }
@@ -166,6 +170,9 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) -> R
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .replace('\\', "/");
+        if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+            return Err("版本目录不允许链接".into());
+        }
         if path.is_dir() {
             collect_files(root, &path, out)?;
         } else {
@@ -580,6 +587,15 @@ impl UpgradeRegistry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn windows_version_must_be_a_single_portable_segment() {
+        let root = tempfile::tempdir().unwrap();
+        for bad in ["", ".", "..", "AUX", "a:b", "b?", "a/b", "a.", "a ", "a\u{1}"] {
+            assert!(version_dir(root.path(), "personal", "id", bad).is_err());
+            assert!(version_dir(root.path(), "personal", bad, "v1").is_err());
+        }
+    }
+
     fn files_v1() -> Vec<(String, Vec<u8>)> {
         vec![
             ("SKILL.md".into(), b"name: \xe9\xa1\xb9\xe7\x9b\xae\xe5\x91\xa8\xe6\x8a\xa5\nversion: 1.0.0\n".to_vec()),
@@ -598,7 +614,7 @@ mod tests {
     fn registry_with_v1() -> (tempfile::TempDir, UpgradeRegistry, PathBuf, String) {
         let root = tempfile::tempdir().unwrap();
         let skills_root = root.path().join("skills");
-        let d1 = version_dir(&skills_root, "builtin", "s-weekly", "1.0.0");
+        let d1 = version_dir(&skills_root, "builtin", "s-weekly", "1.0.0").unwrap();
         let digest1 = write_immutable_version(&d1, &files_v1()).unwrap();
         let mut reg = UpgradeRegistry::new();
         reg.register_version(VersionRecord {
@@ -613,7 +629,7 @@ mod tests {
     }
 
     fn install_v2(reg: &mut UpgradeRegistry, skills_root: &Path) -> (String, String) {
-        let d2 = version_dir(skills_root, "builtin", "s-weekly", "2.0.0");
+        let d2 = version_dir(skills_root, "builtin", "s-weekly", "2.0.0").unwrap();
         let digest2 = write_immutable_version(&d2, &files_v2()).unwrap();
         reg.register_version(VersionRecord {
             skill_id: "s-weekly".into(),
@@ -809,7 +825,7 @@ mod tests {
         let mut changed = files_v2();
         changed[1].1 = b"V2 template MODIFIED".to_vec();
         let dig_new = {
-            let d = version_dir(&skills_root, "builtin", "s-weekly", "2.0.1");
+            let d = version_dir(&skills_root, "builtin", "s-weekly", "2.0.1").unwrap();
             write_immutable_version(&d, &changed).unwrap()
         };
         let outcome = reg.record_resource_digest_change("s-weekly", &dig_new).unwrap();
@@ -826,7 +842,7 @@ mod tests {
     #[test]
     fn 不可变目录重复写入被拒绝且篡改可检测() {
         let root = tempfile::tempdir().unwrap();
-        let d = version_dir(root.path(), "builtin", "s-x", "1.0.0");
+        let d = version_dir(root.path(), "builtin", "s-x", "1.0.0").unwrap();
         let digest = write_immutable_version(&d, &files_v1()).unwrap();
         // 同目录重复写入：拒绝（不可变）
         assert!(write_immutable_version(&d, &files_v1()).is_err());

@@ -5,11 +5,93 @@
 //! 重复导入同摘要整包：幂等（只装一份）。必需资源缺失/超限/损坏 → 整包拒绝。
 
 use std::fs;
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::store::Store;
+
+/// 从真实 `.zip` 字节流安全解包为 `PackEntry` 列表（T11 / AC11B / V2-02）。
+/// 逐条目按实际解压字节计限（防止伪造 zip 头部大小触发压缩炸弹）；
+/// 拒绝符号链接、越界路径、绝对路径、盘符、重复条目与损坏 zip。
+pub fn extract_zip_entries(
+    zip_bytes: &[u8],
+    max_template_bytes: usize,
+) -> Result<Vec<PackEntry>, PackError> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| PackError::Reject(format!("ZIP 容器损坏或格式无效: {e}")))?;
+    if archive.len() > MAX_ENTRIES * 2 {
+        return Err(PackError::Reject(format!(
+            "ZIP 条目数过多: {}",
+            archive.len()
+        )));
+    }
+
+    let mut entries = Vec::new();
+    let mut total_bytes: usize = 0;
+
+    for i in 0..archive.len() {
+        let file = archive
+            .by_index(i)
+            .map_err(|e| PackError::Reject(format!("读取 ZIP 第 {i} 项失败: {e}")))?;
+        let raw_name = file
+            .name()
+            .map_err(|e| PackError::Reject(format!("ZIP 条目名无效: {e}")))?
+            .into_owned();
+        // 跳过目录条目，但仍禁止危险路径
+        if file.is_dir() {
+            let trimmed = raw_name.trim_end_matches('/');
+            if !trimmed.is_empty() && is_dangerous_path(trimmed) {
+                return Err(PackError::Reject(format!("越界目录路径: {raw_name}")));
+            }
+            continue;
+        }
+        if is_dangerous_path(&raw_name) {
+            return Err(PackError::Reject(format!("越界路径: {raw_name}")));
+        }
+        // Unix 符号链接检测（内置 is_symlink + S_IFLNK = 0o120000 双重拦截）
+        if file.is_symlink() {
+            return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
+        }
+        if let Some(mode) = file.unix_mode() {
+            if (mode & 0o170000) == 0o120000 {
+                return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
+            }
+        }
+
+        let lower = raw_name.to_lowercase();
+        let entry_limit = if lower.starts_with("assets/") || lower.starts_with("templates/") {
+            max_template_bytes
+        } else {
+            MAX_PACK_BYTES
+        };
+        let remaining = MAX_PACK_BYTES.saturating_sub(total_bytes);
+        let read_cap = entry_limit.min(remaining);
+
+        // 按实际解压字节限制读取（+1 字节哨兵用于准确判超限，防压缩炸弹）
+        let mut buf = Vec::new();
+        let mut limited = file.take((read_cap as u64).saturating_add(1));
+        limited
+            .read_to_end(&mut buf)
+            .map_err(|e| PackError::Reject(format!("解压条目失败 {raw_name}: {e}")))?;
+        if buf.len() > entry_limit {
+            return Err(PackError::Reject(format!(
+                "条目超出限额: {raw_name} (>{entry_limit} 字节)"
+            )));
+        }
+        if total_bytes.saturating_add(buf.len()) > MAX_PACK_BYTES {
+            return Err(PackError::Reject("整包解压超限（100 MiB）".into()));
+        }
+        total_bytes += buf.len();
+        entries.push(PackEntry {
+            path: raw_name,
+            kind: EntryKind::File(buf),
+        });
+    }
+
+    Ok(entries)
+}
 
 /// 导入上限（工作簿 V2-02 口径）：受信母版 6 MiB、整包 100 MiB、条目 500 个。
 pub const MAX_TEMPLATE_BYTES: usize = 6 * 1024 * 1024;
@@ -66,13 +148,23 @@ impl std::fmt::Display for PackError {
     }
 }
 
-fn is_dangerous_path(path: &str) -> bool {
-    let p = path.trim();
-    p.is_empty()
-        || p.starts_with('/')
-        || p.starts_with('\\')
-        || p.contains(':') // Windows 盘符/流
-        || p.split(['/', '\\']).any(|seg| seg == ".." || seg == "." || seg.is_empty())
+/// 本机和 Windows 采用相同的文件名约束。拒绝歧义名称，不能用替换字符合并不同实体。
+pub fn portable_segment(raw: &str) -> Result<&str, String> {
+    let base = raw.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            matches!(base.strip_prefix(prefix), Some("1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+        });
+    if raw.is_empty() || raw.len() > 255 || raw.trim() != raw || raw.ends_with('.')
+        || raw.chars().any(|c| c.is_control() || r#":/\*?"<>|"#.contains(c)) || reserved
+    {
+        return Err("不支持的跨平台文件名".into());
+    }
+    Ok(raw)
+}
+
+pub fn is_dangerous_path(path: &str) -> bool {
+    path.split('/').any(|seg| portable_segment(seg).is_err())
 }
 
 /// 结构与上限校验，产出安装计划；任何违规整包拒绝（AC11B、V2-02）。
@@ -105,13 +197,12 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     }
 
     let mut files: Vec<(String, u64)> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut total: usize = 0;
     for entry in entries {
-        if seen.contains(&entry.path.as_str()) {
+        if !seen.insert(entry.path.to_lowercase()) {
             return Err(PackError::Reject(format!("重复条目: {}", entry.path)));
         }
-        seen.push(&entry.path);
         if is_dangerous_path(&entry.path) {
             return Err(PackError::Reject(format!("越界路径: {}", entry.path)));
         }
@@ -144,17 +235,23 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     }
     files.sort();
 
-    // 整包摘要：全部条目（含 SKILL.md）路径与内容
+    // 整包摘要：全部条目（含 SKILL.md）路径与 SHA-256 内容摘要（真实密码学哈希）
+    let mut sorted_files: Vec<(&str, &[u8])> = entries
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EntryKind::File(bytes) => Some((e.path.as_str(), bytes.as_slice())),
+            _ => None,
+        })
+        .collect();
+    sorted_files.sort_by_key(|(p, _)| *p);
     let mut hash_input = String::new();
-    for entry in entries {
-        if let EntryKind::File(bytes) = &entry.kind {
-            hash_input.push_str(&entry.path);
-            hash_input.push('\u{1}');
-            hash_input.push_str(&crate::task_state::stable_digest64(bytes).to_string());
-            hash_input.push('\u{2}');
-        }
+    for (path, bytes) in sorted_files {
+        hash_input.push_str(path);
+        hash_input.push('\u{1}');
+        hash_input.push_str(&crate::crypto::sha256_hex(bytes));
+        hash_input.push('\u{2}');
     }
-    let digest = format!("pack-{:016x}", crate::task_state::stable_digest64(hash_input.as_bytes()));
+    let digest = format!("sha256:{}", crate::crypto::sha256_hex(hash_input.as_bytes()));
 
     Ok(PackPlan {
         name,
@@ -178,9 +275,11 @@ fn extract_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 暂存路径：`<staging>/<digest>`。
-fn staging_dir(staging_root: &Path, digest: &str) -> PathBuf {
-    staging_root.join(digest)
+/// 只对内部生成的内容摘要去掉算法前缀，持久化的业务标识不做有损替换。
+pub fn digest_hex(digest: &str) -> Result<&str, String> {
+    digest.strip_prefix("sha256:")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .ok_or_else(|| "技能摘要格式错误".to_string())
 }
 
 fn skill_id_for(name: &str, digest: &str) -> String {
@@ -215,10 +314,24 @@ pub fn import(
         }
     }
 
-    let staged = staging_dir(staging_root, &plan.digest);
-    let _ = fs::remove_dir_all(&staged);
+    let staged = staging_root.join(format!("{}-{}", digest_hex(&plan.digest).map_err(PackError::Reject)?,
+        crate::crypto::random_token("stage").map_err(PackError::Reject)?));
     let install_dir =
-        crate::source_isolation::source_install_dir(&skills_root.to_path_buf(), source, &skill_id);
+        crate::source_isolation::source_install_dir(skills_root, source, &skill_id)
+            .map_err(PackError::Reject)?;
+    fs::create_dir_all(staging_root).map_err(|e| PackError::Reject(format!("暂存根目录创建失败: {e}")))?;
+    fs::create_dir(&staged).map_err(|e| PackError::Reject(format!("暂存目录不可用: {e}")))?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Err(e) = fs::remove_dir_all(&self.0) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("技能暂存清理失败: {:?}", e.kind());
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(staged.clone());
 
     // 暂存逐字节落盘（只在暂存区内写）
     for entry in entries {
@@ -235,14 +348,14 @@ pub fn import(
     // 复核暂存摘要与计划一致（内容损坏在落盘即被拦截）
     for (rel, size) in &plan.files {
         let on_disk = fs::read(staged.join(rel)).map_err(|e| PackError::Reject(format!("暂存复核失败: {e}")))?;
-        if on_disk.len() as u64 != *size {
+        if on_disk.len() as u64 != *size || !entries.iter().any(|entry|
+            entry.path == *rel && matches!(&entry.kind, EntryKind::File(b) if b == &on_disk)) {
             return Err(PackError::Reject(format!("暂存复核不一致: {rel}")));
         }
     }
 
     // 安装：原子换名（目标已存在则删除暂存并拒绝——同 skill_id 不同摘要视为冲突）
     if install_dir.exists() {
-        let _ = fs::remove_dir_all(&staged);
         return Err(PackError::Reject(format!(
             "同名不同摘要的版本已存在: {skill_id}；请先停用旧版或更换版本号"
         )));
@@ -288,6 +401,21 @@ pub fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_rejects_ambiguous_archive_paths_before_writes() {
+        for bad in [
+            "CON", "com1.md", "Lpt².txt", "refs/aux .txt", "ref/.. /file",
+            "ref/尾部.", "foo ", "ref/name?", "dir\\file", "ref/\u{1}x", "ref/name:",
+        ] {
+            let mut entries = vec![skill_md("中文技能", "1.0")];
+            entries.push(PackEntry { path: bad.into(), kind: EntryKind::File(vec![1]) });
+            assert!(validate(&entries, MAX_TEMPLATE_BYTES).is_err(), "{bad:?}");
+        }
+        let mut duplicate = skill_md("另一个", "2.0");
+        duplicate.path = "skill.MD".into();
+        assert!(validate(&[skill_md("原版", "1.0"), duplicate], MAX_TEMPLATE_BYTES).is_err());
+    }
 
     fn skill_md(name: &str, version: &str) -> PackEntry {
         PackEntry {
@@ -402,5 +530,64 @@ mod tests {
             .chain(std::iter::once(skill_md("x", "1")))
             .collect();
         assert!(validate(&entries, MAX_TEMPLATE_BYTES).is_err());
+    }
+
+    fn build_zip(items: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
+        use std::io::Write;
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut z = zip::ZipWriter::new(&mut cursor);
+            for (name, bytes, mode) in items {
+                let mut opts = zip::write::SimpleFileOptions::default();
+                if let Some(m) = mode {
+                    opts = opts.unix_permissions(*m);
+                }
+                z.start_file(*name, opts).unwrap();
+                z.write_all(bytes).unwrap();
+            }
+            z.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn t11_真实zip解包_合法包通过且拦截穿越链接超限与损坏() {
+        // 合法 zip
+        let valid = build_zip(&[
+            ("SKILL.md", b"name: demo\nversion: 1.0.0\n", None),
+            ("assets/tpl.txt", b"hello", None),
+        ]);
+        let entries = extract_zip_entries(&valid, MAX_TEMPLATE_BYTES).unwrap();
+        let plan = validate(&entries, MAX_TEMPLATE_BYTES).unwrap();
+        assert_eq!(plan.name, "demo");
+        assert!(plan.digest.starts_with("sha256:"));
+
+        // 路径穿越
+        let traversal = build_zip(&[("../evil.txt", b"x", None)]);
+        assert!(extract_zip_entries(&traversal, MAX_TEMPLATE_BYTES).is_err());
+
+        // Unix 符号链接（使用 add_symlink 真实写入 S_IFLNK 条目）
+        let symlink = {
+            let mut cursor = Cursor::new(Vec::new());
+            {
+                let mut z = zip::ZipWriter::new(&mut cursor);
+                z.add_symlink("link", "/etc/passwd", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                z.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+        assert!(extract_zip_entries(&symlink, MAX_TEMPLATE_BYTES).is_err());
+
+        // 母版超限
+        let big = vec![b'A'; 2048];
+        let oversized = build_zip(&[
+            ("SKILL.md", b"name: big\nversion: 1.0.0\n", None),
+            ("assets/master.xlsx", &big, None),
+        ]);
+        assert!(extract_zip_entries(&oversized, 1024).is_err());
+
+        // 损坏 zip
+        assert!(extract_zip_entries(b"not-a-zip", MAX_TEMPLATE_BYTES).is_err());
     }
 }

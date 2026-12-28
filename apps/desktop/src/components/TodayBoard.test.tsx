@@ -53,7 +53,7 @@ it("推进调用核验事件并用返回的新看板重绘", async () => {
 
   fireEvent.click(screen.getByText("确认完成"));
   await waitFor(() => {
-    expect(vi.mocked(advanceTask)).toHaveBeenCalledWith("整理项目周报", "task.done");
+    expect(vi.mocked(advanceTask)).toHaveBeenCalledWith("t-weekly", "task.done");
     // 待确认组清空，任务进入已完成
     expect(screen.getByTestId("group-waiting").textContent).toContain("暂无");
     expect(screen.getByTestId("group-done").textContent).toContain("整理项目周报");
@@ -76,4 +76,12 @@ it("后端不可用时错误可见", async () => {
   await waitFor(() => {
     expect(screen.getByTestId("board-error").textContent).toContain("存储不可用");
   });
+});
+
+it("refreshToken 变化时重新拉取看板（提交新任务后自动刷新）", async () => {
+  const { rerender } = render(<TodayBoardView refreshToken={0} />);
+  await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(1));
+
+  rerender(<TodayBoardView refreshToken={1} />);
+  await waitFor(() => expect(vi.mocked(todayBoard)).toHaveBeenCalledTimes(2));
 });

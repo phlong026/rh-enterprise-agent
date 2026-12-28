@@ -9,34 +9,39 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 
+use crate::crypto::ed25519_verify_hex;
 use crate::skillpack::{PackEntry, PackError};
-use crate::task_state::stable_digest64;
 
-/// 开发期企业发布密钥占位：T33（内网分发）接入真实签名体系时替换。
-pub const DEV_ENTERPRISE_KEY: &str = "rh-dev-enterprise-key";
-
-/// 企业包签名：绑定内容摘要与发布密钥。
-pub fn enterprise_signature(content_digest: &str) -> String {
-    format!(
-        "ent-{:016x}",
-        stable_digest64(format!("{DEV_ENTERPRISE_KEY}|{content_digest}").as_bytes())
-    )
-}
-
-/// 校验企业来源声明：签名必须与整包摘要匹配（AC12B 伪造/篡改在此拦截）。
-pub fn verify_enterprise_claim(content_digest: &str, signature: &str) -> Result<(), String> {
-    let expected = enterprise_signature(content_digest);
-    if signature != expected {
-        return Err(format!(
-            "企业来源声明无效（签名不匹配），不得作为企业技能运行: {content_digest}"
-        ));
+/// 校验企业来源声明：使用受信 Ed25519 公钥验证整包摘要签名（AC12B）。
+/// 客户端不再内置任何对称密钥；未配置受信公钥时默认拒绝（fail-closed）。
+pub fn verify_enterprise_claim(
+    trusted_pubkey_hex: &str,
+    content_digest: &str,
+    signature_hex: &str,
+) -> Result<(), String> {
+    if trusted_pubkey_hex.trim().is_empty() {
+        return Err("未配置受信企业发布公钥，拒绝企业来源包".into());
     }
-    Ok(())
+    let msg = format!("rh-enterprise-skill-v1|{content_digest}");
+    ed25519_verify_hex(trusted_pubkey_hex, msg.as_bytes(), signature_hex).map_err(|e| {
+        format!("企业来源声明无效（{e}），不得作为企业技能运行: {content_digest}")
+    })
 }
 
 /// 来源物理隔离目录：`<skills_root>/<source>/<skill_id>`（AC12A）。
-pub fn source_install_dir(skills_root: &PathBuf, source: &str, skill_id: &str) -> PathBuf {
-    skills_root.join(source).join(skill_id)
+pub fn source_install_dir(skills_root: &std::path::Path, source: &str, skill_id: &str) -> Result<PathBuf, String> {
+    if !matches!(source, "builtin" | "enterprise" | "personal") {
+        return Err("未知技能来源".into());
+    }
+    let id = if skill_id.starts_with("sha256:") {
+        format!("sha256-{}", crate::skillpack::digest_hex(skill_id)?)
+    } else {
+        if skill_id.starts_with("sha256-") && skill_id.len() == 71 {
+            return Err("技能标识与内部摘要目录冲突".into());
+        }
+        crate::skillpack::portable_segment(skill_id)?.to_owned()
+    };
+    Ok(skills_root.join(source).join(id))
 }
 
 /// 逐包许可登记（V2-03：归属与分发权列表）。
@@ -125,10 +130,12 @@ pub fn partition_by_license(entries: &[PackEntry], license: &LicenseRecord) -> L
 }
 
 /// 来源 + 许可准入后的一次导入声明：由命令层组装并调用 skillpack::import。
+/// 企业包必须携带由受信 Ed25519 公钥验证通过的签名；未提供受信公钥时 fail-closed。
 pub fn guard_source_claim(
     source: &str,
     plan_digest: &str,
     signature: Option<&str>,
+    trusted_pubkey_hex: Option<&str>,
 ) -> Result<(), PackError> {
     match source {
         crate::skills::SOURCE_ENTERPRISE => {
@@ -136,7 +143,12 @@ pub fn guard_source_claim(
                 .ok_or_else(|| {
                     PackError::Reject("企业来源包缺少发布签名，不得作为企业技能运行".into())
                 })?;
-            verify_enterprise_claim(plan_digest, sig).map_err(PackError::Reject)
+            let pubkey = trusted_pubkey_hex
+                .filter(|k| !k.trim().is_empty())
+                .ok_or_else(|| {
+                    PackError::Reject("未配置受信企业发布公钥，拒绝企业来源包".into())
+                })?;
+            verify_enterprise_claim(pubkey, plan_digest, sig).map_err(PackError::Reject)
         }
         crate::skills::SOURCE_BUILTIN | crate::skills::SOURCE_PERSONAL => {
             if signature.is_some() {
@@ -185,12 +197,18 @@ mod tests {
         }
     }
 
+    fn sign_for_test(sk: &ed25519_dalek::SigningKey, digest: &str) -> String {
+        let msg = format!("rh-enterprise-skill-v1|{digest}");
+        crate::crypto::ed25519_sign_hex(sk, msg.as_bytes())
+    }
+
     #[test]
     fn ac12a_同名三来源物理隔离且各自可读权限独立() {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path(), "local", "default").unwrap();
+        let _store = Store::open(root.path(), "local", "default").unwrap();
         let skills_root = root.path().join("skills");
-        let staging = root.path().join("tmp");
+        let _staging = root.path().join("tmp");
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
 
         let mut installed = Vec::new();
         for (source, marker) in [
@@ -201,18 +219,18 @@ mod tests {
             let entries = body("项目周报", marker);
             let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
             if source == crate::skills::SOURCE_ENTERPRISE {
-                let sig = enterprise_signature(&plan.digest);
-                guard_source_claim(source, &plan.digest, Some(&sig)).unwrap();
+                let sig = sign_for_test(&sk, &plan.digest);
+                guard_source_claim(source, &plan.digest, Some(&sig), Some(&pk_hex)).unwrap();
                 installed.push((source, plan, entries, sig));
             } else {
-                guard_source_claim(source, &plan.digest, None).unwrap();
+                guard_source_claim(source, &plan.digest, None, None).unwrap();
                 installed.push((source, plan, entries, String::new()));
             }
         }
 
         // 三个来源各自安装：目录分层、正文互不相同、权限独立
         for (source, plan, entries, _sig) in &installed {
-            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            let dir = source_install_dir(&skills_root, source, &plan.digest).unwrap();
             std::fs::create_dir_all(&dir).unwrap();
             for entry in entries {
                 if let EntryKind::File(bytes) = &entry.kind {
@@ -224,7 +242,7 @@ mod tests {
         }
 
         for (source, plan, entries, _) in &installed {
-            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            let dir = source_install_dir(&skills_root, source, &plan.digest).unwrap();
             let body_file = std::fs::read_to_string(dir.join("references/body.md")).unwrap();
             let expected_marker = match *source {
                 "builtin" => "B",
@@ -242,15 +260,26 @@ mod tests {
 
     #[test]
     fn ac12b_个人包伪造企业标记被拒() {
+        let (_sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
         let entries = body("项目周报", "P");
         let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
+        // 未配置受信公钥 → fail-closed
+        let err = guard_source_claim(
+            crate::skills::SOURCE_ENTERPRISE,
+            &plan.digest,
+            Some("deadbeef"),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("未配置受信企业发布公钥"));
         // 伪造：个人包声称企业来源但无签名 / 带错误签名
-        let err = guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, None).unwrap_err();
+        let err = guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, None, Some(&pk_hex)).unwrap_err();
         assert!(err.to_string().contains("缺少发布签名"));
         let err = guard_source_claim(
             crate::skills::SOURCE_ENTERPRISE,
             &plan.digest,
             Some("ent-伪造签名"),
+            Some(&pk_hex),
         )
         .unwrap_err();
         assert!(err.to_string().contains("不得作为企业技能运行"));
@@ -258,10 +287,11 @@ mod tests {
 
     #[test]
     fn ac12b_企业包篡改一字节签名失效被拒() {
+        let (sk, pk_hex) = crate::crypto::generate_ed25519_keypair();
         let entries = body("合同审阅", "E");
         let plan = crate::skillpack::validate(&entries, crate::skillpack::MAX_TEMPLATE_BYTES).unwrap();
-        let sig = enterprise_signature(&plan.digest);
-        guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, Some(&sig)).unwrap();
+        let sig = sign_for_test(&sk, &plan.digest);
+        guard_source_claim(crate::skills::SOURCE_ENTERPRISE, &plan.digest, Some(&sig), Some(&pk_hex)).unwrap();
 
         // 改一字节 → 摘要变化 → 原签名失配
         let mut tampered = entries.clone();
@@ -275,6 +305,7 @@ mod tests {
             crate::skills::SOURCE_ENTERPRISE,
             &tampered_plan.digest,
             Some(&sig),
+            Some(&pk_hex),
         )
         .unwrap_err();
         assert!(err.to_string().contains("不得作为企业技能运行"));
