@@ -9,6 +9,8 @@ use std::io::Cursor;
 use calamine::{DataRef, Reader, Xlsx, open_workbook_from_rs};
 use serde::Serialize;
 
+mod percentages;
+
 /// 必需表头列（顺序不限，按列名映射）。
 pub const REQUIRED_COLUMNS: [&str; 5] = ["门店", "日期", "单据号", "币种", "金额"];
 
@@ -371,6 +373,7 @@ const MAX_ROWS: usize = 20_001;
 const MAX_COLS: usize = 128;
 const MAX_CELLS: usize = 250_000;
 const MAX_FIELD: usize = 4096;
+const MAX_TEXT: usize = 16 * 1024 * 1024;
 pub(crate) type Rows = Vec<(u32, Vec<String>)>;
 
 /// UTF-8 CSV，支持 BOM、引号中的逗号与换行、双引号转义及 CRLF。
@@ -379,7 +382,7 @@ pub fn parse_csv(table: &str, content: &str) -> Result<ParsedTable, TableError> 
 }
 
 pub(crate) fn csv_rows(table: &str, content: &str) -> Result<Rows, TableError> {
-    if content.len() > 16 * 1024 * 1024 {
+    if content.len() > MAX_TEXT {
         return Err(TableError::new(table, None, None, "CSV 超过 16 MiB"));
     }
     let mut rows = Vec::new();
@@ -496,22 +499,7 @@ fn read_xlsx_rows(table: &str, bytes: &[u8], recon: bool) -> Result<Rows, TableE
             DataRef::String(s) => s,
             DataRef::SharedString(s) => s.to_owned(),
             DataRef::Int(n) => n.to_string(),
-            DataRef::Float(n) if n.is_finite() => {
-                if matches!(
-                    header,
-                    Some("权重" | "本期完成率" | "上期完成率" | "计划完成率")
-                ) && (0.0..=1.0).contains(&n)
-                {
-                    let pct = n * 100.0;
-                    if (pct - pct.round()).abs() < 1e-8 {
-                        format!("{pct:.0}%")
-                    } else {
-                        format!("{pct}%")
-                    }
-                } else {
-                    n.to_string()
-                }
-            }
+            DataRef::Float(n) if n.is_finite() => n.to_string(),
             DataRef::Bool(b) => b.to_string(),
             DataRef::DateTime(d)
                 if !d.is_duration() && (1.0..=2_958_465.0).contains(&d.as_f64()) =>
@@ -526,7 +514,7 @@ fn read_xlsx_rows(table: &str, bytes: &[u8], recon: bool) -> Result<Rows, TableE
             _ => return Err(problem("单元格含错误或不支持的数据类型")),
         };
         expanded += text.len();
-        if text.len() > MAX_FIELD || expanded > 16 * 1024 * 1024 {
+        if text.len() > MAX_FIELD || expanded > MAX_TEXT {
             return Err(problem("单元格内容过长或表格文本合计超过 16 MiB"));
         }
         if rows.last().is_none_or(|(r, _)| *r != row_no) {
@@ -555,6 +543,20 @@ fn read_xlsx_rows(table: &str, bytes: &[u8], recon: bool) -> Result<Rows, TableE
         }
         row.resize(col, String::new());
         row.push(text);
+    }
+    drop(reader);
+    if !recon && let Some(first) = header_index {
+        percentages::normalize(table, &mut wb, &name, &mut rows[first..])?;
+        // 显式百分比文字可能比原始数值更长，复核整张表（含标题之前的空白行）。
+        if rows
+            .iter()
+            .flat_map(|(_, row)| row)
+            .map(String::len)
+            .sum::<usize>()
+            > MAX_TEXT
+        {
+            return Err(error("表格文本合计超过 16 MiB"));
+        }
     }
     Ok(rows)
 }
@@ -664,6 +666,7 @@ mod tests {
 
     #[derive(Clone)]
     enum TestCell {
+        Blank,
         Text(String),
         Number(f64),
         Typed(&'static str, &'static str),
@@ -699,6 +702,7 @@ mod tests {
             for (c, cell) in row.iter().enumerate() {
                 let coord = format!("{}{row_no}", col_letter(c));
                 match cell {
+                    TestCell::Blank => continue,
                     TestCell::Text(t) => {
                         sheet.push_str(&format!(
                             "<c r=\"{coord}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
@@ -732,7 +736,11 @@ mod tests {
         let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
 
-        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="000"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#;
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="3"><numFmt numFmtId="164" formatCode="000"/><numFmt numFmtId="165" formatCode="0.0 %"/><numFmt numFmtId="166" formatCode="0&quot;%&quot;"/></numFmts>
+<cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/>
+<xf numFmtId="9" applyNumberFormat="1"/><xf numFmtId="10" applyNumberFormat="1"/>
+<xf numFmtId="165" applyNumberFormat="1"/><xf numFmtId="166" applyNumberFormat="1"/></cellXfs></styleSheet>"#;
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
@@ -858,6 +866,8 @@ mod tests {
         assert_eq!(err.column.as_deref(), Some("金额"));
         assert!(err.reason.contains("公式"), "实际: {err}");
     }
+    mod progress_percentages;
+
     #[test]
     fn native_xlsx_amounts_and_excel_percentages_enter_real_business_path() {
         use TestCell::{Number, Text};

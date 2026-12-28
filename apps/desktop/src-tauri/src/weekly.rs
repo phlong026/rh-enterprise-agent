@@ -193,6 +193,12 @@ pub(crate) fn percent(text: &str) -> Result<u32, String> {
         .ok_or_else(|| "请填写 0–100 的整数百分比".into())
 }
 
+fn same_project_label(key: &str, first: &str, next: &str) -> bool {
+    first == next
+        || (matches!(key, "上期完成率" | "计划完成率")
+            && matches!((percent(first), percent(next)), (Ok(a), Ok(b)) if a == b))
+}
+
 pub(crate) fn progress_sheet(
     name: &str,
     rows: &crate::table::Rows,
@@ -252,7 +258,7 @@ pub(crate) fn progress_sheet(
             if value.starts_with('=')
                 || labels
                     .insert(key.to_owned(), value.to_owned())
-                    .is_some_and(|v| v != value)
+                    .is_some_and(|v| !same_project_label(key, &v, value))
             {
                 return Err(format!(
                     "{name} 第 {index} 行「{key}」含公式或与前行冲突，请核对"
