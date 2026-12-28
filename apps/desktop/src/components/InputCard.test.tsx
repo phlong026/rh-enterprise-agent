@@ -44,6 +44,7 @@ async function home() {
   render(<App/>);
   const input = await screen.findByTestId("task-input");
   await waitFor(() => expect(invoke).toHaveBeenCalledWith("list_trial_skills"));
+  await waitFor(() => expect((screen.getByLabelText("试用样例") as HTMLButtonElement).disabled).toBe(false));
   return input;
 }
 const type = (input: HTMLElement, value: string) => fireEvent.change(input, {target: {value}});
@@ -288,4 +289,22 @@ describe("工作台技能匹配与提交", () => {
     await screen.findByTestId("task-error");
     expect(create).toHaveBeenCalledWith(expect.objectContaining({skill_id: second.skill_id}));
   });
+});
+
+it.each([false,true])("读取样例期间重新聚焦，仅在可用技能签发信息未变且没有新增同名候选时完成填入，新增同名 %s",async conflict=>{
+  catalog=[builtin];
+  let finish!:()=>void;
+  const request=new Promise<never[]>(r=>{finish=()=>r([]);});
+  const previous=vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async(cmd,args)=>cmd==="sample_attachments"?request:previous(cmd,args));
+  const input=await home();
+  fireEvent.click(screen.getByLabelText("试用样例"));
+  fireEvent.click(screen.getByText("项目周报"));
+  expect(invoke).toHaveBeenCalledWith("sample_attachments",expect.objectContaining({example:"C"}));
+  catalog=conflict?[{...builtin},{...personal,name:builtin.name}]:[{...builtin}];
+  await act(async()=>{fireEvent.focus(window);});
+  await act(async()=>finish());
+  expect((input as HTMLTextAreaElement).value).toBe(conflict?"":"整理项目周报");
+  expect(!!screen.queryByTestId("task-error")).toBe(conflict);
+  expect(create).not.toHaveBeenCalled();
 });

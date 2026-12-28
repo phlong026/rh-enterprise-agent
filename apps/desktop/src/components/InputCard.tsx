@@ -117,27 +117,42 @@ export function InputCard({draft:d,change,skills,port,pick,busy,catalogReady=tru
      const project=kind==="weekly"?"云栖庭院":"试用样例";
      if(d.preference_invalid)throw Error(preferenceMessage);
      if(d.preference&&d.preference.project!==project)throw Error("样例属于其他项目，请先手动选择技能或切换为自动匹配。");
-     const visible=visibleSkills(skills,project);
-     const candidates=visible.filter(s=>s.kind===kind);
      if(d.skill_id&&!current)throw Error(selection.error??"所选技能未生效，请重新选择。");
      const selected=d.skill_id&&current?.kind===kind?current:undefined;
      if(selected&&!inProject(selected,project))throw Error("所选技能限定了其他项目，请选择通用技能试用。");
-     const skill=selected??candidates.find(s=>s.source==="builtin")??candidates[0];
-     if(!skill)throw Error("当前身份没有可用的对应技能。");
-     if(!selected&&(visible.some(s=>s!==skill&&s.name===skill.name)||(skill.source!=="builtin"&&candidates.length>1))){
-       throw Error("有多个对应技能，请先在本地技能中选择来源和版本。");
-     }
+     const resolve=(catalog:TrialSkill[])=>{
+       const visible=visibleSkills(catalog,project);
+       const candidates=visible.filter(s=>s.kind===kind);
+       const skill=selected?candidates.find(s=>s.skill_id===selected.skill_id):
+          candidates.find(s=>s.source==="builtin")??candidates[0];
+       if(!skill)throw Error("当前身份没有可用的对应技能。");
+       if(!selected&&(visible.some(s=>s!==skill&&s.name===skill.name)||(skill.source!=="builtin"&&candidates.length>1))){
+         throw Error("有多个对应技能，请先在本地技能中选择来源和版本。");
+       }
+       return skill;
+     };
+     const skill=resolve(skills);
      const files=await api.sample(id);
      if(!root.current||latest.current.d!==d)return;
-     if(latest.current.skills!==skills){
-       error("技能列表已更新，请核对版本后重新选择样例。");setMenu(null);return;
-     }
      const draft=withSkill(blankDraft(),skill,selected?d.preference:undefined);
      draft.files=files;draft.title=titleFor(kind);draft.useModel=d.useModel;
      draft.options.project=project;
+     if(latest.current.skills!==skills){
+       // 聚焦会重读目录。核对样例的候选、版本与回执，不能仅比较数组地址。
+       const fresh=latest.current.skills;
+       const checked=selectSkill(fresh,draft).skill;
+       if(!checked||checked.source!==skill.source||checked.name!==skill.name||resolve(fresh)!==checked){
+         throw Error("技能变更");
+       }
+     }
      if(kind==="weekly")Object.assign(draft.options,{project:"云栖庭院",period:"2026 年第 52 周",previous_pct:60,planned_pct:79,next_week:"完成庭院铺装，复核装饰工程质量"});
      change(draft);setMenu(null);setParams(kind==="weekly");input.current?.focus();
-   }catch(e){if(root.current&&latest.current.d===d&&latest.current.skills===skills){error(String(e));setMenu(null);}}finally{setLoading(false);}
+   }catch(e){
+     if(root.current&&latest.current.d===d){
+       error(latest.current.skills!==skills?"技能列表已更新，请核对版本后重新选择样例。":String(e));
+       setMenu(null);
+     }
+   }finally{if(root.current)setLoading(false);}
  }
  const sorted=visibleSkills(skills,d.options.project);
  const scores=currentScores(sorted,match);

@@ -38,6 +38,11 @@ async function openHome(){
 }
 function change(input:HTMLElement,value:string){fireEvent.change(input,{target:{value}});}
 const submit=()=>fireEvent.click(screen.getByTestId("send-task"));
+async function openSamples(){
+  const menu=screen.getByRole("button",{name:"试用样例"}) as HTMLButtonElement;
+  await waitFor(()=>expect(menu.disabled).toBe(false));
+  fireEvent.click(menu);
+}
 describe("AC05A 工作台导航和真实历史",()=>{
   it("初次没有演示任务，切换搜索和项目保留草稿、滚动与选中项",async()=>{
     const input=await openHome();
@@ -105,7 +110,7 @@ describe("真实选择器和显式示例",()=>{
   });
   it("试用材料要先明确选择，再由用户确认提交",async()=>{
     await openHome();
-    fireEvent.click(screen.getByRole("button",{name:"试用样例"}));
+    await openSamples();
     fireEvent.click(screen.getByRole("button",{name:/收款对账/}));
     await screen.findByTestId("file-chip-file-2");
     expect(send).not.toHaveBeenCalled();submit();
@@ -151,7 +156,7 @@ describe("项目与试用样例",()=>{
    const original=vi.mocked(invoke).getMockImplementation()!;
    vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="sample_attachments"?result:original(cmd,args)) as typeof invoke);
    const input=await openHome();
-   fireEvent.click(screen.getByLabelText("试用样例"));
+   await openSamples();
    fireEvent.click(screen.getByText("收款对账"));
    await waitFor(()=>expect(calls("sample_attachments")).toHaveLength(1));
    change(input,"请保留我的修改");finish([pick]);
@@ -164,7 +169,7 @@ describe("项目与试用样例",()=>{
    vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="list_trial_skills"?
      [{...skill,source:"enterprise",skill_id:"s-recon"}]:original(cmd,args)) as typeof invoke);
    await openHome();
-   fireEvent.click(screen.getByLabelText("试用样例"));
+   await openSamples();
    fireEvent.click(screen.getByText("收款对账"));
    await screen.findByText(pick.name);
    submit();await waitFor(()=>expect(calls("trial_create")).toHaveLength(1));
