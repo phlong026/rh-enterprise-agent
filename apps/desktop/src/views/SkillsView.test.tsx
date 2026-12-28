@@ -1,8 +1,9 @@
 import { beforeEach, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import type { TrialSkill } from "../lib/skillRuntime";
 import SkillsView from "./SkillsView";
+import weeklyArchive from "../../../../samples/trial-skills/weekly-v2.zip?url&inline";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const call = vi.mocked(invoke);
@@ -222,4 +223,121 @@ it("已安装版本详情展示对账阈值和责任人核查，含历史步骤�
   expect(review.textContent).toContain("净差绝对值达到或超过 12.34 元");
   expect(review.textContent).toContain("重复单据待复核时跳过");
   expect(review.textContent).toContain("1.00 元");
+});
+
+it("我的技能按需展开五个随包样例，仅在手动确认、申请生效后才能选用", async () => {
+  const upload = { filename: "SKILL.md", payload: "QUJD" };
+  call.mockImplementation(async (cmd) => {
+    if (cmd === "sample_skill_package") return upload;
+    if (cmd === "inspect_trial_skill") return { item: personal, current_version: null, duplicate: false };
+    if (cmd === "install_trial_skill") return [personal];
+    if (cmd === "activate_trial_skill") return [{ ...personal, state: "active" }];
+    return [];
+  });
+  const onUse = vi.fn();
+  render(<SkillsView onUse={onUse} />);
+  expect(screen.queryByTestId("bundled-skills")).toBeNull();
+  personalTab();
+  const toggle = await screen.findByTestId("bundled-skills");
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByTestId("sample-skill-weekly")).toBeNull();
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  for (const kind of ["weekly", "recon", "minutes", "weekly-v2", "needs-adaptation"]) {
+    expect(screen.getByTestId("sample-skill-" + kind)).toBeTruthy();
+  }
+  expect(call.mock.calls.every(([cmd]) => cmd === "list_trial_skills")).toBe(true);
+  fireEvent.click(screen.getByTestId("sample-skill-weekly"));
+  const review = await screen.findByTestId("skill-review");
+  expect(call).toHaveBeenCalledWith("sample_skill_package", { kind: "weekly" });
+  expect(call).toHaveBeenCalledWith("inspect_trial_skill", upload);
+  expect(call.mock.calls.some(([cmd]) => cmd === "install_trial_skill")).toBe(false);
+  fireEvent.click(within(review).getByTestId("confirm-install"));
+  const activate = await screen.findByTestId("activate-personal-work");
+  expect(call).toHaveBeenCalledWith("install_trial_skill", { ...upload, digest: "d2" });
+  expect(call.mock.calls.some(([cmd]) => cmd === "activate_trial_skill")).toBe(false);
+  expect(screen.queryByTestId("use-personal-work")).toBeNull();
+  fireEvent.click(activate);
+  const use = await screen.findByTestId("use-personal-work");
+  expect(call).toHaveBeenCalledWith("activate_trial_skill", { skillId: personal.skill_id, digest: "d2", rollback: false });
+  expect(onUse).not.toHaveBeenCalled();
+  fireEvent.click(use);
+  expect(onUse).toHaveBeenCalledWith("personal-work");
+});
+
+it("升级 ZIP 要先比对版本，取消、重复及缺少依赖均不写入", async () => {
+  const newest = { ...personal, version: "2.0.0", digest: "v2" };
+  const zipped = { filename: "weekly-v2.zip", payload: "UEsDBA==" };
+  call.mockImplementation(async (cmd, args) => {
+    if (cmd === "sample_skill_package") {
+      const { kind } = args as { kind: string };
+      if (kind === "weekly-v2") return zipped;
+      return { filename: kind === "needs-adaptation" ? "needs-adaptation.zip" : "SKILL.md", payload: "YWJj" };
+    }
+    if (cmd === "inspect_trial_skill") {
+      const { filename } = args as { filename: string };
+      if (filename === "needs-adaptation.zip") throw "缺少依赖 example-unavailable-host，不自动下载";
+      return { item: filename === "SKILL.md" ? personal : newest,
+        current_version: "1.0.0", duplicate: filename === "SKILL.md" };
+    }
+    return [{ ...personal, state: "active" }];
+  });
+  render(<SkillsView />);
+  personalTab();
+  await screen.findByTestId("skill-personal-work");
+  const pick = (kind: string) => {
+    const toggle = screen.getByTestId("bundled-skills");
+    if (toggle.getAttribute("aria-expanded") === "false") fireEvent.click(toggle);
+    fireEvent.click(screen.getByTestId("sample-skill-" + kind));
+  };
+  pick("weekly-v2");
+  const update = await screen.findByTestId("skill-review");
+  expect(call).toHaveBeenCalledWith("inspect_trial_skill", zipped);
+  expect(update.textContent).toContain("v1.0.0 → v2.0.0");
+  fireEvent.click(within(update).getByRole("button", { name: "取消" }));
+  pick("weekly");
+  expect((await screen.findByTestId("skill-review")).textContent).toContain("未重复写入");
+  expect(screen.queryByTestId("confirm-install")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+  pick("needs-adaptation");
+  expect((await screen.findByRole("alert")).textContent).toContain("example-unavailable-host");
+  expect(screen.queryByTestId("skill-review")).toBeNull();
+  expect(call.mock.calls.some(([cmd]) => ["install_trial_skill", "activate_trial_skill"].includes(cmd))).toBe(false);
+});
+
+it("切到受管工作区后不保留本机试用入口或迟到的样例内容", async () => {
+  let finish!: (file: { filename: string; payload: string }) => void;
+  call.mockImplementation((cmd) => cmd === "sample_skill_package"
+    ? new Promise((resolve) => { finish = resolve; }) : Promise.resolve([]));
+  const { rerender } = render(<SkillsView />);
+  personalTab();
+  fireEvent.click(await screen.findByTestId("bundled-skills"));
+  fireEvent.click(screen.getByTestId("sample-skill-minutes"));
+  expect(call).toHaveBeenCalledWith("sample_skill_package", { kind: "minutes" });
+  rerender(<SkillsView managed />);
+  await act(async () => { finish({ filename: "SKILL.md", payload: "YWJj" }); });
+  expect(screen.queryByTestId("bundled-skills")).toBeNull();
+  personalTab();
+  await screen.findByText(/还没有个人技能。可从本地导入/);
+  expect(screen.queryByTestId("bundled-skills")).toBeNull();
+  expect(screen.queryByTestId("skill-review")).toBeNull();
+  expect(call.mock.calls.some(([cmd]) => cmd === "inspect_trial_skill")).toBe(false);
+});
+
+it("文件选择按原始字节传递 ZIP，不受 WebView 提供的 MIME 参数干扰", async () => {
+  const payload = weeklyArchive.slice(weeklyArchive.indexOf(",") + 1);
+  const bytes = Uint8Array.from(atob(payload), (char) => char.charCodeAt(0));
+  expect(Array.from(bytes.slice(0, 4))).toEqual([80, 75, 3, 4]);
+  call.mockImplementation(async (cmd) => cmd === "inspect_trial_skill"
+    ? { item: personal, current_version: null, duplicate: false } : []);
+  render(<SkillsView />);
+  const picker = screen.getByTestId("skill-file");
+  for (const type of ["application/x-zip-compressed", "", 'application/zip;name="a,b"']) {
+    const file = new File([bytes], "项目资料.ZIP", { type });
+    fireEvent.change(picker, { target: { files: [file] } });
+    const review = await screen.findByTestId("skill-review");
+    const calls = call.mock.calls.filter(([cmd]) => cmd === "inspect_trial_skill");
+    expect(calls[calls.length - 1][1]).toEqual({ filename: file.name, payload });
+    fireEvent.click(within(review).getByRole("button", { name: "取消" }));
+  }
 });

@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import {
   activateTrialSkill, disableTrialSkill, inspectTrialSkill, installTrialSkill,
-  listTrialSkills, pinTrialSkill, readSkillFile, syncEnterpriseSkills,
-  type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
+  listTrialSkills, pinTrialSkill, readSkillFile, sampleSkillPackage, syncEnterpriseSkills,
+  type SampleSkillKind, type SkillKind, type SkillUpload, type TrialSkill, type TrialSkillState, type WorkflowStep,
 } from "../lib/skillRuntime";
 import "./SkillsView.css";
 
@@ -25,6 +25,14 @@ const stateNames: Record<TrialSkillState, string> = {
   pending_activation: "待生效", quarantined: "已隔离",
 };
 const actions = { weekly: "生成项目周报", recon: "核对流水与台账", minutes: "整理会议纪要" };
+
+const examples: { kind: SampleSkillKind; label: string; detail: string }[] = [
+  { kind: "weekly", label: "项目周报", detail: "核对进度和现场照片，生成六页周报" },
+  { kind: "recon", label: "收款复核", detail: "核对流水与台账，净差达到 50 元时提醒" },
+  { kind: "minutes", label: "例会纪要", detail: "整理行动项，标出缺少责任人的事项" },
+  { kind: "weekly-v2", label: "周报升级包", detail: "先启用第一版，再比较第 5 页和进度阈值" },
+  { kind: "needs-adaptation", label: "缺少依赖示例", detail: "演示预检拒绝，不能安装" },
+];
 
 function Glyph({ icon }: { icon: SkillKind | "pin" | "search" | "add" }) {
   const content = {
@@ -162,7 +170,13 @@ function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
   </li>;
 }
 
-export default function SkillsView({ onUse, onChange, managed = false }: Props) {
+export default function SkillsView(props: Props) {
+  // 切换工作区时清除所选文件、样例和待确认的操作。
+  return <SkillCatalog key={props.managed ? "managed" : "local"} {...props} />;
+}
+
+function SkillCatalog({ onUse, onChange, managed = false }: Props) {
+  const [showExamples, setShowExamples] = useState(false);
   const [tab, setTab] = useState<"enterprise" | "personal">("enterprise");
   const [query, setQuery] = useState("");
   const [rows, setRows] = useState<TrialSkill[]>([]);
@@ -219,11 +233,15 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
     });
   }
 
-  function select(file: File) {
+  function select(read: () => Promise<SkillUpload>) {
     void perform(async () => {
+      const request = generation.current;
       setReview(null);
-      const upload = await readSkillFile(file);
+      const upload = await read();
+      if (request !== generation.current) return;
       const { item, current_version, duplicate } = await inspectTrialSkill(upload);
+      if (request !== generation.current) return;
+      setShowExamples(false);
       const current = rows.find((r) => r.skill_id === item.skill_id && r.version === current_version);
       setReview({ item, upload, current, duplicate });
     });
@@ -284,7 +302,7 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
         onChange={(e) => {
           const file = e.currentTarget.files?.[0];
           e.currentTarget.value = "";
-          if (file) select(file);
+          if (file) select(() => readSkillFile(file));
         }} />
       <button className="skill-primary" disabled={busy} onClick={() => input.current?.click()}>
         <Glyph icon="add" />从本地导入
@@ -293,12 +311,34 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
     <div className="skill-tabs">
       {(["enterprise", "personal"] as const).map((id) => <button key={id}
         data-testid={"tab-" + id} aria-pressed={tab === id} disabled={busy}
-        onClick={() => { setTab(id); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
+        onClick={() => { setTab(id); setShowExamples(false); setReview(null); setError(""); setNotice(""); setRefresh((n) => n + 1); }}>
         {id === "enterprise" ? "企业技能" : "我的技能"}
       </button>)}
       {managed && tab === "enterprise" && <button className="skill-sync" disabled={busy}
         onClick={() => mutate(syncEnterpriseSkills, "已核对企业目录。新版本需申请生效。")}>同步企业技能</button>}
     </div>
+    {!managed && tab === "personal" && <section className="skill-samples">
+      <button type="button" data-testid="bundled-skills" className="skill-samples-toggle"
+        disabled={busy} aria-expanded={showExamples} aria-controls="skill-examples"
+        onClick={() => setShowExamples((open) => !open)}>
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor"
+          strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="m6 3 5 5-5 5" /></svg>
+        试用随包技能
+      </button>
+      <div id="skill-examples" hidden={!showExamples}>
+        {showExamples && <>
+          <p>选择样例先查看执行步骤。确认安装并申请生效后，才能在任务中选用。</p>
+          <ul>
+            {examples.map(({ kind, label, detail }) => <li key={kind}>
+              <button type="button" disabled={busy} data-testid={"sample-skill-" + kind}
+                onClick={() => select(() => sampleSkillPackage(kind))}>
+                <strong>{label}</strong><span>{detail}</span>
+              </button>
+            </li>)}
+          </ul>
+        </>}
+      </div>
+    </section>}
     {error && <div role="alert" data-testid="skills-error" className="skill-warning">
       {error} <button disabled={busy} onClick={() => { setError(""); setRefresh((n) => n + 1); }}>刷新目录</button>
     </div>}
@@ -310,7 +350,8 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
       <p>只运行列出的本机动作和获准步骤，不执行脚本或访问外网。</p>
       <div className="skill-review-actions">
         <button disabled={busy} onClick={() => setReview(null)}>{review.duplicate ? "关闭" : "取消"}</button>
-        {!review.duplicate && <button className="skill-primary" disabled={busy} onClick={() => confirm(review)}>
+        {!review.duplicate && <button className="skill-primary" data-testid={review.upload ? "confirm-install" : "confirm-version"}
+          disabled={busy} onClick={() => confirm(review)}>
           {review.upload ? "确认安装" : review.rollback ? "确认回退" : "确认生效"}
         </button>}
       </div>
@@ -318,9 +359,11 @@ export default function SkillsView({ onUse, onChange, managed = false }: Props) 
     <ul data-testid="skill-list" className="skill-grid">
       {visible.map((versions) => <SkillCard key={versions[0].skill_id} versions={versions} busy={busy}
         onUse={onUse} onReview={setReview} mutate={mutate} />)}
-      {!visible.length && !error && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
+      {!visible.length && !error && !review && !showExamples && <li className="skill-empty">{loading ? "正在读取本机目录…" : needle
         ? "当前分组没有匹配的技能" : tab === "personal"
-          ? "还没有个人技能。可从本地导入 ZIP 或独立的 SKILL.md。" : "当前没有可见技能，可从本地导入。"}</li>}
+          ? managed ? "还没有个人技能。可从本地导入 ZIP 或独立的 SKILL.md。"
+            : "还没有个人技能。可试用随包技能，也可从本地导入 ZIP 或独立的 SKILL.md。"
+          : "当前没有可见技能，可从本地导入。"}</li>}
     </ul>
     {tab === "personal" && <section className="skill-inventory">
       <input type="file" hidden multiple ref={inventoryInput} accept=".md,.zip" data-testid="skill-inventory-files"

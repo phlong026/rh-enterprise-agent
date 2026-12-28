@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type SkillKind = "weekly" | "recon" | "minutes";
+export type SampleSkillKind = SkillKind | "weekly-v2" | "needs-adaptation";
 export type TrialSkillSource = "builtin" | "enterprise" | "personal";
 export type TrialSkillState = "installed" | "pending_activation" | "active" | "standby" | "disabled" | "quarantined";
 
@@ -68,14 +69,19 @@ export function readSkillFile(file: File): Promise<SkillUpload> {
     reader.onabort = failed;
     reader.onload = () => {
       const raw = reader.result;
-      if (typeof raw !== "string" || !raw.includes(",")) return failed();
-      resolve({ filename: file.name, payload: raw.slice(raw.indexOf(",") + 1) });
+      if (typeof raw !== "string") return failed();
+      // MIME 参数可包含逗号。只取最后一个分隔符后的 Base64，长度必须对应原始字节数。
+      const split = raw.lastIndexOf(",");
+      if (split < 0 || !raw.slice(0, split).toLowerCase().endsWith(";base64")
+        || raw.length - split - 1 !== 4 * Math.ceil(file.size / 3)) return failed();
+      resolve({ filename: file.name, payload: raw.slice(split + 1) });
     };
     reader.readAsDataURL(file);
   });
 }
 
 export const listTrialSkills = () => invoke<TrialSkill[]>("list_trial_skills");
+export const sampleSkillPackage = (kind: SampleSkillKind) => invoke<SkillUpload>("sample_skill_package", { kind });
 export const inspectTrialSkill = (file: SkillUpload) => invoke<SkillInspection>("inspect_trial_skill", { ...file });
 export const installTrialSkill = (file: SkillUpload, digest: string) =>
   invoke<TrialSkill[]>("install_trial_skill", { ...file, digest });
