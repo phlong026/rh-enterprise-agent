@@ -11,11 +11,15 @@ export const phases:Record<Phase,string>={preparing:"处理中",awaiting:"待补
 export type Header={id:string;title:string;project:string;status:Phase;skill_name:string;files:FileInfo[];generation:number;revision:number;created_at:number;updated_at:number};
 export type Publication={request_id:string;receipt_id:string;target:string;sha256:string;at:number;revision:number;inputs:string[];skill_digest:string};
 export type Review={request_id:string;route:"enterprise"|"local";model:string;status:"settled"|"pending"|"needs_review"|"failed"|"cancelled";fields:Record<string,number>;output:string;error:string;tokens:number|null;cost_cents:number|null;revision:number};
+export type WorkflowBatch={
+  digest:string;started:number;actions:string[];completed:{label:string;receipt:string}[];
+  rejected:string;checklist:string[];confirmed:boolean;
+};
 export type Job={
   head:Header;skill:Pick<TrialSkill,"skill_id"|"name"|"kind"|"version"|"digest"|"title"|"note"|"activation_id">|null;
   options:OfficeOptions;preview:unknown;sha256:string;extension:string;warnings:string[];can_finalize:boolean;
   error:string;steps:{at:number;revision:number;label:string}[];receipt:Publication|null;inference:Review|null;
-  approved_fields:Record<string,number>|null;
+  approved_fields:Record<string,number>|null;batch?:WorkflowBatch|null;
 };
 export type Ticket={id:string;task_id:string;generation:number;revision:number;sha256:string;target:string;bytes:number;expires_at:number};
 export type Draft={title:string;skill_id:string;files:Attachment[];options:OfficeOptions;useModel:boolean};
@@ -55,7 +59,7 @@ export function trial(scope:string) {
     create:(id:string,d:Draft,port:number|null)=>call<Job>("trial_create",{request:{id,title:d.title.trim(),skill_id:d.skill_id,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
     revise:(h:Header,d:Draft,port:number|null)=>call<Job>("trial_revise",{request:{id:h.id,generation:h.generation,skill_id:d.skill_id,files:d.files.map(f=>f.id),options:d.options,model_port:d.useModel?port:null}}),
     photos:(j:Job)=>call<string[]>("trial_photos",{id:j.head.id,revision:j.head.revision,sha:j.sha256}),
-    action:(h:Header,action:"check_output"|"reveal"|"cancel"|"check_model")=>call<Job>("trial_action",{id:h.id,generation:h.generation,action}),
+    action:(h:Header,action:"check_output"|"reveal"|"cancel"|"check_model"|"acknowledge")=>call<Job>("trial_action",{id:h.id,generation:h.generation,action}),
     review:(j:Job,port:number|null)=>call<Job>("trial_model",{id:j.head.id,generation:j.head.generation,sha:j.sha256,port}),
     prepare:(j:Job,internal:boolean)=>call<Ticket|null>("trial_prepare",{id:j.head.id,generation:j.head.generation,sha:j.sha256,internal}),
     confirm:(ticket:string)=>call<Job>("trial_confirm",{ticket}),
