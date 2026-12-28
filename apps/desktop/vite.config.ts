@@ -30,8 +30,9 @@ export default defineConfig(() => ({
     },
   },
 
-  // Vitest：前端组件测试运行在 jsdom
+  // Vitest：前端组件测试运行在 jsdom；globals 开启后 TestingLibrary 自动 cleanup
   test: {
     environment: "jsdom",
+    globals: true,
   },
 }));

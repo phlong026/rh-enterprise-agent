@@ -163,6 +163,11 @@ fn fnv1a(data: &[u8]) -> u64 {
     h
 }
 
+/// 对外暴露的稳定 64 位摘要（FNV-1a）：模块内请求号与其他模块的临时标识共用。
+pub fn stable_digest64(data: &[u8]) -> u64 {
+    fnv1a(data)
+}
+
 /// 加载请求：从快照 lastSeq 补齐事件（PDF 模块 A：任务详情按 taskId 订阅，从快照 lastSeq 开始）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LoadRequest {
