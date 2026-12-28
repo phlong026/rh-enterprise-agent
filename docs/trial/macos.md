@@ -35,7 +35,8 @@ python3 -I -B scripts/macos/package_trial.py build \
 [封装脚本](../../scripts/macos/package_trial.py)复用[安装包校验器](../../scripts/check-installed/check_installed.py)的文件白名单和运行时清单，并校验程序标识、主程序和内置 Node 架构、可执行权限及严格签名。脚本只适用于这个项目的临时签名版。正式分发另需遵循 [Apple 的打包说明](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)。
 
 - 输出目录包含 `Ronghe-Trial-macos-arm64.dmg`、同名的 `.dmg.sha256` 和 `.dmg.json`。JSON 记录镜像哈希、应用版本、架构、签名类型和每个随包文件的 SHA-256。临时签名和相邻的校验文件只用于完整性核对。
-- 试装目录必须为**全新路径**。脚本拒绝覆盖现有包、摘要、报告和试装目录，拒绝将副本写入 Applications 或现有应用包内。如果中途失败，请检查错误并另选新的试装路径。
+- 试装目录必须为**全新路径**，请与镜像目录并列放置。构建和独立复验均拒绝同一目录、任一方向的嵌套路径及指向上述位置的链接。脚本保留已有包、摘要、报告和试装目录，拒绝将副本写入 Applications 或现有应用包内。
+- 输出镜像、摘要和报告时，若某一步创建硬链接失败，脚本尝试撤回本次已经创建且文件身份、大小和修改时间仍一致的链接。其他资料、替换过的文件与试装副本均保留。若回滚报错或进程被强行终止，请检查输出目录，勿分发不完整的包。重试时另选新的试装路径。
 - 每次复验都会运行 `hdiutil verify`，在专用目录只读挂载，检查说明和安装链接，再用 `ditto` 复制。脚本不打开 Finder 窗口，不启动应用，不强制卸载磁盘。它只卸载本次专用挂载，随后重新核验副本。
 
 同一终端中可重新试装。请保留 DMG 原名和相邻的 `.sha256`，先人工核对可信摘要。最后一条命令单独验证[禁网运行与重启](offline-test.md)。

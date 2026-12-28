@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import unicodedata
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "check-installed"))
 from check_installed import Failure, assets, digest, plain, read_object, require, snapshot
@@ -50,6 +51,13 @@ def destination(path):
 def unused(path):
     if os.path.lexists(path):
         raise FileExistsError("保留现有文件或目录，请另选位置 " + str(path))
+
+
+def separate(output, install):
+    # Compare resolved paths even when one side does not exist on a case-insensitive Mac.
+    out, dest = (Path(unicodedata.normalize("NFD", str(p)).casefold()) for p in (output, install))
+    require(not out.is_relative_to(dest) and not dest.is_relative_to(out),
+            "试装目录和镜像目录不得相同或互相包含")
 
 
 def only_assets(app, names):
@@ -109,6 +117,7 @@ def verify(image, install, expected=None):
     install = destination(install)
     plain(image)
     image = image.resolve()
+    separate(image.parent, install)
     checksum = image.with_name(image.name + ".sha256")
     plain(checksum)
     sha = digest(image)
@@ -133,6 +142,31 @@ def verify(image, install, expected=None):
             "detached": True, "installed_copy_verified": True}
 
 
+def publish(work, output, names):
+    created = []
+    try:
+        for name in names:
+            source, target = work / name, output / name
+            original = source.lstat()
+            os.link(source, target)
+            created.append((target, original))
+    except BaseException:
+        failed = []
+        for target, original in reversed(created):
+            try:
+                current = target.lstat()
+                if (os.path.samestat(original, current) and original.st_size == current.st_size
+                        and original.st_mtime_ns == current.st_mtime_ns):
+                    target.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                failed.append(target.name)
+        if failed:
+            raise Failure("交付中断，以下文件未能回滚，请手动核对 " + "、".join(failed))
+        raise
+
+
 def build(app, output, install):
     output = destination(output)
     names = (DMG, DMG + ".sha256", DMG + ".json")
@@ -140,7 +174,7 @@ def build(app, output, install):
         unused(output / name)
     unused(install)
     install = destination(install)
-    require(output != install and install not in output.parents, "试装目录须独立于输出文件")
+    separate(output, install)
     expected = inspect_app(app)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".rh-build-", dir=output) as work:
@@ -156,9 +190,7 @@ def build(app, output, install):
         result = verify(image, install, expected)
         (Path(work) / names[2]).write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n",
                                             encoding="utf-8")
-        # Publish after verification only. A same-volume hard link cannot replace another file.
-        for name in names:
-            os.link(Path(work) / name, output / name)
+        publish(Path(work), output, names)
     return result
 
 
