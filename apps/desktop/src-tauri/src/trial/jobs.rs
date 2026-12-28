@@ -1,0 +1,1298 @@
+//! 主任务投影、只读历史、文件授权与发布。只有校验完实际输出后才进入完成状态。
+use super::{
+    files::{self, FileInfo, Source},
+    model, now,
+    runtime::Runtime,
+    session,
+};
+use crate::{
+    crypto::{random_token, sha256_hex},
+    office::{self, OfficeOptions},
+    skill_runtime::{self, ResolvedSkill},
+    store::Store,
+};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+};
+#[cfg(test)]
+mod tests;
+
+const STALE: &str = "任务版本已更新，请重新打开后核对";
+const INVALID: &str = "任务未找到或记录不完整";
+const DB: &str = "任务库暂时无法保存，请检查磁盘空间并重新打开任务";
+const LOCKED: &str = "操作仍有待核对的结果，请先查询原请求";
+const UNSAFE: &str = "当前草稿尚不满足另存条件";
+const LIMIT: usize = 200;
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct NewJob {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) skill_id: String,
+    pub(super) files: Vec<String>,
+    pub(super) options: OfficeOptions,
+    pub(super) model_port: Option<u16>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Header {
+    pub id: String,
+    pub title: String,
+    pub project: String,
+    pub status: String,
+    pub skill_name: String,
+    pub files: Vec<FileInfo>,
+    pub generation: u64,
+    pub revision: u32,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Step {
+    at: u64,
+    revision: u32,
+    label: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Publication {
+    pub request_id: String,
+    pub target: String,
+    pub sha256: String,
+    pub revision: u32,
+    pub receipt_id: String,
+    pub inputs: Vec<String>,
+    pub skill_digest: String,
+    pub at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Inference {
+    pub request_id: String,
+    pub route: String,
+    pub status: String,
+    pub fields: Value,
+    pub output: String,
+    pub error: String,
+    pub tokens: Option<u64>,
+    pub cost_cents: Option<i64>,
+    pub revision: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct Job {
+    pub head: Header,
+    pub skill: Option<ResolvedSkill>,
+    pub options: OfficeOptions,
+    pub preview: Value,
+    pub sha256: String,
+    pub extension: String,
+    pub warnings: Vec<String>,
+    pub can_finalize: bool,
+    pub error: String,
+    pub steps: Vec<Step>,
+    pub receipt: Option<Publication>,
+    pub inference: Option<Inference>,
+    pub approved_fields: Option<Value>,
+}
+#[derive(Serialize, Deserialize, Clone)]
+struct Record {
+    job: Job,
+    sources: Vec<Source>,
+    request_hash: String,
+}
+impl Record {
+    fn check(&self, generation: u64) -> Result<(), String> {
+        if self.job.head.generation != generation {
+            return Err(STALE.into());
+        }
+        Ok(())
+    }
+    fn locked(&self) -> bool {
+        self.job.head.status == "publishing"
+            || self
+                .job
+                .inference
+                .as_ref()
+                .is_some_and(|i| matches!(i.status.as_str(), "pending" | "needs_review"))
+    }
+    fn step(&mut self, label: impl Into<String>) {
+        self.job.steps.push(Step {
+            at: now(),
+            revision: self.job.head.revision,
+            label: label.into(),
+        });
+    }
+}
+
+fn open(root: &Path) -> Result<Store, String> {
+    Store::open(&root.join("db"), "local", "default").map_err(|_| DB.to_string())
+}
+fn encoded(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value).map_err(|_| "任务记录无法编码".into())
+}
+fn find(store: &Store, id: &str) -> Result<Option<Record>, String> {
+    let data = store
+        .conn
+        .query_row("SELECT data FROM office_jobs WHERE task_id=?1", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()
+        .map_err(|_| DB)?;
+    data.map(|s| serde_json::from_str(&s).map_err(|_| INVALID.into()))
+        .transpose()
+}
+fn load(store: &Store, id: &str) -> Result<Record, String> {
+    find(store, id)?.ok_or_else(|| INVALID.to_owned())
+}
+fn list(store: &Store) -> Result<Vec<Header>, String> {
+    let mut stmt=store.conn.prepare("SELECT j.summary FROM office_jobs j JOIN tasks t ON t.task_id=j.task_id ORDER BY t.updated_at DESC, t.rowid DESC").map_err(|_|DB)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| DB)?;
+    rows.map(|r| serde_json::from_str(&r.map_err(|_| DB)?).map_err(|_| INVALID.into()))
+        .collect()
+}
+
+fn artifact(store: &Store, job: &Job) -> Result<Vec<u8>, String> {
+    let bytes = store
+        .conn
+        .query_row(
+            "SELECT payload FROM office_drafts WHERE task_id=?1 AND revision=?2 AND sha256=?3",
+            params![&job.head.id, job.head.revision, &job.sha256],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .map_err(|_| INVALID)?;
+    if sha256_hex(&bytes) != job.sha256 {
+        return Err("草稿内容已变化，请重新生成并核对".into());
+    }
+    Ok(bytes)
+}
+
+/// 版本号比较、事件和不可变草稿共同提交。旧页面或迟到的模型回复不能覆盖当前记录。
+fn persist(
+    store: &Store,
+    record: &mut Record,
+    status: &str,
+    event: &str,
+    description: &str,
+    bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let prior = record.job.head.generation;
+    record.job.head.generation += 1;
+    record.job.head.status = status.to_owned();
+    record.job.head.updated_at = now();
+    record.step(description);
+    let h = &record.job.head;
+    let tx = store.conn.unchecked_transaction().map_err(|_| DB)?;
+    if prior == 0 {
+        if tx.execute("INSERT OR IGNORE INTO tasks(task_id,tenant,subject,title,status,created_at,updated_at) VALUES(?1,'local','default',?2,?3,?4,?5)",
+            params![h.id,h.title,status,h.created_at,h.updated_at]).map_err(|_|DB)?!=1 {return Err(STALE.into());}
+        tx.execute(
+            "INSERT INTO office_jobs VALUES(?1,?2,?3,?4)",
+            params![h.id, h.generation, encoded(h)?, encoded(record)?],
+        )
+        .map_err(|_| DB)?;
+    } else {
+        let changed=tx.execute("UPDATE office_jobs SET generation=?2,summary=?3,data=?4 WHERE task_id=?1 AND generation=?5",
+            params![h.id,h.generation,encoded(h)?,encoded(record)?,prior]).map_err(|_|DB)?;
+        if changed != 1 {
+            return Err(STALE.into());
+        }
+        tx.execute(
+            "UPDATE tasks SET status=?2,updated_at=?3 WHERE task_id=?1",
+            params![h.id, status, h.updated_at],
+        )
+        .map_err(|_| DB)?;
+    }
+    if let Some(bytes) = bytes {
+        tx.execute(
+            "INSERT INTO office_drafts VALUES(?1,?2,?3,?4)",
+            params![h.id, h.revision, record.job.sha256, bytes],
+        )
+        .map_err(|_| DB)?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2)",
+            params![
+                format!("draft.{}.{}", h.id, h.revision),
+                encoded(&record.job)?
+            ],
+        )
+        .map_err(|_| DB)?;
+    }
+    if let Some(p) = &record.job.receipt {
+        if event == "publish.intent" {
+            tx.execute("INSERT INTO recovery_intents(request_id,tenant,subject,task_id,action,payload_digest,target_path,status,created_at,updated_at) VALUES(?1,'local','default',?2,'publish',?3,?4,'pending',?5,?5)",
+                params![p.request_id,h.id,p.sha256,p.target,h.updated_at]).map_err(|_|DB)?;
+        } else if event == "publish.done" {
+            let count=tx.execute("UPDATE recovery_intents SET status='confirmed',receipt_id=?1,updated_at=?2 WHERE request_id=?3 AND task_id=?4 AND payload_digest=?5 AND target_path=?6 AND status='pending'",
+                params![p.receipt_id,h.updated_at,p.request_id,h.id,p.sha256,p.target]).map_err(|_|DB)?;
+            if count != 1 {
+                return Err(INVALID.into());
+            }
+        }
+    }
+    let fact = json!({"label":description,"sha256":record.job.sha256,
+        "skill":record.job.skill.as_ref().map(|s|&s.digest),
+        "inference":record.job.inference.as_ref().map(|i|(&i.request_id,&i.status,i.cost_cents)),
+        "publication":record.job.receipt.as_ref().map(|p|(&p.request_id,&p.receipt_id))});
+    tx.execute(
+        "INSERT INTO events VALUES(?1,?2,?3,1,?4,?5,?6)",
+        params![
+            h.id,
+            h.generation,
+            event,
+            h.revision,
+            fact.to_string(),
+            h.updated_at
+        ],
+    )
+    .map_err(|_| DB)?;
+    tx.commit().map_err(|_| DB.to_owned())
+}
+
+fn snapshot(store: &Store, id: &str, revision: u32) -> Result<Job, String> {
+    let raw = store
+        .get_meta(&format!("draft.{id}.{revision}"))
+        .map_err(|_| DB)?
+        .ok_or(INVALID)?;
+    let mut job: Job = serde_json::from_str(&raw).map_err(|_| INVALID)?;
+    if job.head.id != id || job.head.revision != revision {
+        return Err(INVALID.into());
+    }
+    artifact(store, &job)?;
+    job.can_finalize = false;
+    Ok(job)
+}
+
+fn check_options(opts: &OfficeOptions) -> Result<(), String> {
+    if encoded(opts)?.len() > 8192
+        || opts.project.chars().count() > 80
+        || opts.title.chars().count() > 120
+        || opts.project.chars().any(char::is_control)
+        || opts.page_titles.len() > 6
+        || opts.page_notes.len() > 6
+    {
+        return Err("请缩短项目名称、标题或补充文字".into());
+    }
+    Ok(())
+}
+
+fn create(root: &Path, rt: &Runtime, request: NewJob, sources: Vec<Source>) -> Result<Job, String> {
+    if request.id.len() < 12
+        || request.id.len() > 104
+        || !request
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || request.title.trim().is_empty()
+        || request.title.chars().count() > 2000
+        || request.skill_id.len() > 160
+    {
+        return Err("请填写任务要求，最多 2000 字".into());
+    }
+    check_options(&request.options)?;
+    let scope = session::scope(root)?;
+    let store = open(root)?;
+    let request_hash = sha256_hex(encoded(&request)?.as_bytes());
+    if let Some(record) = find(&store, &request.id)? {
+        return if record.request_hash == request_hash {
+            Ok(record.job)
+        } else {
+            Err("同一请求已绑定其他材料或任务".into())
+        };
+    }
+    let mut job = Job::default();
+    job.head.id = request.id;
+    job.head.title = request.title.trim().to_owned();
+    job.head.created_at = now();
+    if !request.skill_id.is_empty() {
+        job.skill = Some(skill_runtime::resolve(root, &request.skill_id)?);
+    }
+    let mut record = Record {
+        job,
+        sources,
+        request_hash,
+    };
+    run(
+        root,
+        &scope,
+        rt,
+        &store,
+        &mut record,
+        request.options,
+        request.model_port,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn revise(
+    root: &Path,
+    rt: &Runtime,
+    id: &str,
+    generation: u64,
+    skill_id: &str,
+    options: OfficeOptions,
+    inputs: Option<Vec<Source>>,
+    port: Option<u16>,
+) -> Result<Job, String> {
+    check_options(&options)?;
+    let scope = session::scope(root)?;
+    let store = open(root)?;
+    let mut record = load(&store, id)?;
+    record.check(generation)?;
+    if record.locked() {
+        return Err(LOCKED.into());
+    }
+    if matches!(
+        record.job.head.status.as_str(),
+        "cancelled" | "done" | "publishing"
+    ) {
+        return Err("该任务已结束，请新建任务".into());
+    }
+    if record.job.head.revision >= LIMIT as u32 {
+        return Err("草稿版本已达上限，请新建任务".into());
+    }
+    if !skill_id.is_empty() {
+        record.job.skill = Some(skill_runtime::resolve(root, skill_id)?);
+    }
+    if let Some(sources) = inputs {
+        record.sources = sources;
+    }
+    run(root, &scope, rt, &store, &mut record, options, port)
+}
+
+fn current(store: &Store, root: &Path, scope: &str, id: &str, generation: u64) -> bool {
+    session::scope(root).ok().as_deref() == Some(scope)
+        && store
+            .conn
+            .query_row(
+                "SELECT generation FROM office_jobs WHERE task_id=?1",
+                [id],
+                |r| r.get::<_, u64>(0),
+            )
+            .ok()
+            == Some(generation)
+}
+
+fn run(
+    root: &Path,
+    scope: &str,
+    rt: &Runtime,
+    store: &Store,
+    r: &mut Record,
+    options: OfficeOptions,
+    port: Option<u16>,
+) -> Result<Job, String> {
+    let job = &mut r.job;
+    job.head.files = r.sources.iter().map(|f| f.info.clone()).collect();
+    job.head.project = options.project.trim().into();
+    job.head.skill_name = job
+        .skill
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    job.options = options;
+    job.preview = Value::Null;
+    job.extension.clear();
+    job.sha256.clear();
+    job.can_finalize = false;
+    job.warnings.clear();
+    job.error.clear();
+    job.approved_fields = None;
+    job.inference = None;
+    if r.sources.is_empty() || (job.skill.is_none() && port.is_none()) {
+        persist(
+            store,
+            r,
+            "awaiting",
+            "task.created",
+            "任务已保存，等待选择技能和所需材料",
+            None,
+        )?;
+        return Ok(r.job.clone());
+    }
+    session::with_current(root, scope, || {
+        persist(
+            store,
+            r,
+            "preparing",
+            "draft.started",
+            "已记录本次输入与参数，开始生成只读草稿",
+            None,
+        )
+    })?;
+    let id = r.job.head.id.clone();
+    let expected_generation = r.job.head.generation;
+    let cancelled = || !current(store, root, scope, &id, expected_generation);
+    let result = (|| {
+        let mut expected = String::new();
+        if let Some(port) = port {
+            if super::is_managed(root) {
+                return Err("受管任务请手动选择获准技能，生成后可使用企业模型复核".to_owned());
+            }
+            let formats = r
+                .sources
+                .iter()
+                .map(|s| {
+                    s.path
+                        .extension()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                })
+                .collect::<Vec<_>>();
+            let (kind, response) = model::plan(port, &formats, cancelled)?;
+            expected = rt.plan(root, &kind, &formats)?;
+            if let Some(skill) = &r.job.skill {
+                if skill.kind != kind {
+                    return Err("模型建议与指定技能冲突。请核对文件后使用指定技能".into());
+                }
+            } else {
+                r.job.skill = Some(skill_runtime::resolve(root, &format!("builtin-{kind}"))?);
+            }
+            r.step(format!(
+                "本机模型按文件类型规划，已校验提案（{}）",
+                response
+                    .tokens
+                    .map(|n| format!("{n} tokens"))
+                    .unwrap_or_else(|| "用量未返回".into())
+            ));
+        }
+        let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
+        session::check_tool(root, "validate_office_result")?;
+        r.job.head.skill_name = skill.name.clone();
+        r.step(format!(
+            "已载入 {} v{}，核对技能包及生效回执",
+            skill.name, skill.version
+        ));
+        let mut options = r.job.options.clone();
+        if !skill.title.is_empty() {
+            match skill.kind.as_str() {
+                "minutes" if options.title.trim().is_empty() => options.title = skill.title.clone(),
+                "weekly"
+                    if options
+                        .page_titles
+                        .first()
+                        .is_none_or(|s| s.trim().is_empty()) =>
+                {
+                    options.page_titles.resize(6, String::new());
+                    options.page_titles[0] = skill.title.clone();
+                }
+                _ => {}
+            }
+        }
+        if skill.kind == "weekly"
+            && !skill.note.is_empty()
+            && options
+                .page_notes
+                .first()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            options.page_notes.resize(6, String::new());
+            options.page_notes[0] = skill.note.clone();
+        }
+        r.job.options = options;
+        if cancelled() {
+            return Err(STALE.into());
+        }
+        let bytes = r
+            .sources
+            .iter()
+            .map(|s| Ok((s.info.name.clone(), s.read()?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        r.step(format!("已核对 {} 份原件的内容摘要", bytes.len()));
+        let draft = office::build(&skill.kind, &bytes, &r.job.options)?;
+        if !expected.is_empty() && draft.extension != expected {
+            return Err(UNSAFE.into());
+        }
+        if cancelled() {
+            return Err(STALE.into());
+        }
+        let verified = rt.verify(root, &skill.kind, &draft)?;
+        if draft.can_finalize && !verified {
+            return Err(UNSAFE.into());
+        }
+        skill_runtime::resolve_pinned(root, &skill)?;
+        if verified {
+            r.step("独立办公进程已复核数值或行动编号");
+        }
+        if !skill.note.is_empty() {
+            r.job.warnings.push(format!("技能提醒 · {}", skill.note));
+        }
+        r.job.warnings.extend(draft.warnings);
+        r.job.approved_fields = model::summary(&skill.kind, &draft.preview).ok();
+        r.job.preview = draft.preview;
+        r.job.extension = draft.extension;
+        r.job.sha256 = sha256_hex(&draft.bytes);
+        r.job.can_finalize = draft.can_finalize && verified;
+        r.job.head.revision += 1;
+        Ok(draft.bytes)
+    })();
+    session::with_current(root, scope, || {
+        match result {
+            Ok(bytes) => {
+                let step = if r.job.can_finalize {
+                    "草稿已生成，等待人工核对"
+                } else {
+                    "已生成预览，需要补充或复核材料"
+                };
+                persist(store, r, "review", "draft.ready", step, Some(&bytes))?;
+            }
+            Err(message) => {
+                r.job.error = message;
+                persist(
+                    store,
+                    r,
+                    "failed",
+                    "draft.failed",
+                    "生成中止，未写入成果文件",
+                    None,
+                )?;
+            }
+        }
+        Ok(r.job.clone())
+    })
+}
+
+fn cancel(root: &Path, id: &str, generation: u64) -> Result<Job, String> {
+    let store = open(root)?;
+    let mut record = load(&store, id)?;
+    record.check(generation)?;
+    if record.locked() {
+        return Err(LOCKED.into());
+    }
+    if matches!(record.job.head.status.as_str(), "done" | "cancelled") {
+        return Err("该任务已结束".into());
+    }
+    record.job.can_finalize = false;
+    persist(
+        &store,
+        &mut record,
+        "cancelled",
+        "task.cancelled",
+        "已取消，保留只读历史",
+        None,
+    )?;
+    Ok(record.job)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Ticket {
+    pub id: String,
+    pub task_id: String,
+    pub revision: u32,
+    pub generation: u64,
+    pub sha256: String,
+    pub target: String,
+    pub bytes: u64,
+    pub expires_at: u64,
+    #[serde(skip)]
+    scope: String,
+    #[serde(skip)]
+    folder: PathBuf,
+    #[serde(skip)]
+    policy: Option<u64>,
+    #[serde(skip)]
+    binding: String,
+}
+static GRANTS: LazyLock<Mutex<HashMap<String, Ticket>>> = LazyLock::new(Mutex::default);
+const EXPIRED: &str = "这次另存确认已失效，请重新检查当前版本";
+
+fn review(r: &Record, expected_generation: u64, digest: &str) -> Result<(), String> {
+    r.check(expected_generation)?;
+    if r.locked() {
+        return Err(LOCKED.into());
+    }
+    if r.job.head.status != "review"
+        || !r.job.can_finalize
+        || r.job.sha256 != digest
+        || r.job.receipt.is_some()
+    {
+        return Err(UNSAFE.into());
+    }
+    Ok(())
+}
+fn prepare(
+    root: &Path,
+    id: &str,
+    expected_generation: u64,
+    digest: &str,
+    path: PathBuf,
+) -> Result<Ticket, String> {
+    let scope = session::scope(root)?;
+    let store = open(root)?;
+    let r = load(&store, id)?;
+    review(&r, expected_generation, digest)?;
+    let job = &r.job;
+    files::check_target(&path, &job.extension)?;
+    skill_runtime::resolve_pinned(root, job.skill.as_ref().ok_or(UNSAFE)?)?;
+    let policy = super::managed_skill_policy(root)?.map(|p| p.revocation_seq);
+    let bytes = artifact(&store, job)?.len() as u64;
+    let folder = path
+        .parent()
+        .ok_or(UNSAFE)?
+        .canonicalize()
+        .map_err(|_| "无法核对目标文件夹")?;
+    let ticket = Ticket {
+        id: random_token("publish")?,
+        task_id: id.into(),
+        revision: job.head.revision,
+        generation: expected_generation,
+        sha256: digest.to_owned(),
+        bytes,
+        expires_at: now() + 300_000,
+        target: path.to_str().ok_or(UNSAFE)?.into(),
+        scope,
+        folder,
+        policy,
+        binding: sha256_hex(encoded(&r)?.as_bytes()),
+    };
+    let mut book = GRANTS.lock().map_err(|_| EXPIRED)?;
+    book.retain(|_, v| v.expires_at > now() && !(v.scope == ticket.scope && v.task_id == id));
+    if book.len() >= 64 {
+        return Err("待确认的任务过多，请稍后再试".into());
+    }
+    book.insert(ticket.id.clone(), ticket.clone());
+    Ok(ticket)
+}
+
+fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
+    let ticket = GRANTS
+        .lock()
+        .map_err(|_| EXPIRED)?
+        .remove(ticket_id)
+        .ok_or(EXPIRED)?;
+    if ticket.expires_at <= now() || ticket.scope != session::scope(root)? {
+        return Err(EXPIRED.into());
+    }
+    let store = open(root)?;
+    let mut r = load(&store, &ticket.task_id)?;
+    review(&r, ticket.generation, &ticket.sha256)?;
+    if sha256_hex(encoded(&r)?.as_bytes()) != ticket.binding {
+        return Err(STALE.into());
+    }
+    let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
+    let path = PathBuf::from(&ticket.target);
+    let bytes = artifact(&store, &r.job)?;
+    for source in &r.sources {
+        source.read()?;
+    }
+    session::check_tool(root, "validate_office_result")?;
+    if super::managed_skill_policy(root)?.map(|p| p.revocation_seq) != ticket.policy {
+        return Err(EXPIRED.into());
+    }
+    session::with_current(root, &ticket.scope, || {
+        if ticket.expires_at <= now()
+            || path
+                .parent()
+                .ok_or(UNSAFE)?
+                .canonicalize()
+                .map_err(|_| EXPIRED)?
+                != ticket.folder
+        {
+            return Err(EXPIRED.into());
+        }
+        files::check_target(&path, &r.job.extension)?;
+        r.job.can_finalize = false;
+        r.job.receipt = Some(Publication {
+            request_id: ticket.id,
+            target: ticket.target,
+            sha256: ticket.sha256,
+            revision: ticket.revision,
+            inputs: r.sources.iter().map(|s| s.info.sha256.clone()).collect(),
+            skill_digest: skill.digest,
+            at: now(),
+            receipt_id: String::new(),
+        });
+        persist(
+            &store,
+            &mut r,
+            "publishing",
+            "publish.intent",
+            "已确认新文件位置，登记另存请求",
+            None,
+        )?;
+        if let Err(reason) = crate::publish::write_new_verified(&path, &bytes) {
+            if matches!(path.try_exists(), Ok(false)) {
+                let p = r.job.receipt.take().ok_or(INVALID)?;
+                store
+                    .update_intent_status(&p.request_id, "failed", None)
+                    .map_err(|_| DB)?;
+                r.job.can_finalize = true;
+                r.job.error = reason;
+                persist(
+                    &store,
+                    &mut r,
+                    "review",
+                    "publish.failed",
+                    "未写入目标，请另选支持无覆盖写入的本地文件夹",
+                    None,
+                )?;
+                return Ok(r.job);
+            }
+            return Err(format!("另存状态待核对，未重试。{reason}"));
+        }
+        settle(&store, r)
+    })
+}
+
+fn settle(store: &Store, mut r: Record) -> Result<Job, String> {
+    let p = r.job.receipt.as_mut().ok_or(INVALID)?;
+    let existing = store
+        .get_intent(&p.request_id)
+        .map_err(|_| DB)?
+        .ok_or(INVALID)?;
+    if existing.action != "publish"
+        || existing.task_id != r.job.head.id
+        || existing.target_path != p.target
+        || existing.payload_digest != p.sha256
+        || p.sha256 != r.job.sha256
+        || p.revision != r.job.head.revision
+    {
+        return Err(INVALID.into());
+    }
+    files::verified_output(Path::new(&p.target), &p.sha256)?;
+    match r.job.head.status.as_str() {
+        "publishing" if p.receipt_id.is_empty() && existing.status == "pending" => {
+            p.receipt_id = format!("receipt-{}", sha256_hex(encoded(&p)?.as_bytes()));
+            r.job.error.clear();
+            persist(
+                store,
+                &mut r,
+                "done",
+                "publish.done",
+                "成果已另存并复读核对，已登记本机回执",
+                None,
+            )?;
+        }
+        "done"
+            if existing.status == "confirmed"
+                && existing.receipt_id.as_ref() == Some(&p.receipt_id) => {}
+        _ => return Err(INVALID.into()),
+    }
+    Ok(r.job)
+}
+fn check_publication(root: &Path, id: &str) -> Result<Job, String> {
+    let store = open(root)?;
+    settle(&store, load(&store, id)?)
+}
+
+fn read_inference(i: &mut Inference, response: &Value) -> Result<(), String> {
+    if response["request_id"] != i.request_id
+        || response["model"] != "intranet-qwen"
+        || response["status"] != "settled"
+    {
+        return Err(LOCKED.into());
+    }
+    let amount = response["cost_cents"]
+        .as_i64()
+        .filter(|v| *v >= 0)
+        .ok_or(LOCKED)?;
+    i.status = "settled".into();
+    i.tokens = response["usage"]["total_tokens"].as_u64();
+    i.cost_cents = Some(amount);
+    if let Some(output) = response["result"]["output"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 4096)
+    {
+        i.output = output.to_owned();
+    }
+    i.error = if i.output.is_empty() {
+        "原请求已结算，未取回建议正文。系统不会再次调用".into()
+    } else {
+        String::new()
+    };
+    Ok(())
+}
+
+fn review_model(
+    root: &Path,
+    id: &str,
+    generation: u64,
+    sha: &str,
+    port: Option<u16>,
+) -> Result<Job, String> {
+    let scope = session::scope(root)?;
+    let store = open(root)?;
+    let mut r = load(&store, id)?;
+    review(&r, generation, sha)?;
+    if port.is_some() == super::is_managed(root) || port.is_some_and(|p| p < 1024) {
+        return Err("模型路线与当前工作区不符".into());
+    }
+    if r.job
+        .inference
+        .as_ref()
+        .is_some_and(|i| !matches!(i.status.as_str(), "failed" | "cancelled"))
+    {
+        return Err("本版本已有模型请求，请核对现有结果".into());
+    }
+    let skill = skill_runtime::resolve_pinned(root, r.job.skill.as_ref().ok_or(UNSAFE)?)?;
+    artifact(&store, &r.job)?;
+    let fields = model::summary(&skill.kind, &r.job.preview)?;
+    if Some(&fields) != r.job.approved_fields.as_ref() {
+        return Err(STALE.into());
+    }
+    if port.is_none() && fields["actual_pct"].is_f64() {
+        return Err("企业试用网关暂不接收小数百分比，未进行取整或请求".into());
+    }
+    let request_id = random_token("review")?;
+    let managed = port.is_none();
+    r.job.inference = Some(Inference {
+        route: if managed {
+            "enterprise".into()
+        } else {
+            "local".into()
+        },
+        request_id: request_id.clone(),
+        fields: fields.clone(),
+        status: "pending".into(),
+        output: String::new(),
+        error: String::new(),
+        tokens: None,
+        cost_cents: None,
+        revision: r.job.head.revision,
+    });
+    session::with_current(root, &scope, || {
+        persist(
+            &store,
+            &mut r,
+            "review",
+            "model.intent",
+            "已记录模型请求号与获准的数字汇总",
+            None,
+        )
+    })?;
+    let run_gen = r.job.head.generation;
+    let cancelled = || !current(&store, root, &scope, id, run_gen);
+    let i = r.job.inference.as_mut().ok_or(INVALID)?;
+    let result = if let Some(port) = port {
+        model::advise(port, &fields, cancelled).map(|a| {
+            i.output = a.text;
+            i.tokens = a.tokens;
+            i.status = "settled".into();
+            i.cost_cents = Some(0);
+        })
+    } else {
+        session::infer(root, &request_id, &fields, cancelled)
+            .and_then(|data| read_inference(i, &data))
+    };
+    let step = if let Err(e) = result {
+        i.error = e;
+        i.status = if managed {
+            "needs_review".into()
+        } else {
+            "failed".into()
+        };
+        if managed {
+            "企业模型请求待查单，未自动重试"
+        } else {
+            "本机模型暂不可用，原有草稿已保留"
+        }
+    } else {
+        "模型已返回独立建议，未改动草稿"
+    };
+    session::with_current(root, &scope, || {
+        persist(&store, &mut r, "review", "model.result", step, None)
+    })?;
+    Ok(r.job)
+}
+
+fn query_or_stop(root: &Path, id: &str, generation: u64) -> Result<Job, String> {
+    let store = open(root)?;
+    let mut r = load(&store, id)?;
+    r.check(generation)?;
+    let i = r.job.inference.as_mut().ok_or(INVALID)?;
+    if !matches!(i.status.as_str(), "needs_review" | "pending") {
+        return Err(STALE.into());
+    }
+    let label = if i.route == "enterprise" {
+        let row = session::query(root, &i.request_id)?;
+        read_inference(i, &row)?;
+        "已查询企业结算回执，未重新发起模型请求"
+    } else {
+        i.status = "cancelled".into();
+        i.error = "已停止等待本机模型，丢弃迟到回复".into();
+        "已停止本机模型复核"
+    };
+    persist(&store, &mut r, "review", "model.query", label, None)?;
+    Ok(r.job)
+}
+
+/// 在全新临时工作区演练实际导入、执行、逐版复核、另存和回执查验。
+pub(super) fn smoke_business(
+    root: &Path,
+    rt: &Runtime,
+    port: Option<u16>,
+) -> Result<Value, String> {
+    let personal = skill_runtime::smoke_personal(root)?;
+    let mut outcomes = Vec::new();
+    for (id, kind, ext) in [
+        ("A", "recon", "xlsx"),
+        ("C", "weekly", "pptx"),
+        ("D", "minutes", "docx"),
+    ] {
+        let sources = rt
+            .sample_files(id)?
+            .into_iter()
+            .map(Source::open)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut options = OfficeOptions::default();
+        if kind == "weekly" {
+            options.project = "云栖庭院".into();
+            options.period = "2026 年第 52 周".into();
+            options.previous_pct = Some(60);
+            options.planned_pct = Some(79);
+            options.next_week = "完成庭院铺装并核对工程量".into();
+        }
+        let task_id = random_token("check")?;
+        let skill_id = if kind == "weekly" {
+            personal.skill_id.clone()
+        } else if port.is_some() {
+            String::new()
+        } else {
+            format!("builtin-{kind}")
+        };
+        let mut j = create(
+            root,
+            rt,
+            NewJob {
+                id: task_id.clone(),
+                title: format!("{kind} 安装核对"),
+                skill_id,
+                files: vec![],
+                options,
+                model_port: port,
+            },
+            sources,
+        )?;
+        if !j.can_finalize || j.extension != ext {
+            return Err(format!("样例 {id} 未通过。{}", j.error));
+        }
+        let p = &j.preview;
+        let verified = match kind {
+            "recon" => p["net_difference_cents"] == -8000,
+            "weekly" => {
+                p["pages"][0]["title"] == personal.title
+                    && p["metrics"]["actual_pct"] == 74
+                    && p["metrics"]["vs_planned_pp"] == -5
+            }
+            "minutes" => p["actions"].as_array().is_some_and(|rows| rows.len() == 2),
+            _ => false,
+        };
+        if !verified {
+            return Err(format!("样例 {id} 数字或模板不一致"));
+        }
+        if port.is_some() {
+            j = review_model(root, &task_id, j.head.generation, &j.sha256, port)?;
+            if !j
+                .inference
+                .as_ref()
+                .is_some_and(|answer| answer.status == "settled" && !answer.output.is_empty())
+            {
+                return Err(format!("样例 {id} 未完成模型复核"));
+            }
+        }
+        let file = format!("荣赫试用-{id}.{ext}");
+        let ticket = prepare(
+            root,
+            &task_id,
+            j.head.generation,
+            &j.sha256,
+            root.join("artifacts").join(&file),
+        )?;
+        let saved = confirm(root, &ticket.id)?;
+        if saved.head.status != "done" {
+            return Err(saved.error);
+        }
+        let proof = check_publication(root, &task_id)?;
+        let skill = proof.skill.ok_or(INVALID)?;
+        let report = json!({"file":file,"kind":kind,"skill_id":skill.skill_id,"version":skill.version,"skill_digest":skill.digest,
+            "sha256":proof.sha256,"receipt":proof.receipt.ok_or(INVALID)?.receipt_id,"model":proof.inference,"verified":true});
+        #[cfg(test)]
+        println!("TRIAL_SMOKE {report}");
+        outcomes.push(report);
+    }
+    for bad in ["B", "E1", "E2", "E3", "E4", "E5"] {
+        let sources = rt
+            .sample_files(bad)?
+            .into_iter()
+            .map(Source::open)
+            .collect::<Result<Vec<_>, _>>()?;
+        let j = create(
+            root,
+            rt,
+            NewJob {
+                id: random_token("check")?,
+                title: format!("异常样例 {bad}"),
+                skill_id: "builtin-recon".into(),
+                files: vec![],
+                options: Default::default(),
+                model_port: None,
+            },
+            sources,
+        )?;
+        if j.can_finalize
+            || (bad == "B" && j.preview["needs_review"] != true)
+            || (bad != "B" && j.head.status != "failed")
+        {
+            return Err(format!("异常样例 {bad} 错误放行"));
+        }
+    }
+    Ok(
+        json!({"artifacts":outcomes,"negative_cases":6,"verified":true,"architecture":std::env::consts::ARCH,"os":std::env::consts::OS}),
+    )
+}
+
+fn photos(root: &Path, id: &str, revision: u32, sha: &str) -> Result<Vec<String>, String> {
+    use base64::Engine;
+    use std::io::Read;
+    let store = open(root)?;
+    let job = snapshot(&store, id, revision)?;
+    if job.sha256 != sha || job.extension != "pptx" {
+        return Err(STALE.into());
+    }
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(artifact(&store, &job)?)).map_err(|_| INVALID)?;
+    let mut images = vec![];
+    for n in 1..=2 {
+        for (ext, mime) in [("png", "png"), ("jpg", "jpeg"), ("jpeg", "jpeg")] {
+            if let Ok(file) = archive.by_name(&format!("ppt/media/image{n}.{ext}")) {
+                let mut bytes = Vec::new();
+                file.take(16 * 1024 * 1024 + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| INVALID)?;
+                if bytes.len() > 16 * 1024 * 1024
+                    || !(bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                        || bytes.starts_with(&[255, 216, 255]))
+                {
+                    return Err(INVALID.into());
+                }
+                images.push(format!(
+                    "data:image/{mime};base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ));
+                break;
+            }
+        }
+    }
+    Ok(images)
+}
+
+async fn command<T: Send + 'static>(
+    app: tauri::AppHandle,
+    scope: String,
+    op: impl FnOnce(&Path, &tauri::AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    super::blocking(move || {
+        let root = super::root(&app)?;
+        if session::scope(&root)? != scope {
+            return Err(STALE.into());
+        }
+        let value = op(&root, &app)?;
+        if session::scope(&root)? != scope {
+            return Err(STALE.into());
+        }
+        Ok(value)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn sample_attachments(
+    app: tauri::AppHandle,
+    scope: String,
+    example: String,
+) -> Result<Vec<files::Pick>, String> {
+    command(app, scope, move |root, app| {
+        files::issue(
+            root,
+            &session::scope(root)?,
+            Runtime::from_app(app)?.sample_files(&example)?,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_history(app: tauri::AppHandle, scope: String) -> Result<Vec<Header>, String> {
+    command(app, scope, move |root, _| list(&open(root)?)).await
+}
+
+#[tauri::command]
+pub async fn trial_job(
+    app: tauri::AppHandle,
+    scope: String,
+    id: String,
+    revision: Option<u32>,
+) -> Result<Job, String> {
+    command(app, scope, move |root, _| {
+        let store = open(root)?;
+        if let Some(revision) = revision {
+            return snapshot(&store, &id, revision);
+        }
+        Ok(load(&store, &id)?.job)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_photos(
+    app: tauri::AppHandle,
+    scope: String,
+    id: String,
+    revision: u32,
+    sha: String,
+) -> Result<Vec<String>, String> {
+    command(app, scope, move |root, _| photos(root, &id, revision, &sha)).await
+}
+
+#[tauri::command]
+pub async fn trial_create(
+    app: tauri::AppHandle,
+    scope: String,
+    request: NewJob,
+) -> Result<Job, String> {
+    command(app, scope, move |root, app| {
+        let rt = Runtime::from_app(app)?;
+        if let Some(r) = find(&open(root)?, &request.id)? {
+            if r.request_hash != sha256_hex(encoded(&request)?.as_bytes()) {
+                return Err(STALE.into());
+            }
+            return Ok(r.job);
+        }
+        let sources = if request.files.is_empty() {
+            Vec::new()
+        } else {
+            files::take(&session::scope(root)?, &request.files)?
+        };
+        create(root, &rt, request, sources)
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevisionRequest {
+    id: String,
+    generation: u64,
+    skill_id: String,
+    files: Vec<String>,
+    options: OfficeOptions,
+    model_port: Option<u16>,
+}
+
+#[tauri::command]
+pub async fn trial_revise(
+    app: tauri::AppHandle,
+    scope: String,
+    request: RevisionRequest,
+) -> Result<Job, String> {
+    command(app, scope, move |root, app| {
+        let rt = Runtime::from_app(app)?;
+        load(&open(root)?, &request.id)?.check(request.generation)?;
+        let inputs = if request.files.is_empty() {
+            None
+        } else {
+            Some(files::take(&session::scope(root)?, &request.files)?)
+        };
+        revise(
+            root,
+            &rt,
+            &request.id,
+            request.generation,
+            &request.skill_id,
+            request.options,
+            inputs,
+            request.model_port,
+        )
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_model(
+    app: tauri::AppHandle,
+    scope: String,
+    id: String,
+    generation: u64,
+    sha: String,
+    port: Option<u16>,
+) -> Result<Job, String> {
+    command(app, scope, move |root, _| {
+        review_model(root, &id, generation, &sha, port)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_action(
+    app: tauri::AppHandle,
+    scope: String,
+    id: String,
+    generation: u64,
+    action: String,
+) -> Result<Job, String> {
+    command(app, scope, move |root, _| {
+        load(&open(root)?, &id)?.check(generation)?;
+        match action.as_str() {
+            "cancel" => cancel(root, &id, generation),
+            "check_model" => query_or_stop(root, &id, generation),
+            "check_output" => check_publication(root, &id),
+            "reveal" => {
+                let j = check_publication(root, &id)?;
+                files::reveal(Path::new(&j.receipt.as_ref().ok_or(INVALID)?.target))?;
+                Ok(j)
+            }
+            _ => Err("未知任务操作".into()),
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_prepare(
+    app: tauri::AppHandle,
+    scope: String,
+    id: String,
+    generation: u64,
+    sha: String,
+    internal: bool,
+) -> Result<Option<Ticket>, String> {
+    command(app, scope, move |root, _| {
+        let r = load(&open(root)?, &id)?;
+        review(&r, generation, &sha)?;
+        let ext = &r.job.extension;
+        let label = match ext.as_str() {
+            "xlsx" => "收款对账",
+            "pptx" => "工程周报",
+            "docx" => "会议纪要",
+            _ => return Err(UNSAFE.into()),
+        };
+        let name = format!("{label}-{}-V{}.{}", now(), r.job.head.revision, ext);
+        let dest = if internal {
+            Some(root.join("artifacts").join(name))
+        } else {
+            files::save_as(&name, ext)?
+        };
+        dest.map(|path| prepare(root, &id, generation, &sha, path))
+            .transpose()
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn trial_confirm(
+    app: tauri::AppHandle,
+    scope: String,
+    ticket: String,
+) -> Result<Job, String> {
+    command(app, scope, move |root, _| confirm(root, &ticket)).await
+}

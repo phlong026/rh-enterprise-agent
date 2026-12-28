@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::crypto::ed25519_verify_hex;
 
 /// 岗位策略（签名绑定全部字段）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RolePolicy {
     pub policy_version: String,
     pub role: String,

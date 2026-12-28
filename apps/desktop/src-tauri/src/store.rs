@@ -286,7 +286,7 @@ fn set_schema_version(conn: &Connection, v: u32) -> Result<(), StoreError> {
 
 /// 某企业某用户的本地库；跨主体不可见（AC03A）。
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     tenant: String,
     subject: String,
     path: PathBuf,

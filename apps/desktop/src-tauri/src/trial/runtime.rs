@@ -1,0 +1,217 @@
+//! 应用只启动随包运行时。调试和测试构建可复用工作区已有的 Node。
+use super::session;
+use crate::{
+    crypto::{random_token, sha256_hex},
+    office::Draft,
+    sidecar::{self, SidecarConfig, SidecarRole, SidecarSession},
+};
+use serde_json::{Value, json};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_runtime_only_executes_supported_batches_and_rechecks_numbers() {
+        let base = tempfile::tempdir().unwrap();
+        let root = crate::paths::ensure_data_layout(base.path()).unwrap();
+        let rt = Runtime::development().unwrap();
+        assert_eq!(
+            rt.plan(&root, "recon", &["csv".into(), "xlsx".into()])
+                .unwrap(),
+            "xlsx"
+        );
+        assert!(rt.plan(&root, "minutes", &["csv".into()]).is_err());
+        let mut draft = crate::office::build(
+            "recon",
+            &rt.sample_files("A")
+                .unwrap()
+                .into_iter()
+                .map(|p| {
+                    (
+                        p.file_name().unwrap().to_str().unwrap().to_owned(),
+                        std::fs::read(p).unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(rt.verify(&root, "recon", &draft).unwrap());
+        draft.preview["net_difference_cents"] = json!(0);
+        assert!(rt.verify(&root, "recon", &draft).is_err());
+        assert!(rt.sample_files("../something").is_err());
+        assert!(Runtime::bundled(&root).is_err());
+    }
+}
+
+const MISSING: &str = "随包办公运行时缺失或未通过完整性检查，请使用完整安装包";
+const HOST_BYTES: &[u8] = include_bytes!("../../../../../packages/agent-host/agent-host.mjs");
+
+#[derive(Clone)]
+pub(super) struct Runtime {
+    program: PathBuf,
+    script: PathBuf,
+    samples: PathBuf,
+}
+
+impl Runtime {
+    pub(super) fn bundled(resources: &Path) -> Result<Self, String> {
+        let dir = resources.join("runtime");
+        let program = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let script = dir.join("agent-host.mjs");
+        if !program.is_file() || !script.is_file() {
+            return Err(MISSING.into());
+        }
+        let expected = option_env!("RH_BUNDLED_NODE_SHA256").ok_or(MISSING)?;
+        if sha256_hex(&std::fs::read(&program).map_err(|_| MISSING)?) != expected {
+            return Err(MISSING.into());
+        }
+        Ok(Self {
+            program,
+            script,
+            samples: dir.join("samples"),
+        })
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(super) fn development() -> Result<Self, String> {
+        let base = sidecar::normalize_path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../..")
+                .canonicalize()
+                .map_err(|_| MISSING)?,
+        );
+        Ok(Self {
+            program: sidecar::resolve_node_program(None).map_err(|_| MISSING)?,
+            script: base.join("packages/agent-host/agent-host.mjs"),
+            samples: base.join("samples"),
+        })
+    }
+
+    pub(super) fn from_app(app: &tauri::AppHandle) -> Result<Self, String> {
+        use tauri::Manager;
+        let resources = app.path().resource_dir().map_err(|_| MISSING)?;
+        #[cfg(debug_assertions)]
+        if !resources.join("runtime").is_dir() {
+            return Self::development();
+        }
+        Self::bundled(&resources)
+    }
+
+    pub(super) fn sample_files(&self, id: &str) -> Result<Vec<PathBuf>, String> {
+        let names: &[&str] = match id {
+            "A" => &["A_流水.csv", "A_台账.csv"],
+            "B" => &["B_流水.csv", "B_台账.csv"],
+            "C" => &["C_进度表.csv", "现场照片-1.png", "现场照片-2.png"],
+            "D" => &["D_会议记录.txt"],
+            "E1" => &["E1_缺金额列.csv", "A_台账.csv"],
+            "E2" => &["E2_混合币种.csv", "A_台账.csv"],
+            "E3" => &["E3_空单据号.csv", "A_台账.csv"],
+            "E4" => &["E4_错误金额精度.csv", "A_台账.csv"],
+            "E5" => &["E5_无效日期.csv", "A_台账.csv"],
+            _ => return Err("示例编号无效".into()),
+        };
+        Ok(names.iter().map(|name| self.samples.join(name)).collect())
+    }
+
+    fn call(
+        &self,
+        root: &Path,
+        role: SidecarRole,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        session::check_tool(root, tool)?;
+        if std::fs::read(&self.script).map_err(|_| MISSING)? != HOST_BYTES {
+            return Err(MISSING.into());
+        }
+        let workdir = root.join("tmp").join(random_token("worker")?);
+        std::fs::create_dir(&workdir).map_err(|_| "无法创建临时工作目录")?;
+        let result = (|| {
+            let mut session = SidecarSession::start(SidecarConfig {
+                program: self.program.clone(),
+                script: self.script.clone(),
+                role,
+                workdir: workdir.clone(),
+                handshake_timeout: Duration::from_secs(10),
+            })
+            .map_err(|_| "本机工具启动失败，请检查安装包")?;
+            if !session.declared_tools().iter().any(|name| name == tool) {
+                return Err(MISSING.to_owned());
+            }
+            let reply = session
+                .call_tool(&random_token("call")?, tool, args, Duration::from_secs(10))
+                .map_err(|_| "本机工具未正常响应，未重试")?;
+            if session.shutdown().ok() != Some(Some(0)) {
+                return Err("本机工具未正常结束".into());
+            }
+            if !reply.ok {
+                return Err("本机工具校验未通过，请核对输入及技能".into());
+            }
+            reply.result.ok_or_else(|| "缺少执行结果".to_owned())
+        })();
+        std::fs::remove_dir(&workdir).map_err(|_| "本机工具临时目录清理失败")?;
+        result
+    }
+
+    pub(super) fn plan(
+        &self,
+        root: &Path,
+        proposal: &str,
+        formats: &[String],
+    ) -> Result<String, String> {
+        let output = self.call(
+            root,
+            SidecarRole::Pi,
+            "plan_office",
+            json!({"proposal":proposal,"formats":formats}),
+        )?;
+        if output["kind"] != proposal
+            || output["input_count"] != formats.len()
+            || output["approval"] != "preview_only"
+        {
+            return Err("未取得有效的草稿计划".into());
+        }
+        output["format"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "草稿格式未指定".into())
+    }
+
+    pub(super) fn verify(&self, root: &Path, kind: &str, draft: &Draft) -> Result<bool, String> {
+        let p = &draft.preview;
+        let bad = "草稿关键信息不完整";
+        let numbers = match kind {
+            "recon" if !draft.can_finalize && p["needs_review"] == true => return Ok(false),
+            "recon" => {
+                let groups = p["groups"].as_array().ok_or(bad)?;
+                let cents = |key: &str| {
+                    groups
+                        .iter()
+                        .filter_map(|g| g[key].as_i64())
+                        .collect::<Vec<_>>()
+                };
+                json!({"kind":kind,"flow":cents("flow_cents"),"ledger":cents("ledger_cents"),"net":p["net_difference_cents"]})
+            }
+            "weekly" => {
+                let m = &p["metrics"];
+                json!({"kind":kind,"actual":m["actual_pct"],"previous":m["previous_pct"],"planned":m["planned_pct"],"previous_delta":m["vs_previous_pp"],"planned_delta":m["vs_planned_pp"],"pages":p["pages"].as_array().ok_or(bad)?.len()})
+            }
+            "minutes" => {
+                let items = p["actions"].as_array().ok_or(bad)?;
+                json!({"kind":kind,"count":items.len(),"numbering":items.iter().map(|a|&a["index"]).collect::<Vec<_>>()})
+            }
+            _ => return Err(bad.into()),
+        };
+        let result = self.call(root, SidecarRole::Office, "validate_office_result", numbers)?;
+        if result["kind"] != kind {
+            return Err(bad.into());
+        }
+        Ok(true)
+    }
+}

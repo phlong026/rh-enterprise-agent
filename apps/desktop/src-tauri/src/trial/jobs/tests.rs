@@ -1,0 +1,355 @@
+use super::*;
+
+fn demo() -> (tempfile::TempDir, PathBuf, Runtime) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = crate::paths::ensure_data_layout(dir.path()).unwrap();
+    (dir, root, Runtime::development().unwrap())
+}
+fn req(skill: &str) -> NewJob {
+    NewJob {
+        id: random_token("task").unwrap(),
+        title: "试用业务流程".into(),
+        skill_id: format!("builtin-{skill}"),
+        files: vec![],
+        options: OfficeOptions::default(),
+        model_port: None,
+    }
+}
+fn sample(rt: &Runtime, which: &str) -> Vec<Source> {
+    rt.sample_files(which)
+        .unwrap()
+        .into_iter()
+        .map(|p| Source::open(p).unwrap())
+        .collect()
+}
+
+#[test]
+fn restored_history_never_writes_and_revisions_expire_approval() {
+    let (_dir, root, rt) = demo();
+    let request = req("recon");
+    let id = request.id.clone();
+    let mut job = create(&root, &rt, request, sample(&rt, "A")).unwrap();
+    assert_eq!(job.head.status, "review");
+    assert_eq!(job.preview["net_difference_cents"], -8000);
+    let destination = root.join("artifacts/确认.xlsx");
+    let old = prepare(
+        &root,
+        &id,
+        job.head.generation,
+        &job.sha256,
+        destination.clone(),
+    )
+    .unwrap();
+    assert!(!destination.exists());
+    let old_gen = job.head.generation;
+    job = revise(&root, &rt, &id, old_gen, "", Default::default(), None, None).unwrap();
+    assert_eq!(job.head.revision, 2);
+    assert!(revise(&root, &rt, &id, old_gen, "", Default::default(), None, None).is_err());
+    assert!(confirm(&root, &old.id).is_err());
+    assert!(!destination.exists());
+    let ok = prepare(
+        &root,
+        &id,
+        job.head.generation,
+        &job.sha256,
+        destination.clone(),
+    )
+    .unwrap();
+    let done = confirm(&root, &ok.id).unwrap();
+    assert_eq!(done.head.status, "done");
+    assert!(confirm(&root, &ok.id).is_err());
+    let db = open(&root).unwrap();
+    assert_eq!(list(&db).unwrap().len(), 1);
+    let record = load(&db, &id).unwrap();
+    assert!(record.job.receipt.is_some());
+    assert_eq!(
+        record.job.sha256,
+        sha256_hex(&std::fs::read(&destination).unwrap())
+    );
+    assert!(db.list_events(&id).unwrap().len() >= 5);
+    let _ = std::fs::write(&destination, "另行编辑");
+    assert!(check_publication(&root, &id).is_err());
+    assert_eq!(std::fs::read_to_string(destination).unwrap(), "另行编辑");
+}
+
+#[test]
+fn changed_source_incomplete_duplicate_and_cancelled_drafts_never_publish() {
+    let (_dir, root, rt) = demo();
+    let mut files = sample(&rt, "A");
+    let scratch = root.join("tmp/流水.csv");
+    std::fs::copy(&files[0].path, &scratch).unwrap();
+    files[0] = Source::open(scratch.clone()).unwrap();
+    let j = create(&root, &rt, req("recon"), files).unwrap();
+    let dest = root.join("artifacts/test.xlsx");
+    let ticket = prepare(
+        &root,
+        &j.head.id,
+        j.head.generation,
+        &j.sha256,
+        dest.clone(),
+    )
+    .unwrap();
+    std::fs::write(scratch, "已修改").unwrap();
+    assert!(confirm(&root, &ticket.id).is_err());
+    assert!(!dest.exists());
+    let b = create(&root, &rt, req("recon"), sample(&rt, "B")).unwrap();
+    assert!(!b.can_finalize && b.preview["net_difference_cents"].is_null());
+    assert!(
+        prepare(
+            &root,
+            &b.head.id,
+            b.head.generation,
+            &b.sha256,
+            dest.clone()
+        )
+        .is_err()
+    );
+    let cancelled = cancel(&root, &b.head.id, b.head.generation).unwrap();
+    assert_eq!(cancelled.head.status, "cancelled");
+    assert!(
+        revise(
+            &root,
+            &rt,
+            &b.head.id,
+            cancelled.head.generation,
+            "",
+            Default::default(),
+            None,
+            None
+        )
+        .is_err()
+    );
+    for error in ["E1", "E2", "E3", "E4", "E5"] {
+        let job = create(&root, &rt, req("recon"), sample(&rt, error)).unwrap();
+        assert_eq!(job.head.status, "failed");
+        assert!(!job.error.is_empty() && job.sha256.is_empty());
+    }
+}
+
+#[test]
+fn empty_task_can_be_resumed_and_replay_is_idempotent() {
+    let (_dir, root, rt) = demo();
+    let mut request = req("minutes");
+    let new = create(&root, &rt, request.clone(), vec![]).unwrap();
+    assert_eq!(new.head.status, "awaiting");
+    assert_eq!(
+        new.head.generation,
+        create(&root, &rt, request.clone(), vec![])
+            .unwrap()
+            .head
+            .generation
+    );
+    request.title += "变化";
+    assert!(create(&root, &rt, request, vec![]).is_err());
+    let job = revise(
+        &root,
+        &rt,
+        &new.head.id,
+        new.head.generation,
+        "",
+        Default::default(),
+        Some(sample(&rt, "D")),
+        None,
+    )
+    .unwrap();
+    assert_eq!(job.head.revision, 1);
+    assert_eq!(job.preview["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(job.head.status, "review");
+}
+
+fn weekly_options() -> OfficeOptions {
+    OfficeOptions {
+        project: "云栖庭院".into(),
+        period: "2026 年第 52 周".into(),
+        previous_pct: Some(60),
+        planned_pct: Some(79),
+        next_week: "完成庭院铺装，复核装饰工程质量".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn independent_recalculation_and_snapshot_are_bound_to_each_revision() {
+    let (_dir, root, rt) = demo();
+    let mut req = req("weekly");
+    req.options = weekly_options();
+    let j = create(&root, &rt, req, sample(&rt, "C")).unwrap();
+    assert!(j.can_finalize, "{}", j.error);
+    assert_eq!(j.preview["metrics"]["actual_pct"], 74);
+    let mut options = j.options.clone();
+    options.page_titles = vec!["改版周报".into()];
+    let next = revise(
+        &root,
+        &rt,
+        &j.head.id,
+        j.head.generation,
+        "",
+        options,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_ne!(j.sha256, next.sha256);
+    let old = snapshot(&open(&root).unwrap(), &j.head.id, 1).unwrap();
+    assert!(!old.can_finalize);
+    assert_eq!(old.sha256, j.sha256);
+    assert_eq!(next.preview["pages"][0]["title"], "改版周报");
+    assert!(review_model(&root, &j.head.id, j.head.generation, &j.sha256, Some(18638)).is_err());
+    assert!(review_model(&root, &j.head.id, next.head.generation, &next.sha256, None).is_err());
+    let store = open(&root).unwrap();
+    let fresh = load(&store, &j.head.id).unwrap().job;
+    assert!(fresh.inference.is_none());
+}
+
+#[test]
+#[ignore = "仅在本机存在已启动模型时以隔离合成材料执行"]
+fn installed_model_to_skill_to_receipt() {
+    let (_dir, root, rt) = demo();
+    smoke_business(&root, &rt, Some(18638)).unwrap();
+}
+
+#[test]
+fn offline_business_to_receipt() {
+    let (_dir, root, rt) = demo();
+    let report = smoke_business(&root, &rt, None).unwrap();
+    assert_eq!(report["artifacts"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+#[ignore = "由 scripts/verify-managed.mjs 在一次性本机进程内启动"]
+fn managed_office_and_ledger() {
+    use crate::trial::transport;
+    let (_temp, local, rt) = demo();
+    let port = std::env::var("RH_TEST_PORT")
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let admin = std::env::var("RH_TEST_ADMIN").unwrap();
+    let command = |route: &str, data: Value| {
+        transport::request(
+            port,
+            &format!("/v1/admin/{route}"),
+            Some(&admin),
+            Some(&data),
+            6,
+            || false,
+        )
+        .unwrap()
+    };
+    let user = json!({"tenant_id":"trial","subject":"staff","device_id":"pc"});
+    command(
+        "members",
+        json!({"tenant_id":"trial","subject":"staff","device_id":"pc","department":"项目部","role":"工程"}),
+    );
+    let mut pairing = command("pair", user.clone());
+    pairing.as_object_mut().unwrap().remove("expires_at");
+    pairing["port"] = json!(port);
+    let identity = session::pair(&local, serde_json::from_value(pairing).unwrap()).unwrap();
+    assert_eq!(identity.role, "工程");
+    let root = session::active_root(local.clone()).unwrap();
+    assert_ne!(root, local);
+    assert!(skill_runtime::resolve(&root, "builtin-recon").is_err());
+    let skill = skill_runtime::smoke_enterprise(&root, "s-weekly").unwrap();
+    let mut req = req("weekly");
+    req.skill_id = skill.skill_id;
+    req.options = weekly_options();
+    let j = create(&root, &rt, req, sample(&rt, "C")).unwrap();
+    assert!(j.can_finalize, "{}", j.error);
+    let j = review_model(&root, &j.head.id, j.head.generation, &j.sha256, None).unwrap();
+    let result = j.inference.as_ref().unwrap();
+    assert_eq!(result.status, "settled", "{}", result.error);
+    assert!(!result.output.is_empty());
+    let ledger = session::query(&root, &result.request_id).unwrap();
+    assert_eq!(ledger["cost_cents"], 100);
+    assert_eq!(ledger["status"], "settled");
+    assert!(review_model(&root, &j.head.id, j.head.generation, &j.sha256, None).is_err());
+    let dest = root.join("artifacts/企业周报.pptx");
+    let ticket = prepare(
+        &root,
+        &j.head.id,
+        j.head.generation,
+        &j.sha256,
+        dest.clone(),
+    )
+    .unwrap();
+    command("revoke", json!({"tenant_id":"trial","device_id":"pc"}));
+    assert!(confirm(&root, &ticket.id).is_err());
+    assert!(!dest.exists());
+    assert!(session::active_root(local.clone()).is_err());
+    let _ = session::sign_out();
+    assert_eq!(session::active_root(local.clone()).unwrap(), local);
+    assert!(list(&open(&local).unwrap()).unwrap().is_empty());
+    println!(
+        "MANAGED_REAL signed={} status={} count=1 trial_points=100 revoked_before_export=true logout_isolated=true",
+        skill.digest, result.status
+    );
+}
+
+#[test]
+fn preview_images_are_bound_to_archived_bytes_instead_of_rereading_source() {
+    let (_dir, root, rt) = demo();
+    let mut req = req("weekly");
+    req.options = weekly_options();
+    let j = create(&root, &rt, req, sample(&rt, "C")).unwrap();
+    assert_eq!(photos(&root, &j.head.id, 1, &j.sha256).unwrap().len(), 2);
+    assert!(photos(&root, &j.head.id, 2, &j.sha256).is_err());
+    assert!(photos(&root, &j.head.id, 1, "other").is_err());
+}
+
+#[test]
+fn after_interruption_recover_receipt_only_for_bound_target() {
+    let (_dir, root, rt) = demo();
+    let store = open(&root).unwrap();
+    let j = create(&root, &rt, req("minutes"), sample(&rt, "D")).unwrap();
+    let mut r = load(&store, &j.head.id).unwrap();
+    let path = root.join("artifacts/test.docx");
+    let bytes = artifact(&store, &j).unwrap();
+    let grant = prepare(
+        &root,
+        &j.head.id,
+        j.head.generation,
+        &j.sha256,
+        path.clone(),
+    )
+    .unwrap();
+    r.job.receipt = Some(Publication {
+        request_id: grant.id,
+        target: grant.target,
+        sha256: j.sha256.clone(),
+        revision: 1,
+        inputs: r.sources.iter().map(|s| s.info.sha256.clone()).collect(),
+        skill_digest: j.skill.unwrap().digest,
+        at: now(),
+        receipt_id: String::new(),
+    });
+    r.job.can_finalize = false;
+    persist(
+        &store,
+        &mut r,
+        "publishing",
+        "publish.intent",
+        "登记意图",
+        None,
+    )
+    .unwrap();
+    assert!(check_publication(&root, &j.head.id).is_err());
+    assert!(!path.exists());
+    crate::publish::write_new_verified(&path, &bytes).unwrap();
+    drop(store);
+    let proof = check_publication(&root, &j.head.id)
+        .unwrap()
+        .receipt
+        .unwrap();
+    assert_eq!(
+        proof.receipt_id,
+        check_publication(&root, &j.head.id)
+            .unwrap()
+            .receipt
+            .unwrap()
+            .receipt_id
+    );
+    assert_eq!(
+        std::fs::read_dir(root.join("artifacts")).unwrap().count(),
+        1
+    );
+}
