@@ -7,6 +7,7 @@ mod gateway;
 mod grant;
 mod index;
 mod migration;
+mod minutes;
 mod netcheck;
 mod paths;
 mod preview;
