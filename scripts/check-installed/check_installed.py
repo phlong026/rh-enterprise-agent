@@ -280,7 +280,51 @@ def verify_copy(copy, hashes, skip):
             require(digest(checked_file(copy, name)) == expected, "自检改动了随包样例或程序")
 
 
-def check_launch(copy, work, evidence, hashes, case, platform, arch, workflow, bindings, deny, skip=None):
+def restart_receipts(report):
+    rows = report["artifacts"]
+    require(len(rows) == 3, "重启前的成果数量不符")
+    for field, prefix in (("task_id", "check-"), ("request_id", "publish-")):
+        ids = [row.get(field) for row in rows]
+        require(all(isinstance(v, str) and v.startswith(prefix) and hex_text(v[len(prefix):]) for v in ids)
+                and len(set(ids)) == 3, "重启前任务或请求标识缺失、重复或无效")
+    require(all(type(row.get("revision")) is int and row["revision"] == 1 for row in rows),
+            "重启前任务版本不符")
+    return {row["kind"]: {k: row[k] for k in ("task_id", "request_id", "revision", "version",
+                                               "skill_id", "skill_digest", "receipt", "sha256")}
+            for row in rows}
+
+
+def restart_snapshot(proof):
+    snapshot = {}
+    for name in ["report.json", DATA_DIR + "/db/local/default.sqlite3",
+                 *(DATA_DIR + "/artifacts/" + name for name in FILES.values())]:
+        path = checked_file(proof, name)
+        info = path.stat()
+        snapshot[name] = (digest(path), info.st_ino, info.st_mtime_ns)
+    for folder in (proof, proof / DATA_DIR / "artifacts", proof / DATA_DIR / "db/local"):
+        snapshot[folder.name] = sorted(item.name for item in folder.iterdir())
+    require(snapshot["artifacts"] == sorted(FILES.values()), "首轮成果额外新增或缺失")
+    return snapshot
+
+
+def check_restart(command, work, env, first, proof):
+    before = restart_snapshot(proof)
+    require(before["report.json"][0] == first["report_sha256"], "首轮报告摘要已变动")
+    receipts = restart_receipts(read_object(proof / "report.json"))
+    arg = "--trial-recheck=" + str(first["pid"])
+    require(supervisor.is_recheck(arg) and proof == Path(env["TMPDIR"]) / ("Ronghe-Trial-Check-" + str(first["pid"])),
+            "重启目录与首次启动不匹配")
+    # Preserve the original executable, process sandbox, empty PATH and temporary data root.
+    result = supervisor.run(command[:-1] + [arg], work, dict(env, RH_TRIAL_REPORT_SHA256=first["report_sha256"]))
+    require(result["exit_code"] == 0 and result["tree_empty"], "重启后未能离线核对原回执")
+    require(restart_snapshot(proof) == before, "只读重启后合成库、三份成果或原报告发生变动")
+    del result["stderr"]
+    return dict(result, original_pid=first["pid"], original_report_sha256=first["report_sha256"],
+                synthetic=True, unchanged=True, receipts=receipts)
+
+
+def check_launch(copy, work, evidence, hashes, case, platform, arch, workflow, bindings, deny, skip=None,
+                 require_restart=False):
     exe = layout(platform)[0]
     env = isolated_env(work)
     argv = [str(copy / exe), "--trial-smoke"]
@@ -310,6 +354,11 @@ def check_launch(copy, work, evidence, hashes, case, platform, arch, workflow, b
         archived = verify_report(dest, "macos" if platform == "darwin" else "windows", arch, workflow, bindings)
         require(archived == result["artifacts"], "归档成果内容不符")
         result["report_sha256"] = digest(dest / "report.json")
+        if case == "first" and (require_restart or "task_id" in read_object(dest / "report.json")["artifacts"][0]):
+            result["restart"] = check_restart(argv, work, env, result, proof)
+            require(not any(Path(env["PATH"]).iterdir()), "只读重启写入空 PATH")
+            require(list(tmp.rglob("report.json")) == [proof / "report.json"], "重启不应再次生成报告")
+            verify_copy(copy, hashes, skip)
     del result["stderr"]  # Never write raw shell output or absolute home paths to the audit.
     return dict(case=case, **result)
 
@@ -348,7 +397,9 @@ def inspect_install(source, evidence, audit, deny, required):
                 copy = good
             audit["phase"] = case
             row = check_launch(copy, base / ("w" + str(index)), evidence, before, case,
-                               platform, arch, workflow, bindings, deny, skip)
+                               platform, arch, workflow, bindings, deny, skip, require_restart=required)
+            if case == "first":
+                audit["restart"] = row.pop("restart", None)
             audit["cases"].append(row)
     audit["phase"] = "compare-source"
     require(snapshot(source, platform) == before, "原安装包或合成资料发生变化")
@@ -388,6 +439,8 @@ def main():
         with (dest / "audit.json").open("x", encoding="utf8") as out:
             json.dump(audit, out, ensure_ascii=False, indent=2)
             out.write("\n")
+    if audit["restart"]:
+        print("首次退出后以独立进程复核原合成工作区，三份成果、数据库和原回执均未变动。")
     print("两次独立自检、三种成果、六个异常样例、两项缺件检查和原件复核通过。")
 
 

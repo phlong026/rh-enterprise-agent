@@ -19,6 +19,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
 };
+pub(super) mod restart;
 #[cfg(test)]
 mod tests;
 mod workflow;
@@ -736,6 +737,8 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
             }
             return Err(format!("另存状态待核对，未重试。{reason}"));
         }
+        #[cfg(test)]
+        restart::interrupt::published();
         settle(&store, r)
     })
 }
@@ -1029,9 +1032,7 @@ pub(super) fn smoke_business(
             return Err(saved.error);
         }
         let proof = check_publication(root, &task_id)?;
-        let skill = proof.skill.ok_or(INVALID)?;
-        let report = json!({"file":file,"kind":kind,"skill_id":skill.skill_id,"version":skill.version,"skill_digest":skill.digest,
-            "sha256":proof.sha256,"receipt":proof.receipt.ok_or(INVALID)?.receipt_id,"model":proof.inference,"batch":proof.batch,"verified":true});
+        let report = restart::summary(&proof, &file, kind)?;
         #[cfg(test)]
         println!("TRIAL_SMOKE {report}");
         outcomes.push(report);

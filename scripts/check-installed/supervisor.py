@@ -10,6 +10,13 @@ import tempfile
 import time
 
 
+def is_recheck(arg):
+    prefix = "--trial-recheck="
+    suffix = arg[len(prefix):]
+    return (arg.startswith(prefix) and 1 <= len(suffix) <= 10 and suffix.isascii() and
+            suffix.isdecimal() and suffix[0] != "0" and int(suffix) <= 0xffffffff)
+
+
 def run(argv, cwd, env, timeout=180):
     started = time.monotonic()
     if os.name == "nt":
@@ -104,7 +111,10 @@ def _windows(argv, cwd, env, timeout):
         values = json.loads(output)
         count = Accounting()
         query(job, 1, ctypes.byref(count), ctypes.sizeof(count), None)  # BasicAccountingInformation
-        if count.active or count.total < (3 if values["exit_code"] == 0 else 2):
+        # Reopening uses only this worker and the app. No Node or other child is expected.
+        valid_count = count.total == 2 if is_recheck(argv[-1]) else count.total >= (
+            3 if values["exit_code"] == 0 else 2)
+        if count.active or not valid_count:
             raise RuntimeError("Windows 作业仍有子进程，或未观察到预期的进程")
         values.update(tree_empty=True, tracker="windows-job-object", processes=count.total)
         return values
@@ -121,7 +131,8 @@ def _windows(argv, cwd, env, timeout):
 
 if __name__ == "__main__":
     if (os.name != "nt" or len(sys.argv) != 3 or Path(sys.argv[1]).name != "enterprise-agent.exe"
-            or sys.argv[2] != "--trial-smoke" or sys.stdin.buffer.readline() != b"start\n"):
+            or (sys.argv[2] != "--trial-smoke" and not is_recheck(sys.argv[2]))
+            or sys.stdin.buffer.readline() != b"start\n"):
         sys.exit(2)
     child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, creationflags=subprocess.CREATE_NO_WINDOW)

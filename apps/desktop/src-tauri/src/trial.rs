@@ -136,7 +136,9 @@ fn smoke_at(dest: &Path, rt: &runtime::Runtime, port: Option<u16>) -> Result<(),
 }
 
 pub(crate) fn installer_check() -> Option<Result<(), String>> {
-    let port = smoke_mode(&std::env::args().nth(1)?)?;
+    let arg = std::env::args().nth(1)?;
+    let restart = arg.starts_with("--trial-recheck");
+    let port = if restart { None } else { smoke_mode(&arg)? };
     let check = || {
         let exe = std::env::current_exe().map_err(|_| "无法定位应用")?;
         let dir = exe.parent().ok_or("无法定位应用目录")?;
@@ -145,6 +147,11 @@ pub(crate) fn installer_check() -> Option<Result<(), String>> {
         #[cfg(not(target_os = "macos"))]
         let resources = dir.to_path_buf();
         let rt = runtime::Runtime::bundled(&resources)?;
+        if restart {
+            let prior = jobs::restart::pid(&arg)?;
+            let digest = std::env::var("RH_TRIAL_REPORT_SHA256").map_err(|_| "缺少初次验收报告摘要")?;
+            return jobs::restart::verify(&std::env::temp_dir(), prior, &digest, &rt);
+        }
         let dest = std::env::temp_dir().join(format!("Ronghe-Trial-Check-{}", std::process::id()));
         smoke_at(&dest, &rt, port)?;
         println!("{}", dest.join("report.json").display());

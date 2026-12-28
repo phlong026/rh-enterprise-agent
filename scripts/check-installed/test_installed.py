@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 
 import check_installed as qa
@@ -233,6 +234,56 @@ class InstalledTests(unittest.TestCase):
         (skills / "weekly-v1/SKILL.md").write_text("```ronghe-workflow\n[]\n```", encoding="utf8")
         with self.assertRaises(qa.Failure):
             qa.workflow_present(skills, False)
+
+    def test_recheck_windows_worker_whitelists_only_one_canonical_pid(self):
+        for bad in ("", "0", "01", "+1", "-1", "1/../2", "２", "123 ", "1" * 99, "4294967296"):
+            self.assertFalse(supervisor.is_recheck("--trial-recheck=" + bad))
+        self.assertTrue(supervisor.is_recheck("--trial-recheck=1234"))
+        self.assertFalse(supervisor.is_recheck("--trial-smoke"))
+        self.assertFalse(supervisor.is_recheck("1234"))
+
+    def test_recheck_is_a_new_process_with_the_same_locked_down_workspace(self):
+        work = self.root / "第一次"
+        env = qa.isolated_env(work)
+        first = {"pid": 101}
+        proof = Path(env["TMPDIR"]) / "Ronghe-Trial-Check-101"
+        for i, row in enumerate(self.report["artifacts"]):
+            row.update(task_id="check-" + str(i) * 64, revision=1, request_id="publish-" + str(i) * 64)
+        self.check(self.report)
+        self.proof.rename(proof)
+        db = proof / qa.DATA_DIR / "db/local/default.sqlite3"
+        db.parent.mkdir(parents=True)
+        db.write_bytes(b"old db")
+        first["report_sha256"] = qa.digest(proof / "report.json")
+        command = ["sandbox-exec", "-p", qa.DENY_NETWORK, "app", "--trial-smoke"]
+        success = dict(exit_code=0, tree_empty=True, stderr="absolute paths", pid=102)
+        with patch.object(supervisor, "run", return_value=success.copy()) as run:
+            result = qa.check_restart(command, work, env, first, proof)
+            self.assertEqual(result["pid"], 102)
+            self.assertEqual(result["original_pid"], 101)
+            self.assertTrue(result["unchanged"])
+            self.assertEqual(len(result["receipts"]), 3)
+            self.assertNotIn("stderr", result)
+            run.assert_called_once_with(command[:-1] + ["--trial-recheck=101"], work,
+                                        dict(env, RH_TRIAL_REPORT_SHA256=first["report_sha256"]))
+            self.assertNotIn("RH_TRIAL_REPORT_SHA256", env)
+        for key, value in [("exit_code", 2), ("tree_empty", False)]:
+            with patch.object(supervisor, "run", return_value=dict(success, **{key: value})):
+                with self.assertRaises(qa.Failure):
+                    qa.check_restart(command, work, env, first, proof)
+        with patch.object(supervisor, "run", side_effect=lambda *_: (db.write_bytes(b"changed"), success)[1]):
+            with self.assertRaises(qa.Failure):
+                qa.check_restart(command, work, env, first, proof)
+
+    def test_recheck_does_not_accept_missing_or_duplicated_task_identity(self):
+        for i, row in enumerate(self.report["artifacts"]):
+            row.update(task_id="check-" + str(i) * 64, revision=1, request_id="publish-" + str(i) * 64)
+        for key, wrong in (("task_id", "check-" + "2"*64), ("request_id", "publish-" + "2"*64),
+                           ("task_id", "check-false"), ("request_id", ""), ("revision", True), ("revision", 2)):
+            bad = copy.deepcopy(self.report)
+            bad["artifacts"][0][key] = wrong
+            with self.subTest(field=key), self.assertRaises(qa.Failure):
+                qa.restart_receipts(bad)
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS 进程组")
     def test_supervisor_flags_a_live_child_after_parent_exit(self):
