@@ -742,17 +742,20 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        // 兼容未指定或空项目的全局检索。限定项目时在排序和读取正文前过滤。
+        let project = project.filter(|name| !name.is_empty());
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT doc_id, project, title, content, version
                  FROM project_docs
                  WHERE tenant = ?1 AND subject = ?2 AND authorized = 1
+                   AND (?3 IS NULL OR project = ?3)
                  ORDER BY updated_at DESC",
             )
             .map_err(StoreError::from)?;
         let rows = stmt
-            .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+            .query_map(rusqlite::params![self.tenant, self.subject, project], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -765,11 +768,6 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (doc_id, doc_proj, title, content, version) = row.map_err(StoreError::from)?;
-            if let Some(p) = project {
-                if !p.is_empty() && doc_proj != p {
-                    continue;
-                }
-            }
             for (idx, line) in content.lines().enumerate() {
                 if line.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) {
                     out.push(ProjectDocHit {
@@ -932,6 +930,9 @@ pub struct SkillRow {
     pub mandatory: bool,
     pub activation_request: Option<String>,
 }
+
+#[cfg(test)]
+mod project_search_tests;
 
 #[cfg(test)]
 mod tests {
