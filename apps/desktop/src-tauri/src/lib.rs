@@ -1,5 +1,7 @@
 mod commands;
+mod index;
 mod paths;
+mod progress;
 mod sidecar;
 mod store;
 mod task_state;
@@ -39,10 +41,17 @@ pub fn run() {
             eprintln!("[workspace] 数据根: {}", root.display());
             Ok(())
         })
+        .manage(commands::AppState {
+            index: std::sync::Mutex::new(index::SearchIndex::new()),
+        })
         .invoke_handler(tauri::generate_handler![
             workspace_info,
             commands::list_samples,
-            commands::submit_task
+            commands::submit_task,
+            commands::list_projects,
+            commands::search_local,
+            commands::today_board,
+            commands::advance_task
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");

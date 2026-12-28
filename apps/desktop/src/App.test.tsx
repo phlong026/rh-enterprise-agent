@@ -2,12 +2,16 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import App from "./App";
-import { fetchWorkspace, listSamples, submitTask } from "./lib/bridge";
+import { advanceTask, fetchWorkspace, listProjects, listSamples, searchLocal, submitTask, todayBoard } from "./lib/bridge";
 
 vi.mock("./lib/bridge", () => ({
   fetchWorkspace: vi.fn(),
   listSamples: vi.fn(),
   submitTask: vi.fn(),
+  listProjects: vi.fn(),
+  searchLocal: vi.fn(),
+  todayBoard: vi.fn(),
+  advanceTask: vi.fn(),
 }));
 
 const workspaceFixture = {
@@ -25,6 +29,10 @@ function setupBridge() {
   vi.mocked(fetchWorkspace).mockResolvedValue(workspaceFixture);
   vi.mocked(listSamples).mockResolvedValue(samplesFixture);
   vi.mocked(submitTask).mockResolvedValue({ task_id: "t-abc", title: "整理项目周报" });
+  vi.mocked(listProjects).mockResolvedValue([]);
+  vi.mocked(searchLocal).mockResolvedValue({ hits: [], notice: "输入关键词后搜索" });
+  vi.mocked(todayBoard).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
+  vi.mocked(advanceTask).mockResolvedValue({ waiting_confirm: [], running: [], done: [] });
 }
 
 function typeDraft(text: string) {

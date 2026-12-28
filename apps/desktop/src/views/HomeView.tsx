@@ -1,5 +1,6 @@
 // 首页（图 01）：主语 + 输入卡；提交回执与错误就地可见。
 import InputCard from "../components/InputCard";
+import TodayBoardView from "../components/TodayBoard";
 import type { SampleFile, TaskSubmission } from "../lib/bridge";
 
 interface HomeViewProps {
@@ -44,7 +45,9 @@ function HomeView(props: HomeViewProps) {
         </p>
       )}
 
-      <p className="mt-10 text-sm text-slate-400">
+      <TodayBoardView />
+
+      <p className="mt-6 text-sm text-slate-400">
         继续整理项目周报 →（恢复最近任务在 T07 打通）
       </p>
     </div>
