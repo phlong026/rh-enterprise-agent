@@ -17,6 +17,8 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 技能包导入的文件内容解码（V2-02 导入链路）
+base64 = "0.22"
 # 本地分库存储（bundled：随包编译 SQLite，不依赖系统库）
 rusqlite = { version = "0.32", features = ["bundled"] }
 

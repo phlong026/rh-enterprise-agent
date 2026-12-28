@@ -3,6 +3,7 @@ mod index;
 mod paths;
 mod preview;
 mod progress;
+mod skillpack;
 mod settings;
 mod sidecar;
 mod skills;
@@ -68,7 +69,8 @@ pub fn run() {
             commands::usage_settings,
             commands::switch_identity_mode,
             commands::set_gateway_url,
-            commands::sign_out
+            commands::sign_out,
+            commands::import_skill_pack
         ])
         .run(tauri::generate_context!())
         .expect("荣赫企业 Agent 启动失败");
