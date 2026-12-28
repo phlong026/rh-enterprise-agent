@@ -10,6 +10,7 @@ mod skills;
 mod source_isolation;
 mod store;
 mod task_state;
+mod upgrade;
 
 use serde::Serialize;
 use tauri::Manager;
