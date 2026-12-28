@@ -27,6 +27,16 @@ pub enum GroupStatus {
 }
 
 impl GroupStatus {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Matched => "一致",
+            Self::FlowOnly => "仅流水",
+            Self::LedgerOnly => "仅台账",
+            Self::AmountDiff => "金额差异",
+            Self::NeedsReview => "待复核",
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Matched => "matched",
@@ -61,6 +71,17 @@ pub struct ReconResult {
     /// 全场净差（分）；存在待复核组时为 None（不给出已确认净差）
     pub net_difference_cents: Option<i64>,
     pub needs_review: bool,
+    /// 存在重复单号时保留每笔原始金额，不把相同键的多条记录相加。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_rows: Vec<ReviewRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReviewRow {
+    pub group_index: usize,
+    pub side: String,
+    pub row: u32,
+    pub amount_cents: i64,
 }
 
 /// 按门店、日期、单号对账（AC25A、AC25B 核心）。
@@ -87,6 +108,7 @@ pub fn reconcile(flow: &ParsedTable, ledger: &ParsedTable) -> ReconResult {
     keys.dedup();
 
     let mut groups: Vec<ReconGroup> = Vec::new();
+    let mut review_rows = Vec::new();
     let mut any_review = false;
     let mut net: i64 = 0;
 
@@ -94,13 +116,23 @@ pub fn reconcile(flow: &ParsedTable, ledger: &ParsedTable) -> ReconResult {
         let f = flow_map.get(key).cloned().unwrap_or_default();
         let l = ledger_map.get(key).cloned().unwrap_or_default();
 
-        let flow_sum: i64 = f.iter().map(|(_, a)| *a).sum();
-        let ledger_sum: i64 = l.iter().map(|(_, a)| *a).sum();
+        let flow_sum = if f.len() == 1 { f[0].1 } else { 0 };
+        let ledger_sum = if l.len() == 1 { l[0].1 } else { 0 };
         let flow_rows: Vec<u32> = f.iter().map(|(r, _)| *r).collect();
         let ledger_rows: Vec<u32> = l.iter().map(|(r, _)| *r).collect();
 
         let (status, diff_cents, reason) = if f.len() > 1 || l.len() > 1 {
             any_review = true;
+            for (side, records) in [("流水", &f), ("台账", &l)] {
+                for &(row, amount_cents) in records {
+                    review_rows.push(ReviewRow {
+                        group_index: groups.len(),
+                        side: side.into(),
+                        row,
+                        amount_cents,
+                    });
+                }
+            }
             (
                 GroupStatus::NeedsReview,
                 0,
@@ -144,6 +176,7 @@ pub fn reconcile(flow: &ParsedTable, ledger: &ParsedTable) -> ReconResult {
         groups,
         net_difference_cents: if any_review { None } else { Some(net) },
         needs_review: any_review,
+        review_rows,
     }
 }
 
@@ -181,11 +214,8 @@ pub fn build_workbook(result: &ReconResult) -> ReconWorkbook {
         .groups
         .iter()
         .map(|g| {
-            let mut source_rows: Vec<String> = g
-                .flow_rows
-                .iter()
-                .map(|r| format!("流水!{r}"))
-                .collect();
+            let mut source_rows: Vec<String> =
+                g.flow_rows.iter().map(|r| format!("流水!{r}")).collect();
             source_rows.extend(g.ledger_rows.iter().map(|r| format!("台账!{r}")));
             ReconOutputRow {
                 store: g.store.clone(),
@@ -205,11 +235,11 @@ pub fn build_workbook(result: &ReconResult) -> ReconWorkbook {
         (0, rows.len() - 1)
     };
     let cached_total_cents = rows.iter().map(|r| r.diff_cents).sum();
-    let total_formula = if rows.is_empty() {
+    let total_formula = if rows.is_empty() || result.needs_review {
         String::new()
     } else {
-        // 明细从第 2 行开始（表头第 1 行），差异在 D 列
-        format!("=SUM(D2:D{})", rows.len() + 1)
+        // 明细从第 2 行开始（表头第 1 行），差异在 F 列
+        format!("=SUM(F2:F{})", rows.len() + 1)
     };
     ReconWorkbook {
         rows,
@@ -230,20 +260,26 @@ pub fn verify_workbook(result: &ReconResult, wb: &ReconWorkbook) -> Result<(), V
     }
 
     // 1) 独立复算：逐行用来源金额以分重算差额，与输出明细比对
-    for g in &result.groups {
+    for (position, g) in result.groups.iter().enumerate() {
         let Some(row) = wb
             .rows
-            .iter()
-            .find(|r| r.store == g.store && r.date == g.date && r.doc_no == g.doc_no)
+            .get(position)
+            .filter(|r| r.store == g.store && r.date == g.date && r.doc_no == g.doc_no)
         else {
-            errors.push(format!("输出明细缺少分组: {} {} {}", g.store, g.date, g.doc_no));
+            errors.push(format!(
+                "输出明细缺少分组: {} {} {}",
+                g.store, g.date, g.doc_no
+            ));
             continue;
         };
         let independent_diff = match g.status {
             GroupStatus::NeedsReview => 0,
             _ => g.flow_cents - g.ledger_cents,
         };
-        if row.diff_cents != independent_diff || row.flow_cents != g.flow_cents || row.ledger_cents != g.ledger_cents {
+        if row.diff_cents != independent_diff
+            || row.flow_cents != g.flow_cents
+            || row.ledger_cents != g.ledger_cents
+        {
             errors.push(format!(
                 "明细差异与来源行复算不一致: {} {} {}（输出 {}，复算 {}）",
                 g.store, g.date, g.doc_no, row.diff_cents, independent_diff
@@ -264,7 +300,13 @@ pub fn verify_workbook(result: &ReconResult, wb: &ReconWorkbook) -> Result<(), V
     // 2) 合计公式范围：必须覆盖全部明细行（删去一行即报错）
     if !wb.rows.is_empty() {
         let (start, end) = wb.total_range;
-        if start != 0 || end + 1 < wb.rows.len() {
+        if !result.needs_review && wb.total_formula != format!("=SUM(F2:F{})", wb.rows.len() + 1) {
+            errors.push("合计公式范围不正确，须覆盖全部差额明细".into());
+        }
+        if end >= wb.rows.len() {
+            errors.push("合计公式范围超出明细".into());
+        }
+        if start != 0 || end.saturating_add(1) < wb.rows.len() {
             for i in 0..wb.rows.len() {
                 if i < start || i > end {
                     errors.push(format!(
@@ -300,6 +342,153 @@ pub fn verify_workbook(result: &ReconResult, wb: &ReconWorkbook) -> Result<(), V
     } else {
         Err(errors)
     }
+}
+
+/// 对刚生成的工作簿重新开卷。独立按原始记录分桶，逐行核对数值、空白和来源，
+/// 再从源表直接求净额并对比公式范围与缓存。仅接收本机生成的有界输出。
+pub(crate) fn verify_xlsx(
+    bytes: &[u8],
+    flow: &ParsedTable,
+    ledger: &ParsedTable,
+) -> Result<(), String> {
+    use crate::table::{ParsedRow, parse_amount_cents};
+    use calamine::{Data, Range, Reader, Xlsx, open_workbook_from_rs};
+    fn text_at(sheet: &Range<Data>, r: u32, c: u32) -> String {
+        sheet
+            .get_value((r, c))
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    }
+    fn check_money(
+        sheet: &Range<Data>,
+        r: u32,
+        c: u32,
+        expected: Option<i64>,
+    ) -> Result<(), String> {
+        let cell = sheet.get_value((r, c));
+        let matches = match (cell, expected) {
+            (None | Some(Data::Empty), None) => true,
+            (Some(n @ (Data::Float(_) | Data::Int(_))), Some(amount)) => {
+                parse_amount_cents(&n.to_string()) == Ok(amount)
+            }
+            _ => false,
+        };
+        if matches {
+            Ok(())
+        } else {
+            Err(format!(
+                "成品第 {} 行第 {} 列金额、空白或公式缓存复核失败",
+                r + 1,
+                c + 1
+            ))
+        }
+    }
+    let mut wb: Xlsx<_> =
+        open_workbook_from_rs(std::io::Cursor::new(bytes)).map_err(|_| "无法复读对账工作簿")?;
+    let detail = wb
+        .worksheet_range("收款差异明细")
+        .map_err(|_| "缺少差异明细表")?;
+    let summary = wb.worksheet_range("汇总").map_err(|_| "缺少汇总表")?;
+    let review = wb.worksheet_range("待复核").map_err(|_| "缺少待复核表")?;
+    let formulas = wb
+        .worksheet_formula("收款差异明细")
+        .map_err(|_| "无法核验公式")?;
+    let mut buckets: BTreeMap<(&str, &str, &str), [Vec<&ParsedRow>; 2]> = BTreeMap::new();
+    let mut net = 0i128;
+    for (side, table) in [flow, ledger].iter().enumerate() {
+        for row in &table.rows {
+            buckets
+                .entry((&row.store, &row.date, &row.doc_no))
+                .or_default()[side]
+                .push(row);
+            net += if side == 0 {
+                i128::from(row.amount_cents)
+            } else {
+                -i128::from(row.amount_cents)
+            };
+        }
+    }
+    let total_row = buckets.len() as u32 + 1;
+    if detail.height() != total_row as usize + 1
+        || summary.height() != 7
+        || text_at(&detail, total_row, 0) != "净差合计"
+    {
+        return Err("成品明细或汇总行数有误".into());
+    }
+    let mut counts = [0; 5];
+    let mut pending = 1;
+    for (index, ((store, date, doc), pair)) in buckets.into_iter().enumerate() {
+        let r = index as u32 + 1;
+        let disputed = pair.iter().any(|records| records.len() > 1);
+        let mut delta = 0;
+        for (side, records) in pair.iter().enumerate() {
+            let amount = match records.as_slice() {
+                [single] => Some(single.amount_cents),
+                _ => None,
+            };
+            check_money(&detail, r, 3 + side as u32, amount)?;
+            let ids: Vec<_> = records.iter().map(|r| r.row).collect();
+            if text_at(&detail, r, 7 + side as u32) != crate::ooxml::join_rows(&ids) {
+                return Err(format!("差异明细第 {} 行来源行号不一致", r + 1));
+            }
+            if disputed {
+                for source in records {
+                    let side_name = if side == 0 { "流水" } else { "台账" };
+                    if [store, date, doc, side_name]
+                        .iter()
+                        .enumerate()
+                        .any(|(col, s)| text_at(&review, pending, col as u32) != *s)
+                        || text_at(&review, pending, 4) != source.row.to_string()
+                    {
+                        return Err(format!("待复核第 {} 行记录不一致", pending + 1));
+                    }
+                    check_money(&review, pending, 5, Some(source.amount_cents))?;
+                    pending += 1;
+                }
+            } else if let Some(cents) = amount {
+                delta += if side == 0 { cents } else { -cents };
+            }
+        }
+        let category = if disputed {
+            4
+        } else if pair[0].is_empty() {
+            3
+        } else if pair[1].is_empty() {
+            2
+        } else {
+            usize::from(delta != 0)
+        };
+        counts[category] += 1;
+        let label = ["一致", "金额差异", "仅流水", "仅台账", "待复核"][category];
+        if [store, date, doc]
+            .iter()
+            .enumerate()
+            .any(|(c, s)| text_at(&detail, r, c as u32) != *s)
+            || text_at(&detail, r, 6) != label
+            || !matches!(detail.get_value((r, 2)), Some(Data::String(_)))
+        {
+            return Err(format!("差异明细第 {} 行单据或分类不一致", r + 1));
+        }
+        check_money(&detail, r, 5, (!disputed).then_some(delta))?;
+    }
+    if review.height() != pending as usize
+        || counts
+            .iter()
+            .enumerate()
+            .any(|(i, n)| text_at(&summary, i as u32 + 1, 1) != n.to_string())
+    {
+        return Err("待复核行数或汇总组数与源表不一致".into());
+    }
+    let expected = (pending == 1).then_some(i64::try_from(net).map_err(|_| "净差越界")?);
+    check_money(&detail, total_row, 5, expected)?;
+    check_money(&summary, 6, 1, expected)?;
+    let expected_formula = expected.map(|_| format!("SUM(F2:F{total_row})"));
+    if formulas.used_cells().count() != usize::from(expected.is_some())
+        || formulas.get_value((total_row, 5)) != expected_formula.as_ref()
+    {
+        return Err("成品净差合计公式范围复核失败".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -345,7 +534,11 @@ mod tests {
         verify_workbook(&r, &wb).unwrap();
         // 来源行号可追溯
         assert_eq!(
-            wb.rows.iter().find(|x| x.doc_no == "002").unwrap().source_rows,
+            wb.rows
+                .iter()
+                .find(|x| x.doc_no == "002")
+                .unwrap()
+                .source_rows,
             vec!["流水!3".to_string(), "台账!3".to_string()]
         );
     }
@@ -353,10 +546,7 @@ mod tests {
     #[test]
     fn ac25b_样例B增加同号记录_B全组待复核_不自动合并_不给出已确认净差() {
         // 样例 A 的流水末尾追加 B 200（同号，流水第 5 行）
-        let flow_b = format!(
-            "{}云栖庭院,2026-12-02,002,CNY,200\n",
-            SAMPLE_A_FLOW
-        );
+        let flow_b = format!("{}云栖庭院,2026-12-02,002,CNY,200\n", SAMPLE_A_FLOW);
         let flow = parse_csv("流水", &flow_b).unwrap();
         let ledger = parse_csv("台账", SAMPLE_A_LEDGER).unwrap();
 
@@ -377,7 +567,10 @@ mod tests {
         // 待复核结果阻止定稿
         let wb = build_workbook(&r);
         let errs = verify_workbook(&r, &wb).unwrap_err();
-        assert!(errs.iter().any(|e| e.contains("待复核") && e.contains("禁止定稿")));
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("待复核") && e.contains("禁止定稿"))
+        );
     }
 
     #[test]
@@ -409,13 +602,15 @@ mod tests {
         bad_detail.rows[1].diff_cents += 1;
         bad_detail.cached_total_cents += 1;
         let errs3 = verify_workbook(&r, &bad_detail).unwrap_err();
-        assert!(errs3.iter().any(|e| e.contains("不一致")), "应识别独立复算不一致: {errs3:?}");
+        assert!(
+            errs3.iter().any(|e| e.contains("不一致")),
+            "应识别独立复算不一致: {errs3:?}"
+        );
     }
 
     #[test]
     fn 源表金额公式在解析阶段即被拦截() {
-        let formula_csv =
-            "门店,日期,单据号,币种,金额\n云栖庭院,2026-12-01,001,CNY,=100+0\n";
+        let formula_csv = "门店,日期,单据号,币种,金额\n云栖庭院,2026-12-01,001,CNY,=100+0\n";
         assert!(parse_csv("流水", formula_csv).is_err());
     }
 

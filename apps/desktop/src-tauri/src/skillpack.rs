@@ -4,11 +4,12 @@
 //! → 原子换名安装。任何一步失败：删除暂存、保留已安装目录、零目录外写入。
 //! 重复导入同摘要整包：幂等（只装一份）。必需资源缺失/超限/损坏 → 整包拒绝。
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::store::Store;
 
@@ -21,7 +22,11 @@ pub fn extract_zip_entries(
 ) -> Result<Vec<PackEntry>, PackError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| PackError::Reject(format!("ZIP 容器损坏或格式无效: {e}")))?;
-    if archive.len() > MAX_ENTRIES * 2 {
+    // zip 按原始文件名建立索引，重复项可能已被合并，必须在读取索引前检查。
+    if archive.has_duplicate_names() {
+        return Err(PackError::Reject("ZIP 中存在重复条目".into()));
+    }
+    if archive.len() > MAX_ENTRIES {
         return Err(PackError::Reject(format!(
             "ZIP 条目数过多: {}",
             archive.len()
@@ -39,30 +44,28 @@ pub fn extract_zip_entries(
             .name()
             .map_err(|e| PackError::Reject(format!("ZIP 条目名无效: {e}")))?
             .into_owned();
-        // 跳过目录条目，但仍禁止危险路径
+        if file.is_symlink() || file.unix_mode().is_some_and(|mode| {
+            !matches!(mode & 0o170000, 0 | 0o040000 | 0o100000)
+        }) {
+            return Err(PackError::Reject(format!("包内符号链接或特殊文件被拒绝: {raw_name}")));
+        }
         if file.is_dir() {
-            let trimmed = raw_name.trim_end_matches('/');
-            if !trimmed.is_empty() && is_dangerous_path(trimmed) {
-                return Err(PackError::Reject(format!("越界目录路径: {raw_name}")));
+            let trimmed = raw_name.strip_suffix('/').unwrap_or(&raw_name);
+            if is_dangerous_path(trimmed) || file.size() != 0 {
+                return Err(PackError::Reject(format!("越界或无效目录: {raw_name}")));
             }
             continue;
         }
         if is_dangerous_path(&raw_name) {
             return Err(PackError::Reject(format!("越界路径: {raw_name}")));
         }
-        // Unix 符号链接检测（内置 is_symlink + S_IFLNK = 0o120000 双重拦截）
-        if file.is_symlink() {
-            return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
-        }
-        if let Some(mode) = file.unix_mode() {
-            if (mode & 0o170000) == 0o120000 {
-                return Err(PackError::Reject(format!("包内符号链接被拒绝: {raw_name}")));
-            }
-        }
 
         let lower = raw_name.to_lowercase();
-        let entry_limit = if lower.starts_with("assets/") || lower.starts_with("templates/") {
+        // Finder 和 Explorer 可多包一层目录，按实际资源目录提前限流。
+        let entry_limit = if lower.split('/').any(|part| matches!(part, "assets" | "templates")) {
             max_template_bytes
+        } else if lower.rsplit('/').next() == Some(RESOURCE_MANIFEST) {
+            MAX_RIGHTS_BYTES
         } else {
             MAX_PACK_BYTES
         };
@@ -120,6 +123,7 @@ pub struct PackPlan {
     /// 整包摘要（全部条目路径+内容的稳定摘要）
     pub digest: String,
     pub files: Vec<(String, u64)>,
+    pub resource_rights: Vec<ResourceRight>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,6 +171,145 @@ pub fn is_dangerous_path(path: &str) -> bool {
     path.split('/').any(|seg| portable_segment(seg).is_err())
 }
 
+pub const RESOURCE_MANIFEST: &str = "resources.json";
+const MAX_RIGHTS_BYTES: usize = 256 * 1024;
+
+/// 导入者对单个资源的声明。它只能缩小个人只读范围，不能作为企业签名或分发授权。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRight {
+    pub path: String,
+    pub bytes: u64,
+    pub sha256: String,
+    pub owner: String,
+    pub license: String,
+    pub scope: String,
+    pub distribution: String,
+    pub evidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResourceManifest {
+    version: u32,
+    resources: Vec<ResourceRight>,
+}
+
+pub(crate) fn hidden_mark(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
+/// 根声明和单项授权共用同一条最低要求。只判断是否给出具体信息，不替代许可审核。
+pub(crate) fn valid_rights_field(value: &str) -> bool {
+    let content = value.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’')
+    });
+    value == value.trim()
+        && value.chars().count() <= 240
+        && !value.chars().any(|c| c.is_control() || hidden_mark(c))
+        && !matches!(
+            content.to_ascii_lowercase().as_str(),
+            "" | "unknown"
+                | "unlicensed"
+                | "none"
+                | "n/a"
+                | "未授权"
+                | "未知"
+                | "无许可"
+                | "待确认"
+        )
+}
+
+fn resource_rights(
+    text: &str,
+    contents: &BTreeMap<&str, (&[u8], String)>,
+) -> Result<Vec<ResourceRight>, String> {
+    let master = text
+        .lines()
+        .skip(usize::from(text.lines().next() == Some("---")))
+        .take_while(|line| line.trim() != "---")
+        .filter_map(|line| line.split_once(':'))
+        .find(|(key, _)| key.trim() == "master")
+        .map(|(_, value)| value.trim().trim_matches('"'));
+    let mut required = master.is_some();
+    for path in contents.keys() {
+        if path.to_ascii_lowercase().ends_with(".master.txt") && master != Some(*path) {
+            return Err("禁止未声明的母版".into());
+        }
+        required |= path
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case("proprietary"));
+    }
+    if let Some(path) = master {
+        if !path.starts_with("templates/") || !path.ends_with(".master.txt") {
+            return Err("母版必须为 templates/ 下的 .master.txt 文件".into());
+        }
+        if !contents.contains_key(path) {
+            return Err("缺少声明中的母版".into());
+        }
+    }
+    let Some((raw, _)) = contents.get(RESOURCE_MANIFEST) else {
+        return if required {
+            Err("缺少资源许可清单 resources.json，根许可不能替代单项授权".into())
+        } else {
+            Ok(vec![])
+        };
+    };
+    if raw.len() > MAX_RIGHTS_BYTES {
+        return Err("资源许可清单超过 256 KiB".into());
+    }
+    let manifest: ResourceManifest =
+        serde_json::from_slice(raw).map_err(|_| "资源许可清单字段缺失、重复或格式错误")?;
+    if manifest.version != 1
+        || manifest.resources.is_empty()
+        || manifest.resources.len() + 2 != contents.len()
+    {
+        return Err("资源许可清单必须逐项覆盖所有资源，不能缺少或多列".into());
+    }
+    let mut grants = BTreeMap::new();
+    for item in &manifest.resources {
+        let path = item.path.as_str();
+        if matches!(path, "SKILL.md" | RESOURCE_MANIFEST) || grants.insert(path, item).is_some() {
+            return Err("资源许可清单包含重复或保留路径".into());
+        }
+        let (bytes, digest) = contents.get(path).ok_or("缺少许可清单中声明的资源")?;
+        if bytes.is_empty()
+            || item.bytes != bytes.len() as u64
+            || digest_hex(&item.sha256).ok() != Some(digest.as_str())
+        {
+            return Err(format!("资源长度或摘要不符，请重新核实授权并审批 {path}"));
+        }
+        let invalid = [&item.owner, &item.license, &item.evidence]
+            .iter()
+            .any(|value| !valid_rights_field(value));
+        if invalid
+            || item.scope != "personal-readonly"
+            || !matches!(item.distribution.as_str(), "internal-only" | "granted")
+        {
+            return Err(format!("资源归属、许可、使用范围、分发权或证据无效 {path}"));
+        }
+    }
+    // 衍生物必须能追溯到同一包中获准的原始资源，不得扩大上游的分发权。
+    for item in &manifest.resources {
+        let mut next = item;
+        let mut depth = 0;
+        while let Some(parent) = next.derived_from.as_deref() {
+            depth += 1;
+            if depth >= grants.len() {
+                return Err("资源衍生关系不得循环".into());
+            }
+            next = grants.get(parent).ok_or("缺少衍生资源的原始授权")?;
+            if item.distribution == "granted" && next.distribution != "granted" {
+                return Err("衍生资源不得扩大原始分发权".into());
+            }
+        }
+    }
+    Ok(manifest.resources)
+}
+
 /// 结构与上限校验，产出安装计划；任何违规整包拒绝（AC11B、V2-02）。
 pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<PackPlan, PackError> {
     if entries.is_empty() {
@@ -187,10 +330,10 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     let EntryKind::File(bytes) = &skill_md.kind else {
         return Err(PackError::Reject("SKILL.md 不能是链接".into()));
     };
-    let text = String::from_utf8(bytes.clone())
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| PackError::Reject("SKILL.md 不是有效 UTF-8".into()))?;
-    let name = extract_field(&text, "name").ok_or_else(|| PackError::Reject("SKILL.md 缺少 name".into()))?;
-    let version = extract_field(&text, "version")
+    let name = extract_field(text, "name").ok_or_else(|| PackError::Reject("SKILL.md 缺少 name".into()))?;
+    let version = extract_field(text, "version")
         .ok_or_else(|| PackError::Reject("SKILL.md 缺少 version".into()))?;
     if name.is_empty() || version.is_empty() {
         return Err(PackError::Reject("name/version 不能为空".into()));
@@ -236,19 +379,19 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     files.sort();
 
     // 整包摘要：全部条目（含 SKILL.md）路径与 SHA-256 内容摘要（真实密码学哈希）
-    let mut sorted_files: Vec<(&str, &[u8])> = entries
+    let contents: BTreeMap<_, _> = entries
         .iter()
         .filter_map(|e| match &e.kind {
-            EntryKind::File(bytes) => Some((e.path.as_str(), bytes.as_slice())),
+            EntryKind::File(bytes) => Some((e.path.as_str(), (bytes.as_slice(), crate::crypto::sha256_hex(bytes)))),
             _ => None,
         })
         .collect();
-    sorted_files.sort_by_key(|(p, _)| *p);
+    let resource_rights = resource_rights(text, &contents).map_err(PackError::Reject)?;
     let mut hash_input = String::new();
-    for (path, bytes) in sorted_files {
+    for (path, (_, hash)) in contents {
         hash_input.push_str(path);
         hash_input.push('\u{1}');
-        hash_input.push_str(&crate::crypto::sha256_hex(bytes));
+        hash_input.push_str(&hash);
         hash_input.push('\u{2}');
     }
     let digest = format!("sha256:{}", crate::crypto::sha256_hex(hash_input.as_bytes()));
@@ -258,6 +401,7 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
         version,
         digest,
         files,
+        resource_rights,
     })
 }
 
@@ -492,35 +636,74 @@ mod tests {
     #[test]
     fn v2_02_受信母版超限_缺失_损坏整包拒绝旧版不受影响() {
         let (_root, store, skills, staging) = setup_env();
-        // 先装一版可信旧版
-        let good = vec![
-            skill_md("项目周报", "1.0.0"),
-            template("assets/master.xlsx", 1024),
-        ];
-        let receipt = import(&store, &skills, &staging, &good, MAX_TEMPLATE_BYTES, "personal").unwrap();
+        const PATH: &str = "templates/weekly.master.txt";
+        let master = template(PATH, MAX_TEMPLATE_BYTES);
+        let EntryKind::File(raw) = &master.kind else {
+            unreachable!()
+        };
+        assert_eq!(raw.len(), 6 * 1024 * 1024);
+        let digest = crate::publish::content_digest(raw);
+        let manifest = PackEntry {
+            path: "resources.json".into(),
+            kind: EntryKind::File(
+                serde_json::to_vec(&serde_json::json!({
+                    "version":1,
+                    "resources":[{"path":PATH,"bytes":raw.len(),"sha256":digest,
+                        "scope":"personal-readonly","owner":"合成样例组","license":"内部评测",
+                        "distribution":"internal-only","evidence":"RH-SAMPLE-02"}]
+                }))
+                .unwrap(),
+            ),
+        };
+        let header = |version: &str| {
+            PackEntry {
+                path: "SKILL.md".into(),
+                kind: EntryKind::File(format!("---\nname: 项目周报\nversion: {version}\nkind: weekly\nlicense: 内部试用\nmaster: {PATH}\n---\n").into_bytes()),
+            }
+        };
+        let good = vec![header("1.0.0"), manifest.clone(), master.clone()];
+        let receipt = import(
+            &store,
+            &skills,
+            &staging,
+            &good,
+            MAX_TEMPLATE_BYTES,
+            "personal",
+        )
+        .unwrap();
+        let dir = crate::source_isolation::source_install_dir(&skills, "personal", &receipt.skill_id)
+            .unwrap();
+        let read_back = || fs::read(dir.join(PATH)).unwrap();
+        assert_eq!(read_back().as_slice(), raw);
         let skills_before = store.list_skills().unwrap();
-
-        // 超限（> 6 MiB 母版）
-        let oversized = vec![
-            skill_md("项目周报", "2.0.0"),
-            template("assets/master.xlsx", MAX_TEMPLATE_BYTES + 1),
-        ];
-        let err = import(&store, &skills, &staging, &oversized, MAX_TEMPLATE_BYTES, "personal").unwrap_err();
-        assert!(err.to_string().contains("母版超限"));
-
-        // 缺失母版（限额定为 6 MiB 的包但模板缺失）
-        let _missing = vec![skill_md("项目周报", "2.0.0")];
-        // 无模板不算缺失（模板清单按包自述），缺 SKILL.md 字段才整包拒——这里验证内容损坏：
-        // 损坏 = 同路径内容与登记摘要不符的场景以"暂存复核不一致"覆盖，这里用空内容 SKILL.md 模拟损坏包
-        let corrupted = vec![
-            PackEntry { path: "SKILL.md".into(), kind: EntryKind::File(vec![]) },
-        ];
-        assert!(import(&store, &skills, &staging, &corrupted, MAX_TEMPLATE_BYTES, "personal").is_err());
-
-        // 旧版不受影响
-        let skills_after = store.list_skills().unwrap();
-        assert_eq!(skills_before, skills_after);
-        assert!(skills_after.iter().any(|s| s.skill_id == receipt.skill_id));
+        let fail = |resources: Vec<PackEntry>, reason: &str| {
+            let mut entries = vec![header("2.0.0"), manifest.clone()];
+            entries.extend(resources);
+            let err = import(
+                &store,
+                &skills,
+                &staging,
+                &entries,
+                MAX_TEMPLATE_BYTES,
+                "personal",
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(store.list_skills().unwrap(), skills_before);
+            assert_eq!(crate::publish::content_digest(&read_back()), digest);
+            assert_eq!(fs::read_dir(&staging).unwrap().count(), 0);
+        };
+        fail(vec![], "缺少");
+        fail(vec![template(PATH, MAX_TEMPLATE_BYTES + 1)], "母版超限");
+        let mut changed = raw.clone();
+        changed[MAX_TEMPLATE_BYTES - 1] ^= 1;
+        fail(
+            vec![PackEntry {
+                path: PATH.into(),
+                kind: EntryKind::File(changed),
+            }],
+            "摘要",
+        );
     }
 
     #[test]

@@ -6,8 +6,10 @@
 
 use std::io::Cursor;
 
-use calamine::{open_workbook_from_rs, Data, Reader, Xlsx};
+use calamine::{DataRef, Reader, Xlsx, open_workbook_from_rs};
 use serde::Serialize;
+
+mod percentages;
 
 /// 必需表头列（顺序不限，按列名映射）。
 pub const REQUIRED_COLUMNS: [&str; 5] = ["门店", "日期", "单据号", "币种", "金额"];
@@ -38,8 +40,13 @@ impl std::fmt::Display for TableError {
             f,
             "表 {} 第 {} 行{}: {}",
             self.table,
-            self.row.map(|r| r.to_string()).unwrap_or_else(|| "-".into()),
-            self.column.as_deref().map(|c| format!(" [{c}]")).unwrap_or_default(),
+            self.row
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".into()),
+            self.column
+                .as_deref()
+                .map(|c| format!(" [{c}]"))
+                .unwrap_or_default(),
             self.reason
         )
     }
@@ -72,9 +79,16 @@ pub struct ParsedTable {
 }
 
 /// 校验日期是否真实存在（YYYY-MM-DD，考虑闰年）。
-fn valid_date(s: &str) -> bool {
+pub(crate) fn valid_date(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+    {
         return false;
     }
     let (Ok(y), Ok(m), Ok(d)) = (
@@ -84,7 +98,7 @@ fn valid_date(s: &str) -> bool {
     ) else {
         return false;
     };
-    if !(1..=12).contains(&m) || d == 0 {
+    if y == 0 || !(1..=12).contains(&m) || d == 0 {
         return false;
     }
     let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
@@ -104,7 +118,7 @@ fn valid_date(s: &str) -> bool {
 }
 
 /// 金额字符串 → 整数分（严格两位小数以内，拒绝公式与非法格式）。
-fn parse_amount_cents(raw: &str) -> Result<i64, &'static str> {
+pub(crate) fn parse_amount_cents(raw: &str) -> Result<i64, &'static str> {
     let s = raw.trim();
     if s.is_empty() {
         return Err("金额为空");
@@ -123,7 +137,7 @@ fn parse_amount_cents(raw: &str) -> Result<i64, &'static str> {
     let mut parts = body.split('.');
     let int_part = parts.next().unwrap_or("");
     let frac_part = parts.next();
-    if parts.next().is_some() {
+    if frac_part == Some("") || parts.next().is_some() {
         return Err("金额格式非法");
     }
     if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
@@ -151,10 +165,7 @@ fn parse_amount_cents(raw: &str) -> Result<i64, &'static str> {
 }
 
 /// 统一校验与构造（CSV 与 XLSX 共用）。
-fn build_table(
-    table: &str,
-    rows: Vec<(u32, Vec<String>)>,
-) -> Result<ParsedTable, TableError> {
+fn build_table(table: &str, rows: Vec<(u32, Vec<String>)>) -> Result<ParsedTable, TableError> {
     // 找表头行：第一个非全空行
     let header_pos = rows
         .iter()
@@ -166,6 +177,14 @@ fn build_table(
     // 必备表头列校验
     let mut col_idx: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for required in REQUIRED_COLUMNS {
+        if header.iter().filter(|h| *h == required).count() > 1 {
+            return Err(TableError::new(
+                table,
+                Some(header_row_no),
+                Some(required),
+                "表头重复，请仅保留一列",
+            ));
+        }
         match header.iter().position(|h| h == required) {
             Some(i) => {
                 col_idx.insert(required, i);
@@ -185,19 +204,43 @@ fn build_table(
     let mut stores: Vec<String> = Vec::new();
     let mut table_currency: Option<String> = None;
     let mut total_cents: i64 = 0;
+    let mut absolute_cents = 0u64;
+    let mut seen_stores = std::collections::BTreeSet::new();
 
     for (row_no, cells) in rows.iter().skip(header_pos + 1) {
         if cells.iter().all(|c| c.trim().is_empty()) {
             continue; // 跳过空行（行号保持源表行号）
         }
+        if cells
+            .iter()
+            .skip(header.len())
+            .any(|s| !s.trim().is_empty())
+        {
+            return Err(TableError::new(
+                table,
+                Some(*row_no),
+                None,
+                "数据列多于表头，请检查金额分隔符或空表头",
+            ));
+        }
         let cell = |name: &str| -> String {
             let idx = col_idx[name];
-            cells.get(idx).cloned().unwrap_or_default().trim().to_string()
+            cells
+                .get(idx)
+                .cloned()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
         };
 
         let store = cell("门店");
         if store.is_empty() {
-            return Err(TableError::new(table, Some(*row_no), Some("门店"), "门店为空"));
+            return Err(TableError::new(
+                table,
+                Some(*row_no),
+                Some("门店"),
+                "门店为空",
+            ));
         }
         let date = cell("日期");
         if !valid_date(&date) {
@@ -210,11 +253,34 @@ fn build_table(
         }
         let doc_no = cell("单据号");
         if doc_no.is_empty() {
-            return Err(TableError::new(table, Some(*row_no), Some("单据号"), "空单据号"));
+            return Err(TableError::new(
+                table,
+                Some(*row_no),
+                Some("单据号"),
+                "空单据号",
+            ));
+        }
+        for (column, value) in [("门店", &store), ("单据号", &doc_no)] {
+            if value.starts_with('=')
+                || value.chars().count() > 120
+                || value.chars().any(char::is_control)
+            {
+                return Err(TableError::new(
+                    table,
+                    Some(*row_no),
+                    Some(column),
+                    "请使用不超过 120 个字符的普通文本，不能使用公式或控制字符",
+                ));
+            }
         }
         let currency = cell("币种");
         if currency.is_empty() {
-            return Err(TableError::new(table, Some(*row_no), Some("币种"), "币种为空"));
+            return Err(TableError::new(
+                table,
+                Some(*row_no),
+                Some("币种"),
+                "币种为空",
+            ));
         }
         // 先判混币（同批多币种），再判币种是否受支持
         match &table_currency {
@@ -241,15 +307,24 @@ fn build_table(
         }
 
         let amount_raw = cell("金额");
-        let amount_cents = parse_amount_cents(&amount_raw).map_err(|reason| {
-            TableError::new(table, Some(*row_no), Some("金额"), reason)
-        })?;
+        let amount_cents = parse_amount_cents(&amount_raw)
+            .map_err(|reason| TableError::new(table, Some(*row_no), Some("金额"), reason))?;
 
+        // 两表任意分组及差额都能以 Excel 的 15 位有效数字精确表示到分。
+        absolute_cents += amount_cents.unsigned_abs();
+        if absolute_cents > 499_999_999_999_999 {
+            return Err(TableError::new(
+                table,
+                Some(*row_no),
+                Some("金额"),
+                "金额绝对值累计超出可精确到分的范围，请分批处理",
+            ));
+        }
         total_cents = total_cents
             .checked_add(amount_cents)
             .ok_or_else(|| TableError::new(table, Some(*row_no), Some("金额"), "合计越界"))?;
 
-        if !stores.contains(&store) {
+        if seen_stores.insert(store.clone()) {
             stores.push(store.clone());
         }
         parsed_rows.push(ParsedRow {
@@ -263,11 +338,24 @@ fn build_table(
     }
 
     if parsed_rows.is_empty() {
-        return Err(TableError::new(table, Some(header_row_no + 1), None, "没有数据行"));
+        return Err(TableError::new(
+            table,
+            Some(header_row_no + 1),
+            None,
+            "没有数据行",
+        ));
     }
 
-    let date_min = parsed_rows.iter().map(|r| r.date.clone()).min().unwrap_or_default();
-    let date_max = parsed_rows.iter().map(|r| r.date.clone()).max().unwrap_or_default();
+    let date_min = parsed_rows
+        .iter()
+        .map(|r| r.date.clone())
+        .min()
+        .unwrap_or_default();
+    let date_max = parsed_rows
+        .iter()
+        .map(|r| r.date.clone())
+        .max()
+        .unwrap_or_default();
 
     Ok(ParsedTable {
         table: table.to_string(),
@@ -281,133 +369,196 @@ fn build_table(
     })
 }
 
-/// 解析 UTF-8 CSV：单元格用逗号分隔，支持引号与转义；行号 1-based。
+const MAX_ROWS: usize = 20_001;
+const MAX_COLS: usize = 128;
+const MAX_CELLS: usize = 250_000;
+const MAX_FIELD: usize = 4096;
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+pub(crate) type Rows = Vec<(u32, Vec<String>)>;
+
+/// UTF-8 CSV，支持 BOM、引号中的逗号与换行、双引号转义及 CRLF。
 pub fn parse_csv(table: &str, content: &str) -> Result<ParsedTable, TableError> {
-    let content = content.strip_prefix('\u{feff}').unwrap_or(content); // 去 BOM
-    let mut rows: Vec<(u32, Vec<String>)> = Vec::new();
-    let mut cur: Vec<String> = Vec::new();
+    build_table(table, csv_rows(table, content)?)
+}
+
+pub(crate) fn csv_rows(table: &str, content: &str) -> Result<Rows, TableError> {
+    if content.len() > MAX_TEXT {
+        return Err(TableError::new(table, None, None, "CSV 超过 16 MiB"));
+    }
+    let mut rows = Vec::new();
+    let mut cur = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
-    let mut chars = content.chars().peekable();
-    let mut row_no: u32 = 0;
-    let mut pending_row = false;
-
-    while let Some(ch) = chars.next() {
+    let mut closed = false;
+    let mut total_cells = 0;
+    let mut chars = content.trim_start_matches('\u{feff}').chars().peekable();
+    loop {
+        let ch = chars.next();
+        let row_no = rows.len() as u32 + 1;
+        let error = |message: &str| TableError::new(table, Some(row_no), None, message);
+        if field.len() > MAX_FIELD {
+            return Err(error("单元格内容超过 4096 字节"));
+        }
         if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
+            match ch {
+                Some('"') if chars.peek() == Some(&'"') => {
                     chars.next();
                     field.push('"');
-                } else {
-                    in_quotes = false;
                 }
-            } else {
-                field.push(ch);
+                Some('"') => {
+                    in_quotes = false;
+                    closed = true;
+                }
+                Some(c) => field.push(c),
+                None => return Err(error("CSV 引号未闭合")),
             }
             continue;
         }
         match ch {
-            '"' if field.is_empty() => {
-                in_quotes = true;
-                pending_row = true;
-            }
-            ',' => {
-                cur.push(std::mem::take(&mut field));
-                pending_row = true;
-            }
-            '\r' => {
-                // CRLF：忽略 CR，由 LF 或末尾收束
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
+            None if cur.is_empty() && field.is_empty() && !closed => break,
+            None | Some(',' | '\r' | '\n') => {
+                total_cells += 1;
+                if cur.len() >= MAX_COLS || rows.len() >= MAX_ROWS || total_cells > MAX_CELLS {
+                    return Err(error("表格超出 2 万行、128 列或 25 万单元格，请分批处理"));
                 }
                 cur.push(std::mem::take(&mut field));
-                row_no += 1;
-                rows.push((row_no, std::mem::take(&mut cur)));
-                pending_row = false;
+                closed = false;
+                if ch != Some(',') {
+                    if ch == Some('\r') && chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    rows.push((row_no, std::mem::take(&mut cur)));
+                }
+                if ch.is_none() {
+                    break;
+                }
             }
-            '\n' => {
-                cur.push(std::mem::take(&mut field));
-                row_no += 1;
-                rows.push((row_no, std::mem::take(&mut cur)));
-                pending_row = false;
-            }
-            other => {
-                field.push(other);
-                pending_row = true;
-            }
+            Some('"') if field.is_empty() && !closed => in_quotes = true,
+            Some('"') => return Err(error("CSV 引号位置错误")),
+            Some(_) if closed => return Err(error("CSV 引号后应为分隔符或换行")),
+            Some(c) => field.push(c),
         }
     }
-    if in_quotes {
-        return Err(TableError::new(table, None, None, "CSV 引号未闭合"));
-    }
-    if pending_row || !field.is_empty() || !cur.is_empty() {
-        cur.push(field);
-        row_no += 1;
-        rows.push((row_no, cur));
-    }
-    build_table(table, rows)
+    Ok(rows)
 }
 
-/// 解析 XLSX（首个工作表）：公式金额被拒绝（不把公式缓存值当计算结果）。
 pub fn parse_xlsx(table: &str, bytes: &[u8]) -> Result<ParsedTable, TableError> {
-    let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes.to_vec()))
-        .map_err(|e| TableError::new(table, None, None, format!("XLSX 打开失败: {e}")))?;
-    let names = wb.sheet_names();
-    let sheet_name = names
-        .first()
-        .cloned()
-        .ok_or_else(|| TableError::new(table, None, None, "XLSX 缺少工作表"))?;
-    let range = wb
-        .worksheet_range(&sheet_name)
-        .map_err(|e| TableError::new(table, None, None, format!("XLSX 读取失败: {e}")))?;
+    build_table(table, read_xlsx_rows(table, bytes, true)?)
+}
 
-    // 公式检测：记录存在公式的绝对坐标
-    let formulas = wb.worksheet_formula(&sheet_name).ok();
-    let formula_at = |abs: (u32, u32)| -> Option<String> {
-        let f = formulas.as_ref()?;
-        let s = f.get_value(abs)?;
-        if s.is_empty() {
-            None
-        } else {
-            Some(s.clone())
+pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
+    read_xlsx_rows(table, bytes, false)
+}
+
+/// 按实际单元格流读取首张表。拒绝公式缓存，不按文件声明的巨大稀疏区域分配内存。
+fn read_xlsx_rows(table: &str, bytes: &[u8], recon: bool) -> Result<Rows, TableError> {
+    let error = |message: &str| TableError::new(table, None, None, message);
+    crate::ooxml::checked_archive(bytes).map_err(|e| error(&e))?;
+    let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes))
+        .map_err(|_| error("XLSX 打开失败，请确认格式与工作簿完整性"))?;
+    let name = wb
+        .sheet_names()
+        .into_iter()
+        .next()
+        .ok_or_else(|| error("XLSX 缺少工作表"))?;
+    let mut reader = wb
+        .worksheet_cells_reader(&name)
+        .map_err(|_| error("无法读取首张工作表"))?;
+    let mut rows: Rows = Vec::new();
+    let mut header_index: Option<usize> = None;
+    let mut cells = 0;
+    let mut expanded = 0;
+    while let Some(cell) = reader
+        .next_cell_with_formula_metadata()
+        .map_err(|_| error("工作表单元格损坏或值无效"))?
+    {
+        let (row, col) = cell.pos;
+        let col = col as usize;
+        let row_no = row.saturating_add(1);
+        let header = header_index
+            .and_then(|idx| rows[idx].1.get(col))
+            .map(|s| s.trim());
+        let problem = |reason: &str| TableError::new(table, Some(row_no), header, reason);
+        if cell.formula.is_some() {
+            return Err(problem("单元格为公式，请复制为值后再处理"));
         }
-    };
-
-    let start = range.start().unwrap_or((0, 0));
-    let mut rows: Vec<(u32, Vec<String>)> = Vec::new();
-    for (r_off, row) in range.rows().enumerate() {
-        let abs_row = start.0 + r_off as u32; // 0-based 绝对行
-        let row_no = abs_row + 1; // 1-based 源行号
-        let mut cells: Vec<String> = Vec::new();
-        for (c_off, cell) in row.iter().enumerate() {
-            let abs_col = start.1 + c_off as u32;
-            // 公式单元格：金额列由 build_table 之外单独拦截，这里先把公式标记写入
-            if let Some(f) = formula_at((abs_row, abs_col)) {
-                // 公式内容以 "=" 前缀呈现，金额列会在 parse_amount_cents 报"公式金额"
-                cells.push(format!("={f}"));
-                continue;
-            }
-            cells.push(match cell {
-                Data::Empty => String::new(),
-                Data::String(s) => s.clone(),
-                Data::Float(f) => {
-                    if f.fract() == 0.0 {
-                        format!("{f:.0}")
-                    } else {
-                        format!("{f}")
-                    }
+        if matches!(cell.value, DataRef::Empty) {
+            continue;
+        }
+        if col >= MAX_COLS || row as usize >= MAX_ROWS {
+            return Err(problem("表格超出 2 万行或 128 列，请分批处理"));
+        }
+        // 数值 1 可以显示为 001，不能从数值准确恢复原单号，也不能猜测补几个零。
+        if recon
+            && header == Some("单据号")
+            && !matches!(&cell.value, DataRef::String(_) | DataRef::SharedString(_))
+        {
+            return Err(problem("单据号须为文本，请按原始单号重新录入并保留前导零"));
+        }
+        let text = match cell.value {
+            DataRef::String(s) => s,
+            DataRef::SharedString(s) => s.to_owned(),
+            DataRef::Int(n) => n.to_string(),
+            DataRef::Float(n) if n.is_finite() => n.to_string(),
+            DataRef::Bool(b) => b.to_string(),
+            DataRef::DateTime(d)
+                if !d.is_duration() && (1.0..=2_958_465.0).contains(&d.as_f64()) =>
+            {
+                let (year, month, day, h, m, s, ms) = d.to_ymd_hms_milli();
+                if h != 0 || m != 0 || s != 0 || ms != 0 {
+                    return Err(problem("日期含时分秒，请统一为年月日"));
                 }
-                Data::Int(i) => i.to_string(),
-                Data::Bool(b) => b.to_string(),
-                Data::DateTime(dt) => dt.to_string(),
-                Data::DateTimeIso(s) => s.clone(),
-                Data::DurationIso(s) => s.clone(),
-                Data::Error(e) => format!("#ERR:{e:?}"),
-            });
+                format!("{year:04}-{month:02}-{day:02}")
+            }
+            DataRef::DateTimeIso(s) => s.trim_end_matches("T00:00:00").to_owned(),
+            _ => return Err(problem("单元格含错误或不支持的数据类型")),
+        };
+        expanded += text.len();
+        if text.len() > MAX_FIELD || expanded > MAX_TEXT {
+            return Err(problem("单元格内容过长或表格文本合计超过 16 MiB"));
         }
-        rows.push((row_no, cells));
+        if rows.last().is_none_or(|(r, _)| *r != row_no) {
+            if rows.last().is_some_and(|(r, _)| *r > row_no) {
+                return Err(problem("工作表存在乱序或重复的行"));
+            }
+            rows.push((row_no, Vec::new()));
+        }
+        if header_index.is_none() && !text.trim().is_empty() {
+            header_index = Some(rows.len() - 1);
+        }
+        let Some((_, row)) = rows.last_mut() else {
+            return Err(error("无法定位工作表行"));
+        };
+        if col < row.len() {
+            return Err(TableError::new(
+                table,
+                Some(row_no),
+                None,
+                "工作表存在乱序或重复的单元格",
+            ));
+        }
+        cells += col + 1 - row.len();
+        if cells > MAX_CELLS {
+            return Err(error("表格超过 25 万单元格，请分批处理"));
+        }
+        row.resize(col, String::new());
+        row.push(text);
     }
-    build_table(table, rows)
+    drop(reader);
+    if !recon && let Some(first) = header_index {
+        percentages::normalize(table, &mut wb, &name, &mut rows[first..])?;
+        // 显式百分比文字可能比原始数值更长，复核整张表（含标题之前的空白行）。
+        if rows
+            .iter()
+            .flat_map(|(_, row)| row)
+            .map(String::len)
+            .sum::<usize>()
+            > MAX_TEXT
+        {
+            return Err(error("表格文本合计超过 16 MiB"));
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -470,8 +621,7 @@ mod tests {
 
     #[test]
     fn ac24b_同批多币种提示行号() {
-        let content =
-            "门店,日期,单据号,币种,金额\n云栖庭院,2026-12-01,001,CNY,100\n云栖庭院,2026-12-02,002,USD,200\n";
+        let content = "门店,日期,单据号,币种,金额\n云栖庭院,2026-12-01,001,CNY,100\n云栖庭院,2026-12-02,002,USD,200\n";
         let err = parse_csv("流水", content).unwrap_err();
         assert_eq!(err.table, "流水");
         assert_eq!(err.row, Some(3));
@@ -516,8 +666,10 @@ mod tests {
 
     #[derive(Clone)]
     enum TestCell {
+        Blank,
         Text(String),
         Number(f64),
+        Typed(&'static str, &'static str),
         Formula(String, f64), // 公式文本 + 缓存值
     }
 
@@ -534,7 +686,9 @@ mod tests {
     }
 
     fn xml_escape(s: &str) -> String {
-        s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
     }
 
     fn build_xlsx(rows: &[Vec<TestCell>]) -> Vec<u8> {
@@ -548,6 +702,7 @@ mod tests {
             for (c, cell) in row.iter().enumerate() {
                 let coord = format!("{}{row_no}", col_letter(c));
                 match cell {
+                    TestCell::Blank => continue,
                     TestCell::Text(t) => {
                         sheet.push_str(&format!(
                             "<c r=\"{coord}\" t=\"inlineStr\"><is><t>{}</t></is></c>",
@@ -556,6 +711,9 @@ mod tests {
                     }
                     TestCell::Number(n) => {
                         sheet.push_str(&format!("<c r=\"{coord}\"><v>{n}</v></c>"));
+                    }
+                    TestCell::Typed(attrs, raw) => {
+                        sheet.push_str(&format!("<c r=\"{coord}\" {attrs}><v>{raw}</v></c>"));
                     }
                     TestCell::Formula(f, cached) => {
                         sheet.push_str(&format!(
@@ -578,6 +736,11 @@ mod tests {
         let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
 
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<numFmts count="3"><numFmt numFmtId="164" formatCode="000"/><numFmt numFmtId="165" formatCode="0.0 %"/><numFmt numFmtId="166" formatCode="0&quot;%&quot;"/></numFmts>
+<cellXfs count="6"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/>
+<xf numFmtId="9" applyNumberFormat="1"/><xf numFmtId="10" applyNumberFormat="1"/>
+<xf numFmtId="165" applyNumberFormat="1"/><xf numFmtId="166" applyNumberFormat="1"/></cellXfs></styleSheet>"#;
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
@@ -589,6 +752,7 @@ mod tests {
                 ("xl/workbook.xml", workbook),
                 ("xl/_rels/workbook.xml.rels", wb_rels),
                 ("xl/worksheets/sheet1.xml", sheet.as_str()),
+                ("xl/styles.xml", styles),
             ] {
                 zip.start_file(name, opts).unwrap();
                 zip.write_all(content.as_bytes()).unwrap();
@@ -637,6 +801,53 @@ mod tests {
     }
 
     #[test]
+    fn ac24b_xlsx_document_numbers_require_original_text_before_reconciliation() {
+        use TestCell::{Number, Text, Typed};
+        let sheet = |id| {
+            let mut headers = header_cells();
+            headers.swap(0, 2);
+            build_xlsx(&[
+                vec![Text("  ".into())],
+                headers,
+                vec![
+                    id,
+                    Text("2026-12-01".into()),
+                    Text("南店".into()),
+                    Text("CNY".into()),
+                    Number(100.50),
+                ],
+            ])
+        };
+        let text = sheet(Text("001".into()));
+        assert_eq!(parse_xlsx("正确", &text).unwrap().rows[0].doc_no, "001");
+        for id in [
+            Typed(r#"t="n" s="1""#, "1"),
+            Number(1.0),
+            Typed(r#"t="b""#, "1"),
+            Typed(r#"t="d""#, "2026-12-01"),
+        ] {
+            let bytes = sheet(id);
+            let failure = parse_xlsx("流水", &bytes).unwrap_err();
+            assert_eq!(failure.table, "流水");
+            assert_eq!(failure.row, Some(3));
+            assert_eq!(failure.column.as_deref(), Some("单据号"));
+            assert!(failure.reason.contains("文本"), "{}", failure);
+            let result = crate::office::build(
+                "recon",
+                &[
+                    ("流水.xlsx".into(), bytes),
+                    ("台账.xlsx".into(), text.clone()),
+                ],
+                &Default::default(),
+            );
+            let problem = result
+                .err()
+                .expect("不能把显示为 001 的数值 1 判成两条单边缺单");
+            assert!(problem.contains("流水.xlsx 第 3 行 [单据号]"), "{problem}");
+        }
+    }
+
+    #[test]
     fn xlsx_公式金额被拒绝并定位表名行号() {
         let rows = vec![
             header_cells(),
@@ -654,5 +865,55 @@ mod tests {
         assert_eq!(err.row, Some(2));
         assert_eq!(err.column.as_deref(), Some("金额"));
         assert!(err.reason.contains("公式"), "实际: {err}");
+    }
+    mod progress_percentages;
+
+    #[test]
+    fn native_xlsx_amounts_and_excel_percentages_enter_real_business_path() {
+        use TestCell::{Number, Text};
+        let payment = |amount| {
+            build_xlsx(&[
+                header_cells(),
+                vec![
+                    Text("南店".into()),
+                    Text("2026-12-03".into()),
+                    Text("0068".into()),
+                    Text("人民币".into()),
+                    Number(amount),
+                ],
+            ])
+        };
+        let draft = crate::office::build(
+            "recon",
+            &[
+                ("一.xlsx".into(), payment(85.03)),
+                ("二.xlsx".into(), payment(85.04)),
+            ],
+            &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(draft.preview["groups"][0]["doc_no"], "0068");
+        assert_eq!(draft.preview["net_difference_cents"], -1);
+        let table = build_xlsx(&[
+            vec![
+                Text("分项".into()),
+                Text("本期完成率".into()),
+                Text("权重".into()),
+            ],
+            vec![Text("主体".into()), Number(1.0), Number(0.6)],
+            vec![Text("机电".into()), Number(0.5), Number(0.4)],
+        ]);
+        let opts = crate::office::OfficeOptions {
+            project: "西区".into(),
+            period: "第二周".into(),
+            previous_pct: Some(60),
+            planned_pct: Some(82),
+            next_week: "复核".into(),
+            ..Default::default()
+        };
+        let draft = crate::office::build("weekly", &[("输入.xlsx".into(), table)], &opts).unwrap();
+        assert_eq!(draft.preview["metrics"]["actual_pct"], 80);
+        assert!(!draft.can_finalize);
+        assert_eq!(draft.warnings.len(), 2);
     }
 }

@@ -1,0 +1,43 @@
+{
+  "verified_at_utc": "2026-12-28T17:22:35.908Z",
+  "postgres_version_num": 160014,
+  "engine": "postgres:16-alpine",
+  "isolated": true,
+  "synthetic": true,
+  "original_parallel_requests": 8,
+  "original_upstream_calls": 2,
+  "restored_upstream_calls": 0,
+  "restored_original_receipts_match": true,
+  "revoked_pairing_status": 403,
+  "signing_identity_unchanged": true,
+  "second_instance_denied": true,
+  "replayed_policy": true,
+  "restored_pilot_targets": 2,
+  "restored_offline_version": "1.0.0",
+  "before_restore": {
+    "frozen": true,
+    "orders": 2,
+    "settled": 1,
+    "held_cents": 100,
+    "spent_cents": 100,
+    "remaining_cents": 49800
+  },
+  "after_restore": {
+    "frozen": true,
+    "orders": 2,
+    "settled": 1,
+    "held_cents": 100,
+    "spent_cents": 100,
+    "remaining_cents": 49800
+  },
+  "after_duplicate_resolution": {
+    "frozen": true,
+    "orders": 2,
+    "settled": 2,
+    "held_cents": 0,
+    "spent_cents": 160,
+    "remaining_cents": 49840
+  },
+  "resolution_audit_count": 1,
+  "temporary_container_removed": true
+}

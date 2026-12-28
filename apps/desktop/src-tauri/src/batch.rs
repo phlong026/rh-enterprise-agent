@@ -63,7 +63,7 @@ pub fn action_params_digest(action: &ProposedAction) -> String {
 }
 
 /// 动作签名：用于拒绝后的跨批次重试拦截（AC20B）。
-fn action_signature(action: &ProposedAction) -> String {
+pub(crate) fn action_signature(action: &ProposedAction) -> String {
     format!(
         "{}|{}|{}",
         action.kind.as_str(),
@@ -132,7 +132,7 @@ impl BatchExecutor {
     }
 
     /// 预审整批：返回通过项与拒绝项；原子组有一项被拒则整组记拒绝。
-    fn pre_review(
+    pub(crate) fn pre_review(
         &self,
         proposals: &[ProposedAction],
         approvals: &BTreeMap<String, ActionApproval>,

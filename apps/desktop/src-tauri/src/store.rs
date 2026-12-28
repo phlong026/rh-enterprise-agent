@@ -1,7 +1,7 @@
 //! 本地任务存储（R03 / T03 / AC03A、AC03B）。
 //!
 //! 按企业与用户分库：`<db 根>/<tenant>/<subject>.sqlite3`，互相不可见。
-//! 迁移采用"临时副本上迁移 + 原子换名 + 迁移前备份"：任何一步失败，
+//! 迁移采用 SQLite 一致性快照和独立写事务：任何一步失败，
 //! 原库文件字节不变且仍可按旧版本打开（AC03B）；旧程序遇新库版本直接拒绝写入。
 
 use std::fs;
@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::Connection;
 
 /// 当前程序支持的 schema 版本；降低版本号的迁移不支持（不可逆）。
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// 标识约束：租户/用户只允许字母数字下划线连字符，防止路径穿越与跨库引用。
 fn valid_id(id: &str) -> bool {
@@ -162,6 +162,23 @@ CREATE TABLE IF NOT EXISTS user_memories (
 );
 "#;
 
+/// 只保存本机工作流元数据、结果草稿，不复制用户的输入原件。
+const SCHEMA_V5: &str = r#"
+CREATE TABLE IF NOT EXISTS office_jobs (
+  task_id TEXT PRIMARY KEY REFERENCES tasks(task_id),
+  generation INTEGER NOT NULL,
+  summary TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS office_drafts (
+  task_id TEXT NOT NULL REFERENCES office_jobs(task_id),
+  revision INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  payload BLOB NOT NULL,
+  PRIMARY KEY (task_id, revision)
+);
+"#;
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -199,69 +216,62 @@ fn open_connection(
         fs::create_dir_all(parent)?;
     }
 
-    if !path.exists() {
-        let conn = Connection::open(path).map_err(StoreError::from)?;
-        conn.execute_batch(SCHEMA_V1).map_err(StoreError::from)?;
-        conn.execute_batch(SCHEMA_V2).map_err(StoreError::from)?;
-        conn.execute_batch(SCHEMA_V3).map_err(StoreError::from)?;
-        conn.execute_batch(SCHEMA_V4).map_err(StoreError::from)?;
-        set_schema_version(&conn, SCHEMA_VERSION)?;
-        return Ok(conn);
-    }
-
-    let current = {
-        let conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .map_err(StoreError::from)?;
-        read_schema_version(&conn)?
-    };
+    let mut conn = Connection::open(path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let current = read_schema_version(&conn)?;
     if current > SCHEMA_VERSION {
         return Err(StoreError::TooNew { found: current });
     }
     if current == SCHEMA_VERSION {
-        return Connection::open(path).map_err(StoreError::from);
+        return Ok(conn);
     }
 
-    // ---- 迁移：临时副本上执行，任何失败不影响原文件 ----
-    let bak = path.with_extension("sqlite3.bak");
-    fs::copy(path, &bak)?;
-    let tmp = path.with_extension("sqlite3.migrating");
-    let _ = fs::remove_file(&tmp);
-    fs::copy(path, &tmp)?;
-
-    let result = (|| -> Result<(), StoreError> {
-        let conn = Connection::open(&tmp).map_err(StoreError::from)?;
-        conn.execute_batch("PRAGMA foreign_keys=OFF;").ok();
-        let mut v = read_schema_version(&conn)?;
-        while v < SCHEMA_VERSION {
-            let next = v + 1;
-            conn.execute_batch(match next {
-                1 => SCHEMA_V1,
-                2 => SCHEMA_V2,
-                3 => SCHEMA_V3,
-                4 => SCHEMA_V4,
-                other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
-            })
-            .map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
-            set_schema_version(&conn, next)?;
-            if let Some(hook) = migrate_hook {
-                hook(next).map_err(StoreError::Migration)?;
-            }
-            v = next;
+    // 先锁定写入者，再用第二个连接读取同一时点的一致性快照，包含已提交的 WAL。
+    // 其他进程在等待写锁期间可能已完成迁移，务必重新读取。
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut v = read_schema_version(&tx)?;
+    if v > SCHEMA_VERSION {
+        return Err(StoreError::TooNew { found: v });
+    }
+    let populated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')", [], |r| r.get(0),
+    )?;
+    if v < SCHEMA_VERSION && populated {
+        let backup = path.with_extension("sqlite3.bak");
+        let tmp = path.with_extension(format!("sqlite3.{}.snapshot", crate::crypto::random_token("v").map_err(StoreError::Migration)?));
+        let snapshot = Connection::open(path)?;
+        let destination = tmp.to_str().ok_or_else(|| StoreError::Migration("备份路径格式错误".into()))?;
+        snapshot.execute("VACUUM INTO ?1", [destination])?;
+        let check = Connection::open_with_flags(&tmp, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if integrity != "ok" || read_schema_version(&check)? != v {
+            return Err(StoreError::Migration("迁移前备份校验失败".into()));
         }
-        Ok(())
-    })();
-
-    if let Err(e) = result {
-        // 回滚：丢弃临时副本；原库与备份保持原样
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
+        drop(check);
+        if backup.exists() {
+            let prior = tmp.with_extension("prior.bak");
+            fs::rename(&backup, prior)?;
+        }
+        fs::rename(tmp, backup)?;
     }
-
-    fs::rename(&tmp, path)?;
-    Connection::open(path).map_err(StoreError::from)
+    while v < SCHEMA_VERSION {
+        let next = v + 1;
+        tx.execute_batch(match next {
+            1 => SCHEMA_V1,
+            2 => SCHEMA_V2,
+            3 => SCHEMA_V3,
+            4 => SCHEMA_V4,
+            5 => SCHEMA_V5,
+            other => return Err(StoreError::Migration(format!("未知迁移步骤 {other}"))),
+        }).map_err(|e| StoreError::Migration(format!("v{v}→v{next} 失败: {e}")))?;
+        set_schema_version(&tx, next)?;
+        if let Some(hook) = migrate_hook {
+            hook(next).map_err(StoreError::Migration)?;
+        }
+        v = next;
+    }
+    tx.commit()?;
+    Ok(conn)
 }
 
 fn set_schema_version(conn: &Connection, v: u32) -> Result<(), StoreError> {
@@ -276,7 +286,7 @@ fn set_schema_version(conn: &Connection, v: u32) -> Result<(), StoreError> {
 
 /// 某企业某用户的本地库；跨主体不可见（AC03A）。
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
     tenant: String,
     subject: String,
     path: PathBuf,
@@ -324,7 +334,7 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let path = db_path(root, tenant, subject)?;
         let conn = open_connection(&path, migrate_hook)?;
-        conn.execute_batch("PRAGMA journal_mode=WAL;").ok();
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
         Ok(Self {
             conn,
             tenant: tenant.to_string(),
@@ -732,17 +742,20 @@ impl Store {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        // 兼容未指定或空项目的全局检索。限定项目时在排序和读取正文前过滤。
+        let project = project.filter(|name| !name.is_empty());
         let mut stmt = self
             .conn
             .prepare(
                 "SELECT doc_id, project, title, content, version
                  FROM project_docs
                  WHERE tenant = ?1 AND subject = ?2 AND authorized = 1
+                   AND (?3 IS NULL OR project = ?3)
                  ORDER BY updated_at DESC",
             )
             .map_err(StoreError::from)?;
         let rows = stmt
-            .query_map(rusqlite::params![self.tenant, self.subject], |r| {
+            .query_map(rusqlite::params![self.tenant, self.subject, project], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -755,11 +768,6 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (doc_id, doc_proj, title, content, version) = row.map_err(StoreError::from)?;
-            if let Some(p) = project {
-                if !p.is_empty() && doc_proj != p {
-                    continue;
-                }
-            }
             for (idx, line) in content.lines().enumerate() {
                 if line.to_lowercase().contains(&q) || title.to_lowercase().contains(&q) {
                     out.push(ProjectDocHit {
@@ -924,8 +932,35 @@ pub struct SkillRow {
 }
 
 #[cfg(test)]
+mod project_search_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trial_migration_preserves_committed_wal_and_rollback_point() {
+        let root = tempfile::tempdir().unwrap();
+        let path = db_path(root.path(), "acme", "trial").unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch(SCHEMA_V1).unwrap();
+        writer.execute_batch(SCHEMA_V2).unwrap();
+        writer.execute_batch(SCHEMA_V3).unwrap();
+        writer.execute_batch(SCHEMA_V4).unwrap();
+        set_schema_version(&writer, 4).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            INSERT INTO meta VALUES ('last_receipt','before-migration')").unwrap();
+        let db = Store::open(root.path(), "acme", "trial").unwrap();
+        let version = db.schema_version().unwrap();
+        assert_eq!(version, 5);
+        assert_eq!(db.get_meta("last_receipt").unwrap().as_deref(), Some("before-migration"));
+        let snapshot = Connection::open(db.backup_path()).unwrap();
+        assert_eq!(read_schema_version(&snapshot).unwrap(), 4);
+        let prior: String = snapshot.query_row("SELECT value FROM meta WHERE key='last_receipt'", [], |r| r.get(0)).unwrap();
+        assert_eq!(prior, "before-migration");
+        db.conn.execute_batch("SELECT * FROM office_jobs LIMIT 1").unwrap();
+    }
 
     fn sha1_hex(data: &[u8]) -> String {
         use std::fmt::Write;

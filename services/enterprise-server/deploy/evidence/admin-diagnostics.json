@@ -1,0 +1,25 @@
+{
+  "verified_at_utc": "2026-12-28T16:48:07.804Z",
+  "fixture": "synthetic",
+  "browser": "ego-browser",
+  "automatic_exports": 0,
+  "scripted_click_exports": 0,
+  "manual_exports": 1,
+  "filename": "ronghe-diagnostics-v1.json",
+  "download": {
+    "format_version": 1,
+    "schema_version": 2,
+    "revocation_seq": 2,
+    "users": 1,
+    "devices": 1,
+    "denied_requests": 0,
+    "ledger": {
+      "frozen": false,
+      "reserved": 0,
+      "needs_review": 0,
+      "settled": 1
+    }
+  },
+  "marker_hits": 0,
+  "horizontal_overflow": false
+}

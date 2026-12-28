@@ -1,0 +1,16 @@
+.workflow-checklist h2 {font-size:16px}
+.workflow-checklist small {font-variant-numeric:tabular-nums}
+.workflow-checklist p {color:var(--mute);font-size:13px}
+.workflow-items label {display:flex;align-items:flex-start;gap:11px;padding:10px 0;line-height:1.6;overflow-wrap:anywhere}
+.workflow-items label+label {border-top:1px solid var(--rule)}
+.workflow-items input {width:17px;height:17px;flex:none;margin:3px 0 0;padding:0;accent-color:var(--accent)}
+.workflow-items label:has(input:enabled) {cursor:pointer}
+.workflow-items input:enabled {cursor:pointer}
+.workflow-items label:has(input:disabled) {color:var(--mute)}
+.workflow-receipts {padding-top:13px;margin-bottom:14px;border-block:1px solid var(--rule);overflow-wrap:anywhere}
+.workflow-receipts p {margin-top:9px}
+.workflow-receipts li {display:grid;grid-template-columns:85px minmax(0,1fr);gap:14px;align-items:baseline}
+.workflow-receipts li>span,.workflow-receipts code {color:var(--mute)}
+.workflow-receipts li>div {color:var(--ink)}
+.workflow-receipts li code {display:block;margin-top:2px}
+.workflow-receipts small {margin-left:8px}

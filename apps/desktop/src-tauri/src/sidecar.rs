@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+pub(crate) mod interruption;
+
 pub const PROTOCOL_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +39,8 @@ impl SidecarRole {
     /// 宿主侧工具白名单；子进程按 docs/protocol.md 双端校验
     pub fn allowed_tools(self) -> &'static [&'static str] {
         match self {
-            Self::Pi => &["read_template_summary", "list_local_files"],
-            Self::Office => &["inspect_table_header"],
+            Self::Pi => &["read_template_summary", "list_local_files", "plan_office"],
+            Self::Office => &["inspect_table_header", "validate_office_result"],
             Self::Test => &["echo", "slow", "emit_events"],
         }
     }
@@ -199,8 +201,21 @@ pub struct SidecarSession {
 
 impl SidecarSession {
     pub fn start(cfg: SidecarConfig) -> Result<Self, SidecarError> {
-        let mut child = Command::new(&cfg.program)
-            .arg(&cfg.script)
+        Self::start_inner(cfg, false)
+    }
+
+    fn start_inner(cfg: SidecarConfig, interruption_check: bool) -> Result<Self, SidecarError> {
+        let mut command = Command::new(&cfg.program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000);
+        }
+        command.arg(&cfg.script);
+        if interruption_check {
+            command.arg("--trial-interruption");
+        }
+        let mut child = command
             .current_dir(&cfg.workdir)
             .env_clear()
             .envs(sanitized_env())
@@ -348,14 +363,7 @@ impl SidecarSession {
         self.interrupted
     }
 
-    /// 转发一次工具调用；收集有序事件直到 result。超时不重试（返回 Timeout 由调用方查单）。
-    pub fn call_tool(
-        &mut self,
-        id: &str,
-        tool: &str,
-        args: Value,
-        timeout: Duration,
-    ) -> Result<ToolOutcome, SidecarError> {
+    fn submit_tool(&mut self, id: &str, tool: &str, args: Value) -> Result<(), SidecarError> {
         if self.interrupted {
             return Err(SidecarError::Interrupted);
         }
@@ -368,8 +376,18 @@ impl SidecarSession {
         }
         self.send_line(&serde_json::json!({
             "type": "tool.call", "id": id, "tool": tool, "args": args,
-        }))?;
+        }))
+    }
 
+    /// 转发一次工具调用；收集有序事件直到 result。超时不重试（返回 Timeout 由调用方查单）。
+    pub fn call_tool(
+        &mut self,
+        id: &str,
+        tool: &str,
+        args: Value,
+        timeout: Duration,
+    ) -> Result<ToolOutcome, SidecarError> {
+        self.submit_tool(id, tool, args)?;
         let deadline = Instant::now() + timeout;
         let mut events: Vec<(u64, Value)> = Vec::new();
         loop {
@@ -413,9 +431,13 @@ impl SidecarSession {
 
     /// 取消并强杀：标记中断，后续调用零执行（AC02B）。
     pub fn interrupt(&mut self) {
+        let _ = self.interrupt_and_wait();
+    }
+
+    fn interrupt_and_wait(&mut self) -> Option<std::process::ExitStatus> {
         let _ = self.send_line(&serde_json::json!({ "type": "cancel" }));
-        self.kill_child();
         self.interrupted = true;
+        self.kill_child()
     }
 
     /// 子进程意外退出时附上 stderr 尾部（最多 400 字），便于定位崩溃原因
@@ -439,25 +461,35 @@ impl SidecarSession {
             .child
             .as_mut()
             .ok_or_else(|| SidecarError::Protocol("子进程已被回收".into()))?;
-        child
-            .wait()
-            .map(|status| status.code())
-            .map_err(|e| SidecarError::Protocol(format!("wait 失败: {e}")))
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()
+                .map_err(|e| SidecarError::Protocol(format!("wait 失败: {e}")))? {
+                self.child.take();
+                return Ok(status.code());
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                let _ = self.kill_child();
+                return Err(SidecarError::Timeout);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
-    fn kill_child(&mut self) {
+    fn kill_child(&mut self) -> Option<std::process::ExitStatus> {
         self.stdin.take(); // 先释放写端，避免阻塞
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait(); // 回收，进程树归零
-        }
+        let mut child = self.child.take()?;
+        let killed = child.kill();
+        let status = child.wait().ok()?; // 即使发送终止信号失败，也要回收
+        killed.ok()?;
+        Some(status)
     }
 }
 
 impl Drop for SidecarSession {
     fn drop(&mut self) {
         if self.child.is_some() {
-            self.kill_child();
+            let _ = self.kill_child();
         }
     }
 }
@@ -465,6 +497,18 @@ impl Drop for SidecarSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_reaps_nonresponsive_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stuck.mjs");
+        std::fs::write(&script, r#"process.stdin.once('data',()=>{console.log(JSON.stringify({type:'helloAck',role:'test',v:1,tools:[]}));setTimeout(()=>process.exit(0),3200)})"#).unwrap();
+        let mut cfg = test_cfg(SidecarRole::Test);
+        cfg.script = script;
+        let mut session = SidecarSession::start(cfg).unwrap();
+        assert!(matches!(session.shutdown(), Err(SidecarError::Timeout)));
+        assert!(session.child.is_none());
+    }
 
     fn mock_agent_script() -> PathBuf {
         normalize_path(

@@ -1,47 +1,37 @@
+# 仅供已有离线镜像的隔离环境。主机试用启动方法见 HANDOVER.md。
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: rh_enterprise
-      POSTGRES_USER: rh_admin
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?请在 .env 设置强密码}
-    volumes:
-      - pg_data:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rh_admin -d rh_enterprise"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   enterprise-server:
     image: node:22-alpine
-    working_dir: /srv
+    pull_policy: never
+    working_dir: /srv/services/enterprise-server
     command: ["node", "src/server.mjs"]
-    restart: unless-stopped
     environment:
-      HOST: 0.0.0.0
-      PORT: "8787"
-      ADMIN_TOKEN: ${ADMIN_TOKEN:?请在 .env 设置管理员令牌}
-      UPSTREAM_MASTER_KEY: ${UPSTREAM_MASTER_KEY:?请在 .env 设置受控上游密钥}
+      RH_MODE: trial
+      RH_TENANT_ID: ${RH_TENANT_ID:?请指定独立租户标识}
+      RH_DATABASE: /state/enterprise.db
+      RH_SIGNING_PASSPHRASE: ${RH_SIGNING_PASSPHRASE:?请独立注入签名口令}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?请通过安全环境注入管理员凭证}
+    ports:
+      - "127.0.0.1:8443:443"
     volumes:
-      - ../src:/srv/src:ro
-    depends_on:
-      postgres:
-        condition: service_healthy
+      - ../src:/srv/services/enterprise-server/src:ro
+      - ./trial-v4.sql:/srv/services/enterprise-server/deploy/trial-v4.sql:ro
+      - ./trial-v3.sql:/srv/services/enterprise-server/deploy/trial-v3.sql:ro
+      - ./trial-v2.sql:/srv/services/enterprise-server/deploy/trial-v2.sql:ro
+      - ./trial-v1.sql:/srv/services/enterprise-server/deploy/trial-v1.sql:ro
+      - ../../../apps/admin-web:/srv/apps/admin-web:ro
+      - trial_state:/state
 
   tls-proxy:
     image: caddy:2-alpine
-    restart: unless-stopped
-    ports:
-      - "443:443"
+    pull_policy: never
+    network_mode: service:enterprise-server
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - caddy_data:/data
+      - trial_caddy:/data
     depends_on:
       - enterprise-server
 
 volumes:
-  pg_data:
-  caddy_data:
+  trial_state:
+  trial_caddy:

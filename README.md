@@ -1,28 +1,19 @@
 # 荣赫企业 Agent（RH Enterprise Agent）
 
-本地优先的企业办公工作台。员工在干净的 Windows / macOS 上使用独立桌面端，离线导入自己的技能，
-核对收款差异、生成工程周报与会议纪要；云端模型受控接入，内网与完全离线场景分别验收。
+荣赫企业 Agent 是面向收款对账、工程周报和会议纪要的本地办公工作台。0.1.0 用于合成资料试用。先打开[试用范围与验收步骤](docs/trial/status.md)，按平台选择 [Windows x64](docs/trial/windows.md) 或 [Apple 芯片 Mac](docs/trial/macos.md)。管理员另有[企业配套包](docs/trial/enterprise-kit.md)。
 
-> 本仓库依据《荣赫企业 Agent 需求与架构设计 v2.0》与《开发与验收清单 v2.0》逐项实施，
-> 任务编号 T01–T42 与验收编号 ACxxA/B、V2-xx 在两份文档中定义，交付记录见 `docs/`。
+## 试用版实际使用的组件
 
-## 技术路线（已锁定）
-
-| 模块 | 选型 |
+| 模块 | 当前实现 |
 |---|---|
-| 桌面宿主 | Tauri 2 + Rust，命令式 IPC 与受限事件通道 |
-| 桌面界面 | React 19 + TypeScript + Vite + Tailwind CSS + Zustand |
-| 任务执行 | 按需启动的随包 Node 子进程（Pi Agent Core），stdio 交换有版本的结构化消息 |
-| 文档工具 | ExcelJS（XLSX/CSV）、PptxGenJS（PPTX）、docx（DOCX） |
-| 终端数据 | 按企业与用户分库的 SQLite，独立文件目录 |
-| 内网服务（P5） | NestJS + PostgreSQL + React 管理台 |
-| 推理适配（P7） | 兼容接口，vLLM / llama.cpp 适配实验 |
+| 桌面程序 | Tauri 2、Rust、React 19、TypeScript、Vite 和 Tailwind CSS |
+| 任务执行 | 宿主按已生效的声明式技能调度随包 Node 工具，使用标准输入输出传递版本化消息 |
+| 业务文件 | Rust 读取本机 CSV、XLSX、文本、DOCX 和图片，使用现有 calamine、ZIP 等组件生成和复核可编辑 OOXML 文件 |
+| 数据 | 本机 SQLite，按企业与账号分开存储，草稿和回执保留版本 |
+| 企业服务 | Node.js 24、浏览器管理台和专用 SQLite 试用库。另有通过现成 psql 使用 PostgreSQL 16 的[试验路径](services/enterprise-server/deploy/HANDOVER.md) |
+| 本机模型 | 使用获准的本机回环服务。Mac 复验采用现成 MLX 与 Qwen3.5-9B，权重单独提供。停服不自动切换到外部服务 |
 
-参考的开源实现（锁定版本接入，均 MIT 或 Apache-2.0 OR MIT）：
-[pi](https://github.com/earandil-works/pi)、[pinvou-agent](https://github.com/Pinvou/pinvou-agent)、
-[tauri plugins-workspace](https://github.com/tauri-apps/plugins-workspace)、
-[exceljs](https://github.com/exceljs/exceljs)、[PptxGenJS](https://github.com/gitbrent/PptxGenJS)、
-[docx](https://github.com/dolanmiu/docx)。
+原规划中的 Pi SDK、ExcelJS、PptxGenJS、docx、NestJS、vLLM 与 llama.cpp 未引入本次试用版。新任务默认使用本机规则，接入模型前请核对[发送内容与限制](docs/trial/egress.md)。个人技能只支持[既定步骤和可核实的资源](docs/trial/skills.md)，随包演示技能不计入客户 30 份技能迁移。
 
 ## 交付阶段
 
@@ -39,23 +30,25 @@
 
 ## 开发
 
+在仓库根目录使用 Node.js 24、pnpm 11 和现有 Rust 工具链。依赖以锁文件为准。
+
 ```bash
-pnpm install      # 安装前端依赖（工作区根目录执行）
-pnpm test         # 全部前端测试（Vitest）
-
-# Rust 宿主测试（apps/desktop/src-tauri/）
-cd apps/desktop/src-tauri && cargo test
-
-pnpm desktop:dev      # 本机运行桌面端
-pnpm desktop:build    # 构建安装包
+pnpm install --frozen-lockfile
+pnpm test
+pnpm --filter @rh/desktop build
+cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
+python3 -B -m unittest discover -s scripts/check-installed -p 'test_*.py'
+pnpm desktop:dev
+pnpm desktop:build
 ```
+
+最后两项分别用于开发运行和组装平台应用，开发进程结束后再执行构建。安装包分别按 [Windows 安装与复验](docs/trial/windows.md) 和 [Mac 镜像与复验](docs/trial/macos.md) 生成。需要额外授权材料的交付场景见[离线素材整理](docs/trial/offline-materials.md)。
 
 ## 验收口径
 
-- 每项任务对应 `ACxxA`（正例）/ `ACxxB`（反例），自动化测试命名映射验收编号。
-- 真实云模型不接入：P3 起使用本机模拟网关，真实试点另行授权记录。
-- Windows 侧由 GitHub Actions 构建并出证据；双端人工签认项留证待签。
-- 阶段验收记录见 `docs/acceptance/`，区分：已实现 / CI 通过 / 已合并 / 待业务签认。
+- [需求与用例映射](docs/requirements-mapping.md)对应 v2.0 的 42 个任务、正反例、增补用例和跨阶段复验。
+- 本机真实模型、回环合成应答、禁网文件处理和企业配对各有独立证据。Windows CI 运行合成端点，不包含付费模型或客户材料。
+- [早期阶段记录](docs/acceptance/REMEDIATION_STATUS.md)保留当时的分支结论。当前能力与差距以[试用说明](docs/trial/status.md)、交付物版本、CI 记录及签认表为准。
 
 ## License
 

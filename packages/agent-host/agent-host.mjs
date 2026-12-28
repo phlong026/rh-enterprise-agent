@@ -11,13 +11,16 @@ export const PROTOCOL_VERSION = 1;
 
 /** 角色工具清单：宿主与这里双端校验；越权调用一律拒绝 */
 const TOOL_ALLOWLIST = {
-  pi: ["read_template_summary", "list_local_files"],
-  office: ["inspect_table_header"],
+  pi: ["read_template_summary", "list_local_files", "plan_office"],
+  office: ["inspect_table_header", "validate_office_result"],
 };
 
 const MAX_LIST = 100;
 
 const state = { role: null, workdir: null };
+// 安装验收只允许一条固定的合成调用。普通会话不会进入这个分支。
+const interruption = process.argv.length === 3 && process.argv[2] === "--trial-interruption";
+let waitingForInterrupt = false;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + "\n");
@@ -33,6 +36,42 @@ function resolveInsideWorkdir(rel) {
 }
 
 const TOOLS = {
+  async plan_office(args) {
+    const { proposal, formats } = args;
+    if (Object.keys(args).length !== 2 || !Array.isArray(formats)) throw Error("invalid_batch");
+    const table = x => x === "xlsx" || x === "csv";
+    let format;
+    if (proposal === "recon" && formats.length === 2 && formats.every(table)) format = "xlsx";
+    if (proposal === "weekly" && formats.length <= 3 && table(formats[0])
+        && formats.slice(1).every(x => ["png","jpeg","jpg"].includes(x))) format = "pptx";
+    if (proposal === "minutes" && formats.length === 1 && ["txt","md","docx"].includes(formats[0])) format = "docx";
+    if (!format) throw Error("invalid_batch");
+    return {kind:proposal, format, input_count:formats.length, approval:"preview_only"};
+  },
+  async validate_office_result(args) {
+    const { kind } = args;
+    if (kind === "recon") {
+      const sum = rows => {
+        if (!Array.isArray(rows) || !rows.length || !rows.every(Number.isSafeInteger)) throw Error("invalid_amounts");
+        return rows.reduce((total,next) => total + BigInt(next), 0n);
+      };
+      const delta = sum(args.flow) - sum(args.ledger);
+      if (!Number.isSafeInteger(args.net) || delta !== BigInt(args.net)) throw Error("amount_mismatch");
+      return {kind,net:args.net};
+    }
+    if (kind === "weekly") {
+      const {actual,previous,planned,previous_delta,planned_delta,pages} = args;
+      const basis = x => Math.round(x*100);
+      if (pages !== 6 || ![actual,previous,planned].every(x => Number.isFinite(x) && x>=0 && x<=100)
+          || ![previous_delta,planned_delta].every(Number.isFinite)
+          || basis(actual)-basis(previous)!==basis(previous_delta)
+          || basis(actual)-basis(planned)!==basis(planned_delta)) throw Error("progress_mismatch");
+      return {kind,pages};
+    }
+    if (kind === "minutes" && Array.isArray(args.numbering) && args.numbering.length===args.count
+        && args.numbering.every((n,i)=>n===i+1)) return {kind,count:args.count};
+    throw Error("invalid_result");
+  },
   async read_template_summary(args) {
     const target = resolveInsideWorkdir(args.path);
     const info = await stat(target);
@@ -52,6 +91,12 @@ const TOOLS = {
     const info = await stat(target);
     if (!info.isFile()) throw new Error("not_a_file");
     const text = await readFile(target, "utf8");
+    if (interruption) {
+      // 已实际读取文件，尚未解析表头或交付结果。若宿主未按期中断，子进程自行失败。
+      send({ id: "ac02b", type: "tool.event", seq: 1,
+        event: { state: "started", tool: "inspect_table_header", bytes: info.size } });
+      await new Promise(() => setTimeout(() => process.exit(3), 15000));
+    }
     const firstLine = text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] ?? "";
     const headers = firstLine ? firstLine.split(",").map((s) => s.trim()) : [];
     return { name: path.basename(target), headers, byteSize: info.size };
@@ -70,7 +115,7 @@ async function handle(msg) {
         process.exit(2);
       }
       state.role = msg.role;
-      state.workdir = path.resolve(msg.workdir ?? process.cwd());
+      state.workdir = interruption ? process.cwd() : path.resolve(msg.workdir ?? process.cwd());
       send({
         v: PROTOCOL_VERSION,
         type: "helloAck",
@@ -88,6 +133,14 @@ async function handle(msg) {
       if (!TOOL_ALLOWLIST[state.role].includes(msg.tool)) {
         send({ id: msg.id, type: "tool.result", ok: false, error: "tool_not_permitted_for_role" });
         return;
+      }
+      if (interruption) {
+        if (waitingForInterrupt || msg.id !== "ac02b" || msg.tool !== "inspect_table_header"
+            || msg.args?.path !== "A_流水.csv" || Object.keys(msg.args).length !== 1) {
+          send({ id: msg.id, type: "tool.result", ok: false, error: "invalid_interruption_case" });
+          return;
+        }
+        waitingForInterrupt = true;
       }
       try {
         const result = await TOOLS[msg.tool](msg.args ?? {});
@@ -118,7 +171,7 @@ function main() {
     }
     handle(msg).catch((err) => send({ type: "error", message: String(err) }));
   });
-  rl.on("close", () => process.exit(0));
+  rl.on("close", () => { if (!waitingForInterrupt) process.exit(0); });
 }
 
 // 直接运行时走 stdio 主循环；被导入时（测试）仅暴露实现
