@@ -440,11 +440,15 @@ pub(crate) fn csv_rows(table: &str, content: &str) -> Result<Rows, TableError> {
 }
 
 pub fn parse_xlsx(table: &str, bytes: &[u8]) -> Result<ParsedTable, TableError> {
-    build_table(table, xlsx_rows(table, bytes)?)
+    build_table(table, read_xlsx_rows(table, bytes, true)?)
+}
+
+pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
+    read_xlsx_rows(table, bytes, false)
 }
 
 /// 按实际单元格流读取首张表。拒绝公式缓存，不按文件声明的巨大稀疏区域分配内存。
-pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
+fn read_xlsx_rows(table: &str, bytes: &[u8], recon: bool) -> Result<Rows, TableError> {
     let error = |message: &str| TableError::new(table, None, None, message);
     crate::ooxml::checked_archive(bytes).map_err(|e| error(&e))?;
     let mut wb: Xlsx<_> = open_workbook_from_rs(Cursor::new(bytes))
@@ -458,6 +462,7 @@ pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
         .worksheet_cells_reader(&name)
         .map_err(|_| error("无法读取首张工作表"))?;
     let mut rows: Rows = Vec::new();
+    let mut header_index: Option<usize> = None;
     let mut cells = 0;
     let mut expanded = 0;
     while let Some(cell) = reader
@@ -467,7 +472,9 @@ pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
         let (row, col) = cell.pos;
         let col = col as usize;
         let row_no = row.saturating_add(1);
-        let header = rows.first().and_then(|(_, h)| h.get(col)).map(|s| s.trim());
+        let header = header_index
+            .and_then(|idx| rows[idx].1.get(col))
+            .map(|s| s.trim());
         let problem = |reason: &str| TableError::new(table, Some(row_no), header, reason);
         if cell.formula.is_some() {
             return Err(problem("单元格为公式，请复制为值后再处理"));
@@ -478,14 +485,18 @@ pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
         if col >= MAX_COLS || row as usize >= MAX_ROWS {
             return Err(problem("表格超出 2 万行或 128 列，请分批处理"));
         }
+        // 数值 1 可以显示为 001，不能从数值准确恢复原单号，也不能猜测补几个零。
+        if recon
+            && header == Some("单据号")
+            && !matches!(&cell.value, DataRef::String(_) | DataRef::SharedString(_))
+        {
+            return Err(problem("单据号须为文本，请按原始单号重新录入并保留前导零"));
+        }
         let text = match cell.value {
             DataRef::String(s) => s,
             DataRef::SharedString(s) => s.to_owned(),
             DataRef::Int(n) => n.to_string(),
             DataRef::Float(n) if n.is_finite() => {
-                if header == Some("单据号") && (n.fract() != 0.0 || n.abs() >= 1e15) {
-                    return Err(problem("单据号可能丢失精度，请将原单号按文本保存"));
-                }
                 if matches!(
                     header,
                     Some("权重" | "本期完成率" | "上期完成率" | "计划完成率")
@@ -523,6 +534,9 @@ pub(crate) fn xlsx_rows(table: &str, bytes: &[u8]) -> Result<Rows, TableError> {
                 return Err(problem("工作表存在乱序或重复的行"));
             }
             rows.push((row_no, Vec::new()));
+        }
+        if header_index.is_none() && !text.trim().is_empty() {
+            header_index = Some(rows.len() - 1);
         }
         let Some((_, row)) = rows.last_mut() else {
             return Err(error("无法定位工作表行"));
@@ -652,6 +666,7 @@ mod tests {
     enum TestCell {
         Text(String),
         Number(f64),
+        Typed(&'static str, &'static str),
         Formula(String, f64), // 公式文本 + 缓存值
     }
 
@@ -693,6 +708,9 @@ mod tests {
                     TestCell::Number(n) => {
                         sheet.push_str(&format!("<c r=\"{coord}\"><v>{n}</v></c>"));
                     }
+                    TestCell::Typed(attrs, raw) => {
+                        sheet.push_str(&format!("<c r=\"{coord}\" {attrs}><v>{raw}</v></c>"));
+                    }
                     TestCell::Formula(f, cached) => {
                         sheet.push_str(&format!(
                             "<c r=\"{coord}\"><f>{}</f><v>{cached}</v></c>",
@@ -714,6 +732,7 @@ mod tests {
         let content_types = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>"#;
 
+        let styles = r#"<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="000"/></numFmts><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="164" applyNumberFormat="1"/></cellXfs></styleSheet>"#;
         let mut cursor = Cursor::new(Vec::new());
         {
             let mut zip = zip::ZipWriter::new(&mut cursor);
@@ -725,6 +744,7 @@ mod tests {
                 ("xl/workbook.xml", workbook),
                 ("xl/_rels/workbook.xml.rels", wb_rels),
                 ("xl/worksheets/sheet1.xml", sheet.as_str()),
+                ("xl/styles.xml", styles),
             ] {
                 zip.start_file(name, opts).unwrap();
                 zip.write_all(content.as_bytes()).unwrap();
@@ -770,6 +790,53 @@ mod tests {
         assert_eq!(parsed.rows[0].amount_cents, 10_000);
         assert_eq!(parsed.rows[1].amount_cents, 20_050);
         assert_eq!(parsed.total_cents, 30_050);
+    }
+
+    #[test]
+    fn ac24b_xlsx_document_numbers_require_original_text_before_reconciliation() {
+        use TestCell::{Number, Text, Typed};
+        let sheet = |id| {
+            let mut headers = header_cells();
+            headers.swap(0, 2);
+            build_xlsx(&[
+                vec![Text("  ".into())],
+                headers,
+                vec![
+                    id,
+                    Text("2026-12-01".into()),
+                    Text("南店".into()),
+                    Text("CNY".into()),
+                    Number(100.50),
+                ],
+            ])
+        };
+        let text = sheet(Text("001".into()));
+        assert_eq!(parse_xlsx("正确", &text).unwrap().rows[0].doc_no, "001");
+        for id in [
+            Typed(r#"t="n" s="1""#, "1"),
+            Number(1.0),
+            Typed(r#"t="b""#, "1"),
+            Typed(r#"t="d""#, "2026-12-01"),
+        ] {
+            let bytes = sheet(id);
+            let failure = parse_xlsx("流水", &bytes).unwrap_err();
+            assert_eq!(failure.table, "流水");
+            assert_eq!(failure.row, Some(3));
+            assert_eq!(failure.column.as_deref(), Some("单据号"));
+            assert!(failure.reason.contains("文本"), "{}", failure);
+            let result = crate::office::build(
+                "recon",
+                &[
+                    ("流水.xlsx".into(), bytes),
+                    ("台账.xlsx".into(), text.clone()),
+                ],
+                &Default::default(),
+            );
+            let problem = result
+                .err()
+                .expect("不能把显示为 001 的数值 1 判成两条单边缺单");
+            assert!(problem.contains("流水.xlsx 第 3 行 [单据号]"), "{problem}");
+        }
     }
 
     #[test]
