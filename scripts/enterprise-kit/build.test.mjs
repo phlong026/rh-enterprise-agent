@@ -26,6 +26,7 @@ test("配套包只装固定文件，覆盖已有包或将测试文件带入交�
   const info=JSON.parse(await readFile(join(unpacked,"kit-files.json"),"utf8"));
   assert.ok(info.files["services/enterprise-server/deploy/trial-v2.sql"]);
   assert.ok(info.files["services/enterprise-server/deploy/trial-v3.sql"]);
+  assert.ok(info.files["services/enterprise-server/deploy/trial-v4.sql"]);
   assert.ok(info.files["apps/admin-web/index.html"]&&info.files.LICENSE);
   assert.ok(info.files["Start.cmd"]&&info.files["Start.command"]);
   assert.ok(!Object.keys(info.files).some(name=>/node_modules|\.test\.|(^|\/)test\/|\.env|\.db|\.sqlite|\.pem|\.git/.test(name)));

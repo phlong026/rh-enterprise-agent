@@ -9,6 +9,7 @@ const ddl = ["trial-v1.sql","trial-v2.sql"].flatMap(name =>
   readFileSync(new URL("../deploy/" + name, import.meta.url), "utf8")
     .split(";").map(statement => statement.trim()).filter(Boolean));
 const targetDDL = readFileSync(new URL("../deploy/trial-v3.sql",import.meta.url),"utf8").trim().replace(/;$/, "");
+const declinesDDL = readFileSync(new URL("../deploy/trial-v4.sql",import.meta.url),"utf8").trim().replace(/;$/, "");
 const stateFailure = () => new Error("恢复流水不一致，冻结服务。请核对实例、版本、撤权及额度快照。");
 
 function connectSqlite(filename) {
@@ -95,13 +96,19 @@ export function audit(tx, now, event, ref = "") {
 }
 
 // 先核验签名身份，再在现有启动事务中升级。已升级的库缺表必须停机核对。
-async function prepareTargets(tx, revision) {
+async function prepareSchema(tx, revision) {
   if (revision < 3) {
     await tx.run(targetDDL);
     await tx.run("UPDATE rh_profile SET revision=3 WHERE id=1");
   }
   try { await tx.all("SELECT subject,device_id,skill_id,version FROM rh_skill_targets LIMIT 0"); }
   catch { throw new Error("试投数据表缺失或版本不符，请恢复完整快照和独立流水。"); }
+  if (revision < 4) {
+    await tx.run(declinesDDL);
+    await tx.run("UPDATE rh_profile SET revision=4 WHERE id=1");
+  }
+  try { await tx.all("SELECT request_hash,actor_hash,model,payload_digest,reason,ts FROM journal.rh_declines LIMIT 0"); }
+  catch { throw new Error("未受理记录缺失或版本不符，请恢复完整快照和独立流水。"); }
 }
 
 async function initialize(tx, options) {
@@ -120,15 +127,15 @@ async function initialize(tx, options) {
       await apply(tx, "member", { subject: "bob", department: "财务组", role: "财务", device_id:"dev-002" });
     }
     const keypair = await options.loadSigning(tx,id,0);
-    await prepareTargets(tx,0);
+    await prepareSchema(tx,0);
     return keypair;
   }
-  if (!profile || !ledger || ![1,2,3].includes(profile.revision) || profile.tenant !== options.tenantId ||
+  if (!profile || !ledger || ![1,2,3,4].includes(profile.revision) || profile.tenant !== options.tenantId ||
       profile.instance !== ledger.instance || ledger.tenant !== profile.tenant || profile.seq > ledger.seq) {
     throw stateFailure();
   }
   const keypair = await options.loadSigning(tx,profile.instance,profile.revision);
-  await prepareTargets(tx,profile.revision);
+  await prepareSchema(tx,profile.revision);
   const totals = await tx.one("SELECT COALESCE(SUM(COALESCE(cost,reserve)),0) AS spent FROM journal.rh_ledger");
   const changes = await tx.one("SELECT COUNT(*) AS total, COALESCE(MAX(seq),1) AS latest FROM journal.rh_changes");
   if (ledger.remaining < 0 || totals.spent + ledger.remaining !== ledger.quota ||

@@ -121,7 +121,7 @@ test("T35 诊断只在专门下载时取数，组成的 JSON 文件拒绝额外�
   assert.equal(name,"ronghe-diagnostics-v1.json");
   assert.ok(blob.type.startsWith("application/json"));
   const data=JSON.parse(await blob.text());
-  assert.deepEqual(data,{format_version:1,schema_version:3,revocation_seq:1,users:2,devices:2,
+  assert.deepEqual(data,{format_version:1,schema_version:4,revocation_seq:1,users:2,devices:2,
     denied_requests:1,ledger:{frozen:false,reserved:0,needs_review:0,settled:0}});
   assert.equal((await events()).length,1);
   for(const invalid of [{...data,account:"NAME-MARKER"},{...data,ledger:{...data.ledger,trace:"RAW-MARKER"}},

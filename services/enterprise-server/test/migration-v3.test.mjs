@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {DatabaseSync} from "node:sqlite";
-import {mkdtemp,readFile,rm} from "node:fs/promises";
+import {mkdtemp,readFile,rm,copyFile} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createEnterpriseServer} from "../src/app.mjs";
@@ -31,15 +31,15 @@ async function legacy(t){
     try{await ctx.ready;assert.equal(ctx.publicKeyHex,keypair.publicKeyHex);}
     finally{await ctx.close();}
   };
-  return {open,migrate};
+  return {open,migrate,database};
 }
 
-test("T33 v2 升级至 v3 原位保留企业、公钥、停发状态和原账，重启不清空试投",async t=>{
+test("T33 v2 经 v3 升级至 v4 仍保留企业、公钥、停发状态和原账，重启不清空试投",async t=>{
   const {open,migrate}=await legacy(t);
   await migrate();
   const db=open();
   try{
-    assert.equal(db.prepare("SELECT revision FROM rh_profile").get().revision,3);
+    assert.equal(db.prepare("SELECT revision FROM rh_profile").get().revision,4);
     assert.equal(db.prepare("SELECT COUNT(*) AS n FROM rh_skill_targets").get().n,0);
     db.exec("INSERT INTO rh_skill_targets VALUES('member','','s-weekly','1.0.0'); INSERT INTO rh_skill_targets VALUES('member','desktop','s-weekly','2.0.0')");
     assert.throws(()=>db.exec("INSERT INTO rh_skill_targets VALUES('member','desktop','s-weekly','1.0.0')"),/UNIQUE/);
@@ -67,4 +67,41 @@ test("T33 版本迁移与旧账核验同事务，核验失败回滚且缺失试�
     broken.exec("UPDATE journal.rh_register SET remaining=49900; UPDATE rh_profile SET revision=3");
   }finally{broken.close();}
   await assert.rejects(migrate,/流水|试投/);
+});
+
+test("AC30B v3 冷备升级与回退演练，恢复旧主库保留独立拒收凭证，v4 缺表停止启动",async t=>{
+  const {open,migrate,database}=await legacy(t);
+  const db=open();
+  try{
+    db.exec(await readFile(new URL("../deploy/trial-v3.sql",import.meta.url),"utf8"));
+    db.exec("UPDATE rh_profile SET revision=3; INSERT INTO rh_skill_targets VALUES('member','','s-minutes','1.0.0')");
+  }finally{db.close();}
+  for(const suffix of ["",".journal.db"])await copyFile(database+suffix,database+suffix+".v3");
+  const broken=open();
+  try{broken.exec("UPDATE journal.rh_register SET remaining=0");}finally{broken.close();}
+  await assert.rejects(migrate,/流水/);
+  const after=open();
+  try{
+    assert.equal(after.prepare("SELECT revision FROM rh_profile").get().revision,3);
+    assert.equal(after.prepare("SELECT COUNT(*) AS n FROM journal.sqlite_schema WHERE name='rh_declines'").get().n,0);
+  }finally{after.close();}
+  for(const suffix of ["",".journal.db"])await copyFile(database+suffix+".v3",database+suffix);
+  await migrate();
+  const upgraded=open();
+  try{
+    assert.equal(upgraded.prepare("SELECT revision FROM rh_profile").get().revision,4);
+    assert.equal(upgraded.prepare("SELECT COUNT(*) AS n FROM journal.rh_declines").get().n,0);
+    assert.equal(upgraded.prepare("SELECT skill_id FROM rh_skill_targets").get().skill_id,"s-minutes");
+    assert.deepEqual({...upgraded.prepare("SELECT seq,remaining,online FROM journal.rh_register").get()},{seq:2,remaining:49900,online:0});
+    assert.equal(upgraded.prepare("SELECT cost FROM journal.rh_ledger WHERE request_id='order'").get().cost,100);
+    upgraded.prepare("INSERT INTO journal.rh_declines VALUES(?,?,?,?,?,?)").run("1".repeat(64),"2".repeat(64),"local-llama","3".repeat(64),"frozen",1);
+  }finally{upgraded.close();}
+  await copyFile(database+".v3",database);
+  await migrate();
+  const restored=open();
+  try{
+    assert.equal(restored.prepare("SELECT reason FROM journal.rh_declines").get().reason,"frozen");
+    restored.exec("DROP TABLE journal.rh_declines");
+  }finally{restored.close();}
+  await assert.rejects(migrate,/未受理/);
 });
