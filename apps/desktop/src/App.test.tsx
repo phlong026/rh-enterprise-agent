@@ -111,3 +111,61 @@ describe("真实选择器和显式示例",()=>{
     expect(calls("trial_create")[0][1]).toMatchObject({request:{files:["file-1","file-2"],skill_id:"builtin-recon",model_port:null}});
   });
 });
+
+describe("项目与试用样例",()=>{
+ it("同名且有两个生效版本时禁止自动提交，允许明确选择来源",async()=>{
+   const original=vi.mocked(invoke).getMockImplementation()!;
+   vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="list_trial_skills"?
+    [skill,{...skill,skill_id:"personal-r",source:"personal"}]:original(cmd,args)) as typeof invoke);
+   const input=await openHome();change(input,"对账");
+   await screen.findByText("财务对账");
+   submit();
+   expect((await screen.findByTestId("task-error")).textContent).toContain("同名");
+   expect(calls("trial_create")).toHaveLength(0);
+   fireEvent.click(screen.getByText("财务对账"));
+   fireEvent.click(screen.getByText("个人 · 1"));
+   submit();await waitFor(()=>expect(calls("trial_create")).toHaveLength(1));
+   expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"personal-r"}});
+ });
+ it("切换项目后只显示适用范围内的技能，并把项目传给宿主匹配",async()=>{
+   const original=vi.mocked(invoke).getMockImplementation()!;
+   vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="list_trial_skills"?
+    [skill,{...skill,skill_id:"personal-r",name:"园区对账",project:"园区",source:"personal"}]:original(cmd,args)) as typeof invoke);
+   const input=await openHome();
+   change(input,"对账");
+   const opener=await screen.findByText("财务对账");
+   fireEvent.click(opener);
+   expect(screen.queryByText("园区对账")).toBeNull();
+   fireEvent.click(screen.getByLabelText("更多选项"));
+   fireEvent.click(screen.getByText("填写项目与参数"));
+   change(screen.getByLabelText("项目"),"园区");
+   await waitFor(()=>expect(invoke).toHaveBeenCalledWith("match_trial_skills",{query:"对账",project:"园区"}));
+   fireEvent.click(opener);
+   expect(screen.getByText("园区对账")).toBeTruthy();
+ });
+ it("迟到的样例不替换用户新写的输入",async()=>{
+   let finish!:(items:typeof pick[])=>void;
+   const result=new Promise<typeof pick[]>(resolve=>{finish=resolve;});
+   const original=vi.mocked(invoke).getMockImplementation()!;
+   vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="sample_attachments"?result:original(cmd,args)) as typeof invoke);
+   const input=await openHome();
+   fireEvent.click(screen.getByLabelText("试用样例"));
+   fireEvent.click(screen.getByText("收款对账"));
+   await waitFor(()=>expect(calls("sample_attachments")).toHaveLength(1));
+   change(input,"请保留我的修改");finish([pick]);
+   await waitFor(()=>expect((screen.getByText("收款对账").closest("button") as HTMLButtonElement).disabled).toBe(false));
+   expect(input.value).toBe("请保留我的修改");
+   expect(screen.queryByText(pick.name)).toBeNull();
+ });
+ it("只有一个获准企业技能时允许选择匹配样例",async()=>{
+   const original=vi.mocked(invoke).getMockImplementation()!;
+   vi.mocked(invoke).mockImplementation((async(cmd:string,args?:any)=>cmd==="list_trial_skills"?
+     [{...skill,source:"enterprise",skill_id:"s-recon"}]:original(cmd,args)) as typeof invoke);
+   await openHome();
+   fireEvent.click(screen.getByLabelText("试用样例"));
+   fireEvent.click(screen.getByText("收款对账"));
+   await screen.findByText(pick.name);
+   submit();await waitFor(()=>expect(calls("trial_create")).toHaveLength(1));
+   expect(calls("trial_create")[0][1]).toMatchObject({request:{skill_id:"s-recon"}});
+ });
+});

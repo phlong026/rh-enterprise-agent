@@ -341,3 +341,17 @@ it("文件选择按原始字节传递 ZIP，不受 WebView 提供的 MIME 参数
     fireEvent.click(within(review).getByRole("button", { name: "取消" }));
   }
 });
+
+it("安装前逐项显示用户声明的资源许可与项目限制", async()=>{
+  const master="templates/周报.master.txt";
+  const item={...personal,master,project:"园区",resource_rights:[
+    {path:master,bytes:62,sha256:"sha256:"+"a".repeat(64),owner:"合成项目部",license:"部门内部",scope:"personal-readonly",distribution:"internal-only",evidence:"SAMPLE-RIGHTS-01",derived_from:"基础样本"},
+  ]};
+  call.mockImplementation(async cmd=>cmd==="inspect_trial_skill"?{item,current_version:null,duplicate:false}:[]);
+  render(<SkillsView/>);
+  fireEvent.change(screen.getByTestId("skill-file"),{target:{files:[new File(["hello"],"master.zip")]}});
+  const block=await screen.findByTestId("skill-review");
+  for(const label of ["园区",master,"合成项目部","部门内部","仅限内部","SAMPLE-RIGHTS-01","基础样本","不赋予对外发布权限"]){
+    expect(block.textContent).toContain(label);
+  }
+});

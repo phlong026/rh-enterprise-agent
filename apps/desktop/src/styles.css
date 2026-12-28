@@ -115,6 +115,7 @@ code {font-variant-numeric:tabular-nums;font-size:12px;user-select:all}
 .menu-footer {border-top:1px solid var(--rule);margin-top:6px}
 .sample-menu {min-width:min(340px,94%)}
 .skill-menu {left:min(140px,12%)}
+.menu.menu-up {top:auto;bottom:56px}
 .file-chips {display:flex;gap:8px;flex-wrap:wrap;margin:7px 0 11px}
 .file-chip,.source-file {padding:6px 9px;border:1px solid #dfe3e9;border-radius:9px;background:#f9fafc;font-size:13px;min-width:0;max-width:100%}
 .file-chip>span,.source-file>span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

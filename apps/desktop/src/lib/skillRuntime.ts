@@ -26,6 +26,19 @@ export interface TrialSkill {
   source: TrialSkillSource;
   state: TrialSkillState;
   description: string;
+  project?: string;
+  master?: string;
+  resource_rights?: {
+    path: string;
+    bytes: number;
+    sha256: string;
+    owner: string;
+    license: string;
+    scope: "personal-readonly";
+    distribution: "internal-only" | "granted";
+    evidence: string;
+    derived_from?: string;
+  }[];
   license: string;
   files: [string, number][];
   workflow?: WorkflowStep[];
@@ -103,4 +116,5 @@ export interface TrialSkillMatch {
   local_only: boolean;
 }
 
-export const matchTrialSkills = (query: string) => invoke<TrialSkillMatch>("match_trial_skills", { query });
+export const matchTrialSkills = (query: string, project = "") => invoke<TrialSkillMatch>("match_trial_skills", { query, project });
+export const inProject = (s: TrialSkill, project: string) => !s.project || s.project === project.trim();

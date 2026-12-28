@@ -2,7 +2,7 @@ import {useState,useEffect,useLayoutEffect,useCallback,useMemo,useRef} from "rea
 import {listen} from "@tauri-apps/api/event";
 import Sidebar,{type ViewId} from "./components/Sidebar";
 import {Icon} from "./components/Icon";
-import {available} from "./components/InputCard";
+import {available,nameConflict} from "./components/InputCard";
 import TodayBoard from "./components/TodayBoard";
 import HomeView,{PaperWaves} from "./views/HomeView";
 import SkillsView from "./views/SkillsView";
@@ -126,7 +126,10 @@ function Workbench({identity,switchTo}:WorkProps){
    const skill=available(active,d);
    const title=d.title.trim()||titleFor(skill?.kind)||(d.files.length?"整理所选材料":"");
    if(!title)return;
-   if(d.skill_id&&!skill){setMessage("所选技能未生效，请重新选择。");return;}
+   if(d.skill_id&&!skill){setMessage("所选技能未生效或不适用于当前项目，请重新选择。");return;}
+   if(!d.skill_id&&skill&&nameConflict(active,skill,d.options.project)){
+     setMessage("有同名技能，请在技能菜单中明确选择来源与版本。");return;
+   }
    if(d.files.some(f=>f.expires_at<=Date.now())){setMessage("材料选择已过期，请移除后重新选择。");return;}
    if(d.useModel&&!port){setMessage("请在设置中指定本机模型端口。");return;}
    if(d.files.length&&!skill&&!d.useModel&&d.files.some(f=>f.name.toLowerCase().endsWith(".pdf"))){
@@ -178,7 +181,7 @@ function Workbench({identity,switchTo}:WorkProps){
          settings={()=>navigate("settings")} manage={()=>navigate("skills")} managed={!!identity} error={setMessage} onOpen={openJob} message={message}/>}
        {view==="search"&&<SearchView {...projects}/>}
        {view==="projects"&&<ProjectsView {...projects}/>}
-       {view==="skills"&&<SkillsView onUse={id=>onNew(draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline}/>}
+       {view==="skills"&&<SkillsView onUse={id=>onNew(active.find(s=>s.skill_id===id)?.project||draft.options.project,id)} onChange={setSkills} managed={!!identity} offline={identity?.offline}/>}
        {view==="timers"&&<ScheduleView managed={!!identity}/>}
        {view==="settings"&&<SettingsView identity={identity} port={port} onPort={changePort} onIdentity={switchTo}/>}
        {view==="job"&&job&&<PreviewView key={job.head.id} api={api} job={job} port={port} managed={!!identity} offline={identity?.offline} skills={active} update={applyJob} refresh={refresh}

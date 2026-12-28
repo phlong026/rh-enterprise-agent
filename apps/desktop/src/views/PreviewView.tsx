@@ -2,7 +2,7 @@ import {useEffect,useLayoutEffect,useRef,useState} from "react";
 import {Icon} from "../components/Icon";
 import {Attachments,OfficeFields} from "../components/InputCard";
 import {blankDraft,byteText,combined,descFor,pickFiles,phases,timeText,type Attachment,type Draft,type Job,type Ticket,type TrialApi} from "../lib/trial";
-import type {TrialSkill} from "../lib/skillRuntime";
+import {inProject,type TrialSkill} from "../lib/skillRuntime";
 import OfficePreview from "./OfficePreview";
 import {WorkflowChecklist,WorkflowReceipts} from "./WorkflowReview";
 
@@ -221,7 +221,7 @@ export default function PreviewView({api,job:j,skills,update,port,managed,offlin
       <label className="stack">使用技能
       <select value={draft.skill_id} onChange={e=>setDraft({...draft,skill_id:e.target.value})}>
         <option value="">请选择已生效的技能</option>
-        {skills.map(s=><option key={s.skill_id} value={s.skill_id}>{s.name} · {s.source==="personal"?"个人":s.source==="enterprise"?"企业":"内置"} v{s.version}</option>)}
+        {skills.filter(s=>inProject(s,draft.options.project)).map(s=><option key={s.skill_id} value={s.skill_id}>{s.name} · {s.source==="personal"?"个人":s.source==="enterprise"?"企业":"内置"} v{s.version}</option>)}
       </select></label>
       <p>{descFor(current?.kind)}</p>
       <Attachments draft={draft} change={setDraft}/>

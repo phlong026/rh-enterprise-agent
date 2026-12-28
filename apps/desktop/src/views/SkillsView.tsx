@@ -76,6 +76,7 @@ function Meta({ row, before }: { row: TrialSkill; before?: TrialSkill }) {
   return <div className="skill-meta">
     <dl>
       <dt>来源与许可</dt><dd>{sourceNames[row.source]} · {row.license}</dd>
+      {row.project && <><dt>适用项目</dt><dd>仅限 {row.project}</dd></>}
       <dt>本机动作</dt><dd>{actions[row.kind]} · 内置办公处理器</dd>
       <dt>可读范围</dt><dd>本次任务选定的文件和技能包内文本</dd>
       {row.title && <><dt>成果标题</dt><dd>{row.title}</dd></>}
@@ -85,6 +86,18 @@ function Meta({ row, before }: { row: TrialSkill; before?: TrialSkill }) {
         <dt>装载回执</dt><dd>{row.receipt.executor} · {new Date(row.receipt.loaded_at).toLocaleString("zh-CN")}<br /><code>{row.receipt.request_id}</code></dd>
       </>}
     </dl>
+    {!!row.resource_rights?.length && <section className="resource-rights">
+      <strong>资源归属与使用范围</strong>
+      <p className="skill-protection">仅供个人本机只读。以下内容由导入者声明，不赋予对外发布权限。</p>
+      {row.resource_rights.map(resource => <dl key={resource.path}>
+        <dt>{resource.path === row.master ? "周报母版" : "资源"}</dt><dd>{resource.path} · {resource.bytes.toLocaleString("zh-CN")} 字节</dd>
+        <dt>归属方</dt><dd>{resource.owner}</dd>
+        <dt>许可声明</dt><dd>{resource.license} · {resource.distribution === "granted" ? "声明可分发" : "仅限内部"}</dd>
+        <dt>依据编号</dt><dd>{resource.evidence}</dd>
+        {resource.derived_from && <><dt>衍生自</dt><dd>{resource.derived_from}</dd></>}
+        <dt>资源摘要</dt><dd><code>{resource.sha256}</code></dd>
+      </dl>)}
+    </section>}
     {(!!row.workflow?.length || !!before?.workflow?.length) && <>
       {before && <Steps previous steps={before.workflow ?? []} />}
       <Steps steps={row.workflow ?? []} />
@@ -132,7 +145,7 @@ function SkillCard({ versions, busy, onUse, onReview, mutate }: CardProps) {
       <span className="skill-glyph"><Glyph icon={row.kind} /></span>
       <div className="skill-label">
         <h2>{row.name}</h2>
-        <p>{row.description || actions[row.kind]}</p>
+        <p>{row.project && <strong>{row.project} · </strong>}{row.description || actions[row.kind]}</p>
       </div>
       <button type="button" className="skill-pin" data-testid={"pin-" + id} disabled={busy}
         aria-pressed={row.pinned} aria-label={pinText + row.name} title={pinText}
