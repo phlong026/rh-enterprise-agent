@@ -73,6 +73,8 @@ Windows 以挂起状态直接创建被测程序，加入独立的系统 Job Obje
 
 发布中断另由 [Rust 进程测试](../../apps/desktop/src-tauri/src/trial/jobs/restart/interrupt.rs)覆盖。测试父进程等待 XLSX、PPTX 和 DOCX 各自写完，在回执提交前终止对应测试子进程。重新打开数据库，移走成果或临时换成其他内容都必须保留待查状态。恢复原文件后只补一次回执，重复查询不再次写入。中断同步点只在测试构建中存在。
 
+[另存失败回归](../../apps/desktop/src-tauri/src/trial/jobs/tests/publication_failure.rs)在临时工作区模拟目标未生成、写完后应答丢失、失败事件写入中断三种情形。确认未产生目标且本机事务成功时，原请求归为失败，保留草稿。须重新选位置并确认。结果不明或状态记录中断时按原请求核对，未查清前不再写入。测试没有填满真实设备磁盘。
+
 ```sh
 cargo test --locked --offline --manifest-path apps/desktop/src-tauri/Cargo.toml --lib -- trial::jobs::restart:: trial::jobs::negative::
 ```

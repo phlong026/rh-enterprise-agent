@@ -281,6 +281,31 @@ fn persist(
     record.step(description);
     let h = &record.job.head;
     let tx = store.conn.unchecked_transaction().map_err(|_| DB)?;
+    // 目标确定未产生时才可回到待确认。意图、任务和失败事件必须一并提交。
+    let failed = if event == "publish.failed" {
+        let p = record.job.receipt.take().ok_or(INVALID)?;
+        if status != "review"
+            || !p.receipt_id.is_empty()
+            || p.revision != h.revision
+            || p.sha256 != record.job.sha256
+        {
+            return Err(INVALID.into());
+        }
+        let changed = tx
+            .execute(
+                "UPDATE recovery_intents SET status='failed',updated_at=?1
+             WHERE request_id=?2 AND task_id=?3 AND payload_digest=?4 AND target_path=?5
+             AND action='publish' AND status='pending' AND receipt_id IS NULL",
+                params![h.updated_at, p.request_id, h.id, p.sha256, p.target],
+            )
+            .map_err(|_| DB)?;
+        if changed != 1 {
+            return Err(INVALID.into());
+        }
+        Some(p)
+    } else {
+        None
+    };
     if prior == 0 {
         if tx.execute("INSERT OR IGNORE INTO tasks(task_id,tenant,subject,title,status,created_at,updated_at) VALUES(?1,'local','default',?2,?3,?4,?5)",
             params![h.id,h.title,status,h.created_at,h.updated_at]).map_err(|_|DB)?!=1 {return Err(STALE.into());}
@@ -347,7 +372,7 @@ fn persist(
         "skill":record.job.skill.as_ref().map(|s|&s.digest),
         "batch":record.job.batch.as_ref().map(|b|(&b.digest,b.completed.last(),&b.rejected,b.confirmed)),
         "inference":record.job.inference.as_ref().map(|i|(&i.request_id,&i.status,i.cost_cents)),
-        "publication":record.job.receipt.as_ref().map(|p|(&p.request_id,&p.receipt_id))});
+        "publication":record.job.receipt.as_ref().or(failed.as_ref()).map(|p|(&p.request_id,&p.receipt_id))});
     tx.execute(
         "INSERT INTO events VALUES(?1,?2,?3,1,?4,?5,?6)",
         params![
@@ -845,6 +870,14 @@ fn prepare(
 }
 
 fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
+    confirm_with_writer(root, ticket_id, crate::publish::write_new_verified)
+}
+
+fn confirm_with_writer(
+    root: &Path,
+    ticket_id: &str,
+    write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
+) -> Result<Job, String> {
     let ticket = GRANTS
         .lock()
         .map_err(|_| EXPIRED)?
@@ -884,6 +917,7 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
         }
         files::check_target(&path, &r.job.extension)?;
         r.job.can_finalize = false;
+        r.job.error.clear();
         r.job.receipt = Some(Publication {
             request_id: ticket.id,
             target: ticket.target,
@@ -902,12 +936,8 @@ fn confirm(root: &Path, ticket_id: &str) -> Result<Job, String> {
             "已确认新文件位置，登记另存请求",
             None,
         )?;
-        if let Err(reason) = crate::publish::write_new_verified(&path, &bytes) {
+        if let Err(reason) = write(&path, &bytes) {
             if matches!(path.try_exists(), Ok(false)) {
-                let p = r.job.receipt.take().ok_or(INVALID)?;
-                store
-                    .update_intent_status(&p.request_id, "failed", None)
-                    .map_err(|_| DB)?;
                 r.job.can_finalize = true;
                 r.job.error = reason;
                 persist(

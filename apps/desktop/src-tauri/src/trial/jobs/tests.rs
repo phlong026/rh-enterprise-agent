@@ -1,5 +1,7 @@
 use super::*;
 
+mod publication_failure;
+
 fn demo() -> (tempfile::TempDir, PathBuf, Runtime) {
     let dir = tempfile::tempdir().unwrap();
     let root = crate::paths::ensure_data_layout(dir.path()).unwrap();
