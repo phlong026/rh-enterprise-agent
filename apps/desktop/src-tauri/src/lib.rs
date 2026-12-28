@@ -16,6 +16,7 @@ mod skill_guard;
 mod skill_match;
 mod skillpack;
 mod settings;
+mod sheet_review;
 mod sidecar;
 mod skills;
 mod source_isolation;
