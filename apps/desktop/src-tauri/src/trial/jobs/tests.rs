@@ -574,3 +574,5 @@ mod live_model;
 mod offline;
 mod preflight;
 mod project;
+#[path = "../../library/managed_tests.rs"]
+mod managed_library;

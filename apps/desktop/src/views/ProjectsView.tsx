@@ -81,7 +81,7 @@ function ProjectsPanel({ scope, onOpen, onNew }: ProjectProps) {
         <button className="ps-primary" onClick={() => onNew(selected)}>新建任务</button>
       </div>
       <TaskResults scope={scope} query="" project={selected} onOpen={onOpen} inProject />
-      {scope === "local" && selected !== "" && <LibraryView project={selected} onUse={(id) => onNew(selected, id)} />}
+      {selected !== "" && <LibraryView workspace={scope} project={selected} onUse={(id) => onNew(selected, id)} />}
     </section>}
   </section>;
 }

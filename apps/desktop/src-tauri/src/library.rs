@@ -1,5 +1,7 @@
 //! 项目资料和显式记忆。只有用户通过原生选择器逐份授权的本机文件可被索引。
+use crate::skill_runtime::ManagedSkillPolicy;
 use crate::store::{MemoryRow, ProjectDocHit, Store};
+use crate::trial::session;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +23,8 @@ pub struct Preference {
 
 #[derive(Debug, Serialize)]
 pub struct Snapshot {
+    access: Access,
+    applied_skill: Option<String>,
     project: String,
     sources: Vec<Source>,
     hits: Vec<ProjectDocHit>,
@@ -38,84 +42,180 @@ pub struct MemoryInput {
     expected: Option<String>,
 }
 
+const NOT_ALLOWED: &str = "当前岗位未开放这项功能，请联系管理员";
+const STALE: &str = "企业授权已变化，请重新进入项目";
+const FORMATS: [(&str, &str); 3] = [("pptx", "weekly"), ("xlsx", "recon"), ("docx", "minutes")];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct Access {
+    library: bool,
+    memory: bool,
+    formats: Vec<&'static str>,
+    #[serde(skip)]
+    sequence: Option<u64>,
+}
+
+impl Access {
+    fn from_policy(policy: Option<&ManagedSkillPolicy>) -> Result<Self, String> {
+        if policy.is_some_and(|p| now_ms() as u64 >= p.expires_at_ms) {
+            return Err(STALE.into());
+        }
+        let allows = |tool: &str| policy.is_none_or(|p| p.allowed_tools.iter().any(|t| t == tool));
+        let memory = allows("project_memory");
+        let formats = FORMATS
+            .into_iter()
+            .filter(|(_, kind)| {
+                memory
+                    && allows("validate_office_result")
+                    && (*kind == "minutes" || allows("inspect_table_header"))
+                    && policy.is_none_or(|p| p.allowed_skills.contains(&format!("s-{kind}")))
+            })
+            .map(|(format, _)| format)
+            .collect();
+        Ok(Self {
+            library: allows("project_library"),
+            memory,
+            formats,
+            sequence: policy.map(|p| p.revocation_seq),
+        })
+    }
+
+    fn require_library(&self) -> Result<(), String> {
+        self.library.then_some(()).ok_or_else(|| NOT_ALLOWED.into())
+    }
+
+    fn require_memory(&self) -> Result<(), String> {
+        self.memory.then_some(()).ok_or_else(|| NOT_ALLOWED.into())
+    }
+}
+
+/// 每次 IPC 单独绑定受管会话。根目录按租户、员工及受信公钥隔离，
+/// 同一员工重新登录后即使目录相同，旧请求也不能沿用新会话。
+pub(crate) struct Workspace<'a> {
+    root: &'a Path,
+    scope: &'a str,
+    project: &'a str,
+    access: Access,
+}
+
+impl<'a> Workspace<'a> {
+    pub(crate) fn bind(root: &'a Path, scope: &'a str, project: &'a str) -> Result<Self, String> {
+        if project.trim() != project
+            || project.is_empty()
+            || project.chars().count() > 120
+            || project.chars().any(char::is_control)
+        {
+            return Err("请选择有效的项目".into());
+        }
+        if session::scope(root)? != scope {
+            return Err(STALE.into());
+        }
+        let access = Access::from_policy(crate::trial::managed_skill_policy(root)?.as_ref())?;
+        session::with_current(root, scope, || Ok(()))?;
+        Ok(Self {
+            root,
+            scope,
+            project,
+            access,
+        })
+    }
+
+    // 获取签名策略时不持有会话锁或数据库写锁。最终事务在会话检查下提交。
+    fn guarded<T>(&self, action: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let policy = crate::trial::managed_skill_policy(self.root)?;
+        if Access::from_policy(policy.as_ref())? != self.access {
+            return Err(STALE.into());
+        }
+        session::with_current(self.root, self.scope, action)
+    }
+
+    fn open(&self) -> Result<Store, String> {
+        session::with_current(self.root, self.scope, || {
+            Store::open(&self.root.join("db"), "local", "default").map_err(|_| DB_ERROR.into())
+        })
+    }
+
+    fn transaction<T>(
+        &self,
+        db: &Store,
+        op: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.guarded(|| transaction(db, op))
+    }
+}
+
 async fn work<T: Send + 'static>(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
-    action: impl FnOnce(&Path, &str) -> Result<T, String> + Send + 'static,
+    action: impl FnOnce(&Workspace<'_>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    crate::trial::blocking(move || {
         let root = crate::trial::root(&app)?;
-        check_project(&root, &project)?;
-        let result = action(&root, &project)?;
-        if crate::trial::root(&app)? != root {
-            return Err("身份已变化，请重新进入项目".into());
-        }
-        Ok(result)
+        let workspace = Workspace::bind(&root, &scope, &project)?;
+        let result = action(&workspace)?;
+        workspace.guarded(|| Ok(result))
     })
     .await
-    .map_err(|_| "资料操作未完成，请刷新核对".to_owned())?
 }
 
 #[tauri::command]
 pub async fn list_project_library(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
     query: String,
+    use_revision: Option<String>,
 ) -> Result<Snapshot, String> {
-    work(app, project, move |root, project| {
-        list(root, project, &query)
+    work(app, scope, project, move |w| {
+        w.list(&query, use_revision.as_deref())
     })
     .await
 }
 #[tauri::command]
 pub async fn index_library_file(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
 ) -> Result<Option<Snapshot>, String> {
-    let current = app.clone();
-    work(app, project, move |root, project| {
+    work(app, scope, project, |w| {
+        w.access.require_library()?;
         let Some(file) = crate::trial::files::pick_library_file()? else {
             return Ok(None);
         };
-        if crate::trial::root(&current)? != root {
-            return Err("身份已变化，未读取所选文件".into());
-        }
-        index(root, project, &file).map(Some)
+        w.index(&file).map(Some)
     })
     .await
 }
 #[tauri::command]
 pub async fn remove_library_source(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
     doc_id: String,
     version: String,
 ) -> Result<Snapshot, String> {
-    work(app, project, move |root, project| {
-        remove(root, project, &doc_id, &version)
-    })
-    .await
+    work(app, scope, project, move |w| w.remove(&doc_id, &version)).await
 }
 #[tauri::command]
 pub async fn save_project_memory(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
     input: MemoryInput,
 ) -> Result<Snapshot, String> {
-    work(app, project, move |root, project| {
-        save(root, project, &input)
-    })
-    .await
+    work(app, scope, project, move |w| w.save(&input)).await
 }
 #[tauri::command]
 pub async fn remove_project_memory(
     app: tauri::AppHandle,
+    scope: String,
     project: String,
     memory_id: String,
     revision: String,
 ) -> Result<Snapshot, String> {
-    work(app, project, move |root, project| {
-        forget(root, project, &memory_id, &revision)
+    work(app, scope, project, move |w| {
+        w.forget(&memory_id, &revision)
     })
     .await
 }
@@ -129,30 +229,6 @@ struct Indexed {
     // 完整路径只在 Rust 与本机 SQLite 之间传递。
     path: PathBuf,
     source: Source,
-}
-
-fn check_project(root: &Path, project: &str) -> Result<(), String> {
-    if project.is_empty()
-        || project.trim() != project
-        || project.chars().count() > 120
-        || project.chars().any(char::is_control)
-    {
-        return Err("请选择有效的项目".into());
-    }
-    if root
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|dir| dir == "managed")
-        || crate::trial::managed_skill_policy(root)?.is_some()
-    {
-        return Err("受管身份暂未开放资料索引和记忆，请在本机个人工作区使用".into());
-    }
-    Ok(())
-}
-
-fn open(root: &Path, project: &str) -> Result<Store, String> {
-    check_project(root, project)?;
-    Store::open(&root.join("db"), "local", "default").map_err(|_| DB_ERROR.into())
 }
 
 fn transaction<T>(db: &Store, op: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -185,76 +261,6 @@ fn save_sources(db: &Store, project: &str, rows: &[Indexed]) -> Result<(), Strin
         &serde_json::to_string(rows).map_err(|_| DB_ERROR)?,
     )
     .map_err(|_| DB_ERROR.into())
-}
-
-fn index(root: &Path, project: &str, path: &Path) -> Result<Snapshot, String> {
-    let db = open(root, project)?;
-    let ext = path
-        .extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "txt" | "md" | "csv") {
-        return Err("资料索引仅支持 TXT、MD 和 CSV".into());
-    }
-    let title = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or("请选择有文件名的资料")?
-        .to_string();
-    let raw = crate::trial::files::read_library(path)?;
-    let text = std::str::from_utf8(&raw)
-        .map_err(|_| "请先将资料另存为 UTF-8 文本")?
-        .trim_start_matches('\u{feff}');
-    if text.trim().is_empty()
-        || text
-            .chars()
-            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Err("请选择内容非空的 UTF-8 纯文本资料".into());
-    }
-    let version = crate::publish::content_digest(&raw);
-    transaction(&db, || {
-        let mut rows = sources(&db, project)?;
-        let doc_id = match rows.iter().find(|entry| entry.path == path) {
-            Some(row) => row.source.doc_id.clone(),
-            None => crate::crypto::random_token("doc")?,
-        };
-        rows.retain(|row| row.source.doc_id != doc_id);
-        if rows.len() >= 100
-            || rows.iter().map(|r| r.source.bytes).sum::<usize>() + raw.len() > MAX_PROJECT_BYTES
-        {
-            return Err("本项目最多索引 100 份资料，合计 32 MiB。请先撤销不再需要的索引。".into());
-        }
-        db.upsert_project_doc(&doc_id, project, &title, text, &version)
-            .map_err(|_| DB_ERROR)?;
-        rows.push(Indexed {
-            path: path.to_owned(),
-            source: Source {
-                doc_id,
-                title,
-                version,
-                bytes: raw.len(),
-            },
-        });
-        save_sources(&db, project, &rows)
-    })?;
-    list(root, project, "")
-}
-
-fn remove(root: &Path, project: &str, id: &str, version: &str) -> Result<Snapshot, String> {
-    let db = open(root, project)?;
-    transaction(&db, || {
-        let mut rows = sources(&db, project)?;
-        let index = rows
-            .iter()
-            .position(|s| s.source.doc_id == id && s.source.version == version)
-            .ok_or(CHANGED)?;
-        rows.remove(index);
-        db.revoke_project_doc(id).map_err(|_| DB_ERROR)?;
-        save_sources(&db, project, &rows)
-    })?;
-    list(root, project, "")
 }
 
 fn now_ms() -> i64 {
@@ -290,158 +296,336 @@ fn preferences(db: &Store, project: &str) -> Result<Vec<Preference>, String> {
         .collect()
 }
 
-fn save(root: &Path, project: &str, input: &MemoryInput) -> Result<Snapshot, String> {
-    let db = open(root, project)?;
-    let scope = match input.scope.as_str() {
-        "project" => project,
-        "personal" => "",
-        _ => return Err("仅能保存本项目或个人记忆".into()),
-    };
-    let value = input.value.trim();
-    match input.key.as_str() {
-        "format" if matches!(value, "xlsx" | "pptx" | "docx") => {}
-        "note"
-            if !value.is_empty()
-                && value.chars().count() <= 300
-                && !value.chars().any(char::is_control) => {}
-        _ => return Err("请选用内置格式，或填写 1 至 300 个字符的单行备注".into()),
-    }
-    let expires_at = match input.days {
-        None => None,
-        Some(days @ (1 | 7 | 30 | 90)) => Some(
-            now_ms()
-                .checked_add(i64::from(days) * 86_400_000)
-                .ok_or("有效期超限")?,
-        ),
-        _ => return Err("请选择支持的有效期".into()),
-    };
-    transaction(&db, || {
-        let rows = preferences(&db, project)?;
-        if rows
-            .iter()
-            .any(|m| m.row.key == input.key && m.row.scope == "enterprise")
+impl Workspace<'_> {
+    pub(crate) fn index(&self, path: &Path) -> Result<Snapshot, String> {
+        self.access.require_library()?;
+        self.guarded(|| Ok(()))?;
+        let project = self.project;
+        let db = self.open()?;
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(ext.as_str(), "txt" | "md" | "csv") {
+            return Err("资料索引仅支持 TXT、MD 和 CSV".into());
+        }
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("请选择有文件名的资料")?
+            .to_string();
+        let raw = crate::trial::files::read_library(path)?;
+        let text = std::str::from_utf8(&raw)
+            .map_err(|_| "请先将资料另存为 UTF-8 文本")?
+            .trim_start_matches('\u{feff}');
+        if text.trim().is_empty()
+            || text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
-            return Err("该项已有企业规则，不能覆盖".into());
+            return Err("请选择内容非空的 UTF-8 纯文本资料".into());
         }
-        let old = rows
-            .iter()
-            .find(|m| m.row.scope == input.scope && m.row.key == input.key);
-        if old.map(|m| &m.revision) != input.expected.as_ref() {
-            return Err(CHANGED.into());
-        }
-        let memory_id = match old {
-            Some(m) => m.row.memory_id.clone(),
-            None => crate::crypto::random_token("memory")?,
-        };
-        db.upsert_memory(&MemoryRow {
-            memory_id,
-            project: scope.into(),
-            scope: input.scope.clone(),
-            key: input.key.clone(),
-            value: value.into(),
-            source: "用户在本机确认".into(),
-            expires_at,
-        })
-        .map_err(|_| DB_ERROR.to_owned())
-    })?;
-    list(root, project, "")
-}
-
-fn forget(root: &Path, project: &str, id: &str, revision: &str) -> Result<Snapshot, String> {
-    let db = open(root, project)?;
-    transaction(&db, || {
-        let rows = preferences(&db, project)?;
-        let current = rows
-            .iter()
-            .find(|m| m.row.memory_id == id && m.revision == revision)
-            .ok_or(CHANGED)?;
-        if !matches!(current.row.scope.as_str(), "project" | "personal") {
-            return Err("企业规则不可删除".into());
-        }
-        if db.delete_memory(id).map_err(|_| DB_ERROR)? != 1 {
-            return Err(CHANGED.into());
-        }
-        Ok(())
-    })?;
-    list(root, project, "")
-}
-
-fn list(root: &Path, project: &str, query: &str) -> Result<Snapshot, String> {
-    let db = open(root, project)?;
-    if query.chars().count() > 200 {
-        return Err("查询词最多 200 个字符".into());
-    }
-    let before = sources(&db, project)?;
-    // 在获取 SQLite 写锁之前检查原件，防止慢磁盘长时间阻塞任务库。
-    let mut valid = Vec::new();
-    let mut removed = Vec::new();
-    for row in &before {
-        let verified = crate::trial::files::read_library(&row.path).is_ok_and(|bytes| {
-            row.source.bytes == bytes.len()
-                && crate::publish::content_digest(&bytes) == row.source.version
-        });
-        if verified {
-            valid.push(row.clone());
-        } else {
-            removed.push(&row.source.doc_id);
-        }
-    }
-    transaction(&db, || {
-        if sources(&db, project)? != before {
-            return Err(CHANGED.into());
-        }
-        for id in &removed {
-            db.revoke_project_doc(id).map_err(|_| DB_ERROR)?;
-        }
-        if !removed.is_empty() {
-            save_sources(&db, project, &valid)?;
-        }
-        let mut hits = db
-            .search_project_docs(query, Some(project))
-            .map_err(|_| DB_ERROR)?;
-        hits.retain(|h| {
-            valid
-                .iter()
-                .any(|row| h.doc_id == row.source.doc_id && h.version == row.source.version)
-        });
-        for hit in &mut hits {
-            if hit.snippet.chars().count() > 360 {
-                let lower = hit.snippet.to_lowercase();
-                let q = query.trim().to_lowercase();
-                let center = lower.find(&q).map_or(0, |idx| lower[..idx].chars().count());
-                let start = center.saturating_sub(80);
-                let excerpt = hit
-                    .snippet
-                    .chars()
-                    .skip(start)
-                    .take(360)
-                    .collect::<String>();
-                hit.snippet = format!(
-                    "{}{}{}",
-                    if start > 0 { "…" } else { "" },
-                    excerpt,
-                    if hit.snippet.chars().count() > start + 360 {
-                        "…"
-                    } else {
-                        ""
-                    }
+        let version = crate::publish::content_digest(&raw);
+        self.transaction(&db, || {
+            let mut rows = sources(&db, project)?;
+            let doc_id = match rows.iter().find(|entry| entry.path == path) {
+                Some(row) => row.source.doc_id.clone(),
+                None => crate::crypto::random_token("doc")?,
+            };
+            rows.retain(|row| row.source.doc_id != doc_id);
+            if rows.len() >= 100
+                || rows.iter().map(|r| r.source.bytes).sum::<usize>() + raw.len()
+                    > MAX_PROJECT_BYTES
+            {
+                return Err(
+                    "本项目最多索引 100 份资料，合计 32 MiB。请先撤销不再需要的索引。".into(),
                 );
             }
+            db.upsert_project_doc(&doc_id, project, &title, text, &version)
+                .map_err(|_| DB_ERROR)?;
+            rows.push(Indexed {
+                path: path.to_owned(),
+                source: Source {
+                    doc_id,
+                    title,
+                    version,
+                    bytes: raw.len(),
+                },
+            });
+            save_sources(&db, project, &rows)
+        })?;
+        self.list("", None)
+    }
+
+    pub(crate) fn remove(&self, id: &str, version: &str) -> Result<Snapshot, String> {
+        self.access.require_library()?;
+        let project = self.project;
+        let db = self.open()?;
+        self.transaction(&db, || {
+            let mut rows = sources(&db, project)?;
+            let index = rows
+                .iter()
+                .position(|s| s.source.doc_id == id && s.source.version == version)
+                .ok_or(CHANGED)?;
+            rows.remove(index);
+            db.revoke_project_doc(id).map_err(|_| DB_ERROR)?;
+            save_sources(&db, project, &rows)
+        })?;
+        self.list("", None)
+    }
+
+    pub(crate) fn save(&self, input: &MemoryInput) -> Result<Snapshot, String> {
+        self.access.require_memory()?;
+        let project = self.project;
+        let db = self.open()?;
+        let scope = match input.scope.as_str() {
+            "project" => project,
+            "personal" => "",
+            _ => return Err("仅能保存本项目或个人记忆".into()),
+        };
+        let value = input.value.trim();
+        match input.key.as_str() {
+            "format" if self.access.formats.contains(&value) => {}
+            "format" => return Err("该成果格式尚未获得岗位授权".into()),
+            "note"
+                if !value.is_empty()
+                    && value.chars().count() <= 300
+                    && !value.chars().any(char::is_control) => {}
+            _ => return Err("请选用内置格式，或填写 1 至 300 个字符的单行备注".into()),
         }
-        Ok(Snapshot {
-            project: project.into(),
-            sources: valid.into_iter().map(|row| row.source).collect(),
-            hits,
-            memories: preferences(&db, project)?,
-            invalidated: removed.len(),
+        let expires_at = match input.days {
+            None => None,
+            Some(days @ (1 | 7 | 30 | 90)) => Some(
+                now_ms()
+                    .checked_add(i64::from(days) * 86_400_000)
+                    .ok_or("有效期超限")?,
+            ),
+            _ => return Err("请选择支持的有效期".into()),
+        };
+        self.transaction(&db, || {
+            let rows = preferences(&db, project)?;
+            if rows
+                .iter()
+                .any(|m| m.row.key == input.key && m.row.scope == "enterprise")
+            {
+                return Err("该项已有企业规则，不能覆盖".into());
+            }
+            let old = rows
+                .iter()
+                .find(|m| m.row.scope == input.scope && m.row.key == input.key);
+            if old.map(|m| &m.revision) != input.expected.as_ref() {
+                return Err(CHANGED.into());
+            }
+            let memory_id = match old {
+                Some(m) => m.row.memory_id.clone(),
+                None => crate::crypto::random_token("memory")?,
+            };
+            db.upsert_memory(&MemoryRow {
+                memory_id,
+                project: scope.into(),
+                scope: input.scope.clone(),
+                key: input.key.clone(),
+                value: value.into(),
+                source: "用户在本机确认".into(),
+                expires_at,
+            })
+            .map_err(|_| DB_ERROR.to_owned())
+        })?;
+        self.list("", None)
+    }
+
+    pub(crate) fn forget(&self, id: &str, revision: &str) -> Result<Snapshot, String> {
+        self.access.require_memory()?;
+        let project = self.project;
+        let db = self.open()?;
+        self.transaction(&db, || {
+            let rows = preferences(&db, project)?;
+            let current = rows
+                .iter()
+                .find(|m| m.row.memory_id == id && m.revision == revision)
+                .ok_or(CHANGED)?;
+            if !matches!(current.row.scope.as_str(), "project" | "personal") {
+                return Err("企业规则不可删除".into());
+            }
+            if db.delete_memory(id).map_err(|_| DB_ERROR)? != 1 {
+                return Err(CHANGED.into());
+            }
+            Ok(())
+        })?;
+        self.list("", None)
+    }
+
+    pub(crate) fn list(&self, query: &str, use_revision: Option<&str>) -> Result<Snapshot, String> {
+        if !query.is_empty() {
+            self.access.require_library()?;
+        }
+        if use_revision.is_some() {
+            self.access.require_memory()?;
+        }
+        let project = self.project;
+        if query.chars().count() > 200 {
+            return Err("查询词最多 200 个字符".into());
+        }
+        // 默认关闭的岗位只接收可用能力，不碰项目资料库和原件。
+        if !self.access.library && !self.access.memory {
+            return Ok(Snapshot {
+                project: project.into(),
+                access: self.access.clone(),
+                applied_skill: None,
+                sources: vec![],
+                hits: vec![],
+                memories: vec![],
+                invalidated: 0,
+            });
+        }
+        let db = self.open()?;
+        let before = if self.access.library {
+            sources(&db, project)?
+        } else {
+            vec![]
+        };
+        // 在获取 SQLite 写锁之前检查原件，防止慢磁盘长时间阻塞任务库。
+        let mut valid = Vec::new();
+        let mut removed = Vec::new();
+        for row in &before {
+            let verified = crate::trial::files::read_library(&row.path).is_ok_and(|bytes| {
+                row.source.bytes == bytes.len()
+                    && crate::publish::content_digest(&bytes) == row.source.version
+            });
+            if verified {
+                valid.push(row.clone());
+            } else {
+                removed.push(&row.source.doc_id);
+            }
+        }
+        let mut snapshot = self.transaction(&db, || {
+            if self.access.library && sources(&db, project)? != before {
+                return Err(CHANGED.into());
+            }
+            for id in &removed {
+                db.revoke_project_doc(id).map_err(|_| DB_ERROR)?;
+            }
+            if !removed.is_empty() {
+                save_sources(&db, project, &valid)?;
+            }
+            let mut hits = if self.access.library && !query.trim().is_empty() {
+                db.search_project_docs(query, Some(project))
+                    .map_err(|_| DB_ERROR)?
+            } else {
+                vec![]
+            };
+            hits.retain(|h| {
+                valid
+                    .iter()
+                    .any(|row| h.doc_id == row.source.doc_id && h.version == row.source.version)
+            });
+            for hit in &mut hits {
+                if hit.snippet.chars().count() > 360 {
+                    let lower = hit.snippet.to_lowercase();
+                    let q = query.trim().to_lowercase();
+                    let center = lower.find(&q).map_or(0, |idx| lower[..idx].chars().count());
+                    let start = center.saturating_sub(80);
+                    let excerpt = hit
+                        .snippet
+                        .chars()
+                        .skip(start)
+                        .take(360)
+                        .collect::<String>();
+                    hit.snippet = format!(
+                        "{}{}{}",
+                        if start > 0 { "…" } else { "" },
+                        excerpt,
+                        if hit.snippet.chars().count() > start + 360 {
+                            "…"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            Ok(Snapshot {
+                project: project.into(),
+                sources: valid.into_iter().map(|row| row.source).collect(),
+                hits,
+                access: self.access.clone(),
+                applied_skill: None,
+                memories: if self.access.memory {
+                    preferences(&db, project)?
+                } else {
+                    vec![]
+                },
+                invalidated: removed.len(),
+            })
+        })?;
+        if let Some(revision) = use_revision {
+            self.apply(&db, &mut snapshot, revision)?;
+        }
+        Ok(snapshot)
+    }
+
+    fn apply(&self, db: &Store, snapshot: &mut Snapshot, expected: &str) -> Result<(), String> {
+        self.access.require_memory()?;
+        let matching =
+            |m: &Preference| m.effective && m.row.key == "format" && m.revision == expected;
+        let Some(format) = snapshot.memories.iter().find(|m| matching(m)) else {
+            return Ok(());
+        };
+        let value = format.row.value.as_str();
+        if !self.access.formats.contains(&value) {
+            return Err("岗位已不允许该格式，请修改或删除原偏好".into());
+        }
+        let (_, kind) = FORMATS
+            .iter()
+            .find(|(key, _)| *key == value)
+            .ok_or(CHANGED)?;
+        let prefix = if self.access.sequence.is_some() {
+            "s-"
+        } else {
+            "builtin-"
+        };
+        let skill_id = format!("{prefix}{kind}");
+        // 只解析获准且已生效的同源版本，受管偏好不能回退到个人或内置技能。
+        let skill = crate::skill_runtime::resolve(self.root, &skill_id)
+            .map_err(|reason| format!("请先核对技能的同步和生效状态。{reason}"))?;
+        if skill.kind != *kind || (!skill.project.is_empty() && skill.project != self.project) {
+            return Err(CHANGED.into());
+        }
+        // 核对技能期间另一窗口可能已删除、覆盖偏好或超过有效期。
+        self.guarded(|| {
+            if !preferences(db, self.project)?.iter().any(matching) {
+                return Err(CHANGED.into());
+            }
+            snapshot.applied_skill = Some(skill_id);
+            Ok(())
         })
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    // 所有旧版行为用例也必须经过与 IPC 相同的工作区绑定。
+    fn open(root: &Path, project: &str) -> Result<Store, String> {
+        Workspace::bind(root, "local", project)?.open()
+    }
+    fn list(root: &Path, project: &str, query: &str) -> Result<Snapshot, String> {
+        Workspace::bind(root, "local", project)?.list(query, None)
+    }
+    fn index(root: &Path, project: &str, file: &Path) -> Result<Snapshot, String> {
+        Workspace::bind(root, "local", project)?.index(file)
+    }
+    fn remove(root: &Path, project: &str, id: &str, version: &str) -> Result<Snapshot, String> {
+        Workspace::bind(root, "local", project)?.remove(id, version)
+    }
+    fn save(root: &Path, project: &str, input: &MemoryInput) -> Result<Snapshot, String> {
+        Workspace::bind(root, "local", project)?.save(input)
+    }
+    fn forget(root: &Path, project: &str, id: &str, version: &str) -> Result<Snapshot, String> {
+        Workspace::bind(root, "local", project)?.forget(id, version)
+    }
+
     fn memory(scope: &str, value: &str) -> MemoryInput {
         MemoryInput {
             scope: scope.into(),
@@ -648,5 +832,69 @@ mod tests {
         assert!(hit.snippet.contains("工程验收"));
         assert!(hit.snippet.chars().count() <= 362);
         assert!(list(root, "样例", &"词".repeat(201)).is_err());
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use crate::skill_runtime::ManagedSkillPolicy;
+
+    #[test]
+    fn enterprise_opt_ins_are_independent_and_bound_to_role_skills() {
+        let mut policy = ManagedSkillPolicy {
+            public_key_hex: String::new(),
+            role: "工程".into(),
+            allowed_skills: vec!["s-weekly".into(), "s-minutes".into()],
+            allowed_tools: vec![
+                "inspect_table_header".into(),
+                "validate_office_result".into(),
+            ],
+            revocation_seq: 7,
+            expires_at_ms: u64::MAX,
+        };
+        let none = Access::from_policy(Some(&policy)).unwrap();
+        assert!(!none.library && !none.memory && none.formats.is_empty());
+        policy.allowed_tools.push("project_memory".into());
+        let memory_only = Access::from_policy(Some(&policy)).unwrap();
+        assert!(!memory_only.library && memory_only.memory);
+        assert_eq!(memory_only.formats, ["pptx", "docx"]);
+        policy.allowed_tools = vec!["project_library".into()];
+        let index_only = Access::from_policy(Some(&policy)).unwrap();
+        assert!(index_only.library && !index_only.memory && index_only.formats.is_empty());
+        policy.expires_at_ms = 0;
+        assert!(Access::from_policy(Some(&policy)).is_err());
+    }
+
+    #[test]
+    fn stale_workspace_is_rejected_before_opening_local_data_or_picker() {
+        let base = tempfile::tempdir().unwrap();
+        assert!(Workspace::bind(base.path(), "old-session", "甲").is_err());
+        assert!(!base.path().join("db").exists());
+        assert!(Workspace::bind(&base.path().join("managed/account"), "local", "甲").is_err());
+    }
+
+    #[test]
+    fn preference_recheck_resolves_only_the_current_project_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let current = Workspace::bind(tmp.path(), "local", "甲").unwrap();
+        let input = MemoryInput {
+            scope: "project".into(),
+            key: "format".into(),
+            value: "pptx".into(),
+            days: Some(7),
+            expected: None,
+        };
+        let saved = current.save(&input).unwrap();
+        assert!(saved.applied_skill.is_none());
+        let memory = &saved.memories[0];
+        let read = |lib: &Workspace| lib.list("", Some(&memory.revision)).unwrap().applied_skill;
+        let peer = Workspace::bind(tmp.path(), "local", "乙").unwrap();
+        assert_eq!(read(&current).as_deref(), Some("builtin-weekly"));
+        assert!(read(&peer).is_none());
+        current
+            .forget(&memory.row.memory_id, &memory.revision)
+            .unwrap();
+        assert!(read(&current).is_none());
     }
 }

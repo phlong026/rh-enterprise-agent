@@ -158,7 +158,7 @@ pub(super) fn active_root(local: PathBuf) -> Result<PathBuf, String> {
     Ok(local)
 }
 
-pub(super) fn scope(root: &Path) -> Result<String, String> {
+pub(crate) fn scope(root: &Path) -> Result<String, String> {
     let state = ACTIVE.lock().map_err(|_| SESSION_ERR)?;
     match state.as_ref() {
         Some(s) if s.root == root && s.valid() => Ok(s.identity.scope.clone()),
