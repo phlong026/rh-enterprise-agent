@@ -148,13 +148,23 @@ impl std::fmt::Display for PackError {
     }
 }
 
-fn is_dangerous_path(path: &str) -> bool {
-    let p = path.trim();
-    p.is_empty()
-        || p.starts_with('/')
-        || p.starts_with('\\')
-        || p.contains(':') // Windows 盘符/流
-        || p.split(['/', '\\']).any(|seg| seg == ".." || seg == "." || seg.is_empty())
+/// 本机和 Windows 采用相同的文件名约束。拒绝歧义名称，不能用替换字符合并不同实体。
+pub fn portable_segment(raw: &str) -> Result<&str, String> {
+    let base = raw.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "NUL" | "AUX" | "PRN" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            matches!(base.strip_prefix(prefix), Some("1"|"2"|"3"|"4"|"5"|"6"|"7"|"8"|"9"|"¹"|"²"|"³"))
+        });
+    if raw.is_empty() || raw.len() > 255 || raw.trim() != raw || raw.ends_with('.')
+        || raw.chars().any(|c| c.is_control() || r#":/\*?"<>|"#.contains(c)) || reserved
+    {
+        return Err("不支持的跨平台文件名".into());
+    }
+    Ok(raw)
+}
+
+pub fn is_dangerous_path(path: &str) -> bool {
+    path.split('/').any(|seg| portable_segment(seg).is_err())
 }
 
 /// 结构与上限校验，产出安装计划；任何违规整包拒绝（AC11B、V2-02）。
@@ -187,13 +197,12 @@ pub fn validate(entries: &[PackEntry], max_template_bytes: usize) -> Result<Pack
     }
 
     let mut files: Vec<(String, u64)> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut total: usize = 0;
     for entry in entries {
-        if seen.contains(&entry.path.as_str()) {
+        if !seen.insert(entry.path.to_lowercase()) {
             return Err(PackError::Reject(format!("重复条目: {}", entry.path)));
         }
-        seen.push(&entry.path);
         if is_dangerous_path(&entry.path) {
             return Err(PackError::Reject(format!("越界路径: {}", entry.path)));
         }
@@ -266,15 +275,11 @@ fn extract_field(text: &str, key: &str) -> Option<String> {
     None
 }
 
-/// 暂存路径：`<staging>/<digest>`。
-pub fn sanitize_path_segment(raw: &str) -> String {
-    raw.chars()
-        .map(|c| if matches!(c, ':' | '/' | '\\' | '*' | '?' | '"' | '<' | '>' | '|') { '-' } else { c })
-        .collect()
-}
-
-fn staging_dir(staging_root: &Path, digest: &str) -> PathBuf {
-    staging_root.join(sanitize_path_segment(digest))
+/// 只对内部生成的内容摘要去掉算法前缀，持久化的业务标识不做有损替换。
+pub fn digest_hex(digest: &str) -> Result<&str, String> {
+    digest.strip_prefix("sha256:")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        .ok_or_else(|| "技能摘要格式错误".to_string())
 }
 
 fn skill_id_for(name: &str, digest: &str) -> String {
@@ -309,10 +314,24 @@ pub fn import(
         }
     }
 
-    let staged = staging_dir(staging_root, &plan.digest);
-    let _ = fs::remove_dir_all(&staged);
+    let staged = staging_root.join(format!("{}-{}", digest_hex(&plan.digest).map_err(PackError::Reject)?,
+        crate::crypto::random_token("stage").map_err(PackError::Reject)?));
     let install_dir =
-        crate::source_isolation::source_install_dir(&skills_root.to_path_buf(), source, &skill_id);
+        crate::source_isolation::source_install_dir(skills_root, source, &skill_id)
+            .map_err(PackError::Reject)?;
+    fs::create_dir_all(staging_root).map_err(|e| PackError::Reject(format!("暂存根目录创建失败: {e}")))?;
+    fs::create_dir(&staged).map_err(|e| PackError::Reject(format!("暂存目录不可用: {e}")))?;
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if let Err(e) = fs::remove_dir_all(&self.0) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("技能暂存清理失败: {:?}", e.kind());
+                }
+            }
+        }
+    }
+    let _cleanup = Cleanup(staged.clone());
 
     // 暂存逐字节落盘（只在暂存区内写）
     for entry in entries {
@@ -329,14 +348,14 @@ pub fn import(
     // 复核暂存摘要与计划一致（内容损坏在落盘即被拦截）
     for (rel, size) in &plan.files {
         let on_disk = fs::read(staged.join(rel)).map_err(|e| PackError::Reject(format!("暂存复核失败: {e}")))?;
-        if on_disk.len() as u64 != *size {
+        if on_disk.len() as u64 != *size || !entries.iter().any(|entry|
+            entry.path == *rel && matches!(&entry.kind, EntryKind::File(b) if b == &on_disk)) {
             return Err(PackError::Reject(format!("暂存复核不一致: {rel}")));
         }
     }
 
     // 安装：原子换名（目标已存在则删除暂存并拒绝——同 skill_id 不同摘要视为冲突）
     if install_dir.exists() {
-        let _ = fs::remove_dir_all(&staged);
         return Err(PackError::Reject(format!(
             "同名不同摘要的版本已存在: {skill_id}；请先停用旧版或更换版本号"
         )));
@@ -382,6 +401,21 @@ pub fn import(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_rejects_ambiguous_archive_paths_before_writes() {
+        for bad in [
+            "CON", "com1.md", "Lpt².txt", "refs/aux .txt", "ref/.. /file",
+            "ref/尾部.", "foo ", "ref/name?", "dir\\file", "ref/\u{1}x", "ref/name:",
+        ] {
+            let mut entries = vec![skill_md("中文技能", "1.0")];
+            entries.push(PackEntry { path: bad.into(), kind: EntryKind::File(vec![1]) });
+            assert!(validate(&entries, MAX_TEMPLATE_BYTES).is_err(), "{bad:?}");
+        }
+        let mut duplicate = skill_md("另一个", "2.0");
+        duplicate.path = "skill.MD".into();
+        assert!(validate(&[skill_md("原版", "1.0"), duplicate], MAX_TEMPLATE_BYTES).is_err());
+    }
 
     fn skill_md(name: &str, version: &str) -> PackEntry {
         PackEntry {

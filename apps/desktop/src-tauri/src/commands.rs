@@ -1030,7 +1030,11 @@ pub fn check_skill_immutable_dir(
     use tauri::Manager;
     let base = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let root = crate::paths::ensure_data_layout(&base).map_err(|e| e.to_string())?;
-    let dir = crate::upgrade::version_dir(&root.join("skills"), &source, &skill_id, &version);
+    let skills = root.join("skills");
+    let dir = crate::upgrade::version_dir(&skills, &source, &skill_id, &version)?;
+    if dir.ancestors().take(4).any(|p| p.is_symlink()) || dir.join(".manifest").is_symlink() {
+        return Err("版本目录不允许链接".into());
+    }
     crate::upgrade::verify_immutable_version(&dir, &expected_digest)
 }
 
@@ -1301,6 +1305,15 @@ mod tests {
             let bytes = std::fs::read(&out.path).unwrap();
             assert!(crate::ooxml::is_zip_ooxml(&bytes));
             assert_eq!(crate::crypto::sha256_hex(&bytes), out.sha256);
+            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+            for i in 0..zip.len() {
+                let part = zip.by_index(i).unwrap();
+                assert_eq!(part.last_modified(), Some(zip::DateTime::default()), "{kind}");
+            }
+            if kind == "weekly_c" {
+                assert!(zip.by_name("ppt/media/image1.png").is_ok());
+                assert!(zip.by_name("ppt/media/image2.png").is_ok());
+            }
 
             // 再次导出同内容：幂等复用同一回执与路径
             let out2 = export_office_artifact_in(&samples, &db, &artifacts, kind).unwrap();

@@ -29,11 +29,19 @@ pub fn verify_enterprise_claim(
 }
 
 /// 来源物理隔离目录：`<skills_root>/<source>/<skill_id>`（AC12A）。
-/// 统一清理 Windows 非法路径字符（如 `:`），保证跨平台安全落盘。
-pub fn source_install_dir(skills_root: &PathBuf, source: &str, skill_id: &str) -> PathBuf {
-    skills_root
-        .join(crate::skillpack::sanitize_path_segment(source))
-        .join(crate::skillpack::sanitize_path_segment(skill_id))
+pub fn source_install_dir(skills_root: &std::path::Path, source: &str, skill_id: &str) -> Result<PathBuf, String> {
+    if !matches!(source, "builtin" | "enterprise" | "personal") {
+        return Err("未知技能来源".into());
+    }
+    let id = if skill_id.starts_with("sha256:") {
+        format!("sha256-{}", crate::skillpack::digest_hex(skill_id)?)
+    } else {
+        if skill_id.starts_with("sha256-") && skill_id.len() == 71 {
+            return Err("技能标识与内部摘要目录冲突".into());
+        }
+        crate::skillpack::portable_segment(skill_id)?.to_owned()
+    };
+    Ok(skills_root.join(source).join(id))
 }
 
 /// 逐包许可登记（V2-03：归属与分发权列表）。
@@ -222,7 +230,7 @@ mod tests {
 
         // 三个来源各自安装：目录分层、正文互不相同、权限独立
         for (source, plan, entries, _sig) in &installed {
-            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            let dir = source_install_dir(&skills_root, source, &plan.digest).unwrap();
             std::fs::create_dir_all(&dir).unwrap();
             for entry in entries {
                 if let EntryKind::File(bytes) = &entry.kind {
@@ -234,7 +242,7 @@ mod tests {
         }
 
         for (source, plan, entries, _) in &installed {
-            let dir = source_install_dir(&skills_root, source, &plan.digest);
+            let dir = source_install_dir(&skills_root, source, &plan.digest).unwrap();
             let body_file = std::fs::read_to_string(dir.join("references/body.md")).unwrap();
             let expected_marker = match *source {
                 "builtin" => "B",
