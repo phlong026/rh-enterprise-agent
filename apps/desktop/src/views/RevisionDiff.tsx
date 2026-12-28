@@ -181,11 +181,19 @@ function money(cents: unknown) {
 }
 
 const statuses = ["matched", "amount_diff", "flow_only", "ledger_only", "needs_review"];
+function reviewCount(p: Fields) {
+  // ReconResult 序列化时省略空数组。只有明确无需复核时才可把缺项读成零条。
+  if (Array.isArray(p.review_rows)) return p.review_rows.length;
+  if (p.review_rows === undefined && p.needs_review === false &&
+      Array.isArray(p.groups) && !p.groups.some(g => record(g) && g.status === "needs_review")) return 0;
+  return null;
+}
 function net(p: Fields) {
   const groups = p.groups as unknown[];
-  if (p.needs_review === true || (Array.isArray(p.review_rows) && p.review_rows.length)
+  const count = reviewCount(p);
+  if (p.needs_review === true || (count !== null && count > 0)
     || groups.some(g => record(g) && g.status === "needs_review")) return "待复核";
-  if (p.needs_review !== false || !Array.isArray(p.review_rows)
+  if (p.needs_review !== false || count === null
     || !groups.every(g => record(g) && text(g.status) && statuses.includes(g.status))) return "无法核对";
   return money(p.net_difference_cents);
 }
@@ -239,10 +247,11 @@ function compare(a: Visible, b: Visible) {
       !text(v) || !text(w) ? unknown : v === w ? "" : "决议内容或顺序有变化"),
     positions("行动项", "条", x.actions, y.actions, actionDiff),
   ];
+  const before = reviewCount(x), after = reviewCount(y);
   return [...common, line("净差", arrow(net(x), net(y))),
     positions("对账明细", "组", x.groups, y.groups, groupDiff),
-    line("待复核记录", Array.isArray(x.review_rows) && Array.isArray(y.review_rows)
-      ? arrow(x.review_rows.length + " 条", y.review_rows.length + " 条") : unknown),
+    line("待复核记录", before !== null && after !== null
+      ? arrow(before + " 条", after + " 条") : unknown),
   ];
 }
 

@@ -206,3 +206,18 @@ it("补齐单侧缺少的台账时，区分无记录和真实零元", async () =
   const diff = await show(job(1, before, "recon"), job(2, after, "recon"));
   expect(line(diff, "对账明细")).toContain("台账 无记录 → 0.00 元");
 });
+
+it("宿主省略空复核行时，正常对账仍可对比净差和记录数", async () => {
+  const a = { groups: [{status:"amount_diff"}], needs_review: false, net_difference_cents: -8000 };
+  const diff = await show(job(1, a, "recon"), job(2, {...a,review_rows:[]}, "recon"));
+  expect(line(diff, "净差")).toBe("净差-80.00 元");
+  expect(line(diff, "待复核记录")).toContain("0 条");
+});
+
+it("空值和标记待复核的单据不能套用省略空数组的规则", async () => {
+  const a = { groups: [{status:"amount_diff"}], needs_review: false, net_difference_cents: -8000 };
+  const diff = await show(job(1, {...a,review_rows:null}, "recon"), job(2, {...a,needs_review:true}, "recon"));
+  expect(line(diff, "净差")).toContain("无法核对 → 待复核");
+  expect(line(diff, "待复核记录")).toContain("无法核对");
+  expect(diff.textContent).not.toContain("-80.00 元");
+});
